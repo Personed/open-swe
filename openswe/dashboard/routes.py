@@ -13,6 +13,7 @@ from openswe.dashboard.langsmith_routes import router as langsmith_router
 from openswe.dashboard.oauth import require_same_origin_for_mutations
 from openswe.dashboard.options_routes import router as options_router
 from openswe.dashboard.profiles import router as profiles_router
+from openswe.dashboard.runtime_env import router as runtime_env_router
 from openswe.dashboard.user_instructions import router as user_instructions_router
 from openswe.dashboard.user_preferences import router as user_preferences_router
 from openswe.dashboard.workspace_settings import router as workspace_settings_router
@@ -47,6 +48,7 @@ router.include_router(user_instructions_router)
 router.include_router(user_preferences_router)
 router.include_router(options_router)
 router.include_router(profiles_router)
+router.include_router(runtime_env_router)
 router.include_router(users_router)
 router.include_router(langsmith_router)
 router.include_router(slack_router)

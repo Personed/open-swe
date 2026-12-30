@@ -60,16 +60,31 @@ logger = logging.getLogger(__name__)
 GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
 
 
+@router.get("/auth/methods")
+async def auth_methods() -> dict[str, bool]:
+    """Advertise which login methods are currently configured."""
+    return {
+        "github_oauth": bool(
+            ENV.GITHUB_APP_CLIENT_ID.optional() and ENV.GITHUB_APP_CLIENT_SECRET.optional()
+        ),
+        "token_login": bool(ENV.OPEN_SWE_LOCAL_AUTH_TOKEN.optional()),
+        "dev_login": dev_login_enabled(),
+    }
+
+
 @router.get("/auth/login", response_model=None)
 async def auth_login(
     request: Request,
     redirect_to: str | None = None,
+    method: str | None = None,
     desktop: bool = False,
     desktop_handoff: str | None = None,
     desktop_port: int | None = Query(default=None, ge=1024, le=65535),
 ) -> Response:
     client_id = ENV.GITHUB_APP_CLIENT_ID.get()
-    if not client_id:
+    client_secret = ENV.GITHUB_APP_CLIENT_SECRET.get()
+    force_token = method == "token"
+    if force_token or not client_id or not client_secret:
         safe_redirect = sanitize_redirect_to(redirect_to) or "/"
         if ENV.OPEN_SWE_LOCAL_AUTH_TOKEN.optional() and not desktop:
             escaped_redirect = html.escape(safe_redirect, quote=True)
@@ -135,6 +150,7 @@ async def auth_login(
             "client_id": client_id,
             "redirect_uri": redirect_uri,
             "state": state,
+            "scope": "read:user user:email repo",
         }
     )
     url = f"{GITHUB_AUTHORIZE_URL}?{query}"

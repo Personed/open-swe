@@ -81,8 +81,8 @@ def decode_terminal_ticket(token: str, *, thread_id: str) -> dict[str, Any]:
     return {"sub": login, "email": email if isinstance(email, str) else None}
 
 
-GITHUB_APP_CLIENT_ID = ENV.GITHUB_APP_CLIENT_ID.get()
-GITHUB_APP_CLIENT_SECRET = ENV.GITHUB_APP_CLIENT_SECRET.get()
+def _github_oauth_credentials() -> tuple[str, str]:
+    return ENV.GITHUB_APP_CLIENT_ID.get(), ENV.GITHUB_APP_CLIENT_SECRET.get()
 
 
 def _secret() -> str:
@@ -523,7 +523,8 @@ def is_unrecoverable_refresh_error(exc: BaseException) -> bool:
 
 
 async def _request_github_tokens(body: dict[str, str]) -> dict[str, Any]:
-    if not GITHUB_APP_CLIENT_ID or not GITHUB_APP_CLIENT_SECRET:
+    client_id, client_secret = _github_oauth_credentials()
+    if not client_id or not client_secret:
         raise HTTPException(500, "GitHub App OAuth not configured")
     async with httpx2.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT) as client:
         resp = await client.post(
@@ -546,10 +547,11 @@ async def _request_github_tokens(body: dict[str, str]) -> dict[str, Any]:
 
 async def exchange_code(code: str) -> dict[str, Any]:
     """Exchange an OAuth authorization code for user-to-server tokens."""
+    client_id, client_secret = _github_oauth_credentials()
     data = await _request_github_tokens(
         {
-            "client_id": GITHUB_APP_CLIENT_ID,
-            "client_secret": GITHUB_APP_CLIENT_SECRET,
+            "client_id": client_id,
+            "client_secret": client_secret,
             "code": code,
         }
     )
@@ -560,10 +562,11 @@ async def exchange_code(code: str) -> dict[str, Any]:
 
 async def refresh_user_access_token(refresh_token: str) -> dict[str, Any]:
     """Rotate an expiring user access token using its refresh token."""
+    client_id, client_secret = _github_oauth_credentials()
     data = await _request_github_tokens(
         {
-            "client_id": GITHUB_APP_CLIENT_ID,
-            "client_secret": GITHUB_APP_CLIENT_SECRET,
+            "client_id": client_id,
+            "client_secret": client_secret,
             "grant_type": "refresh_token",
             "refresh_token": refresh_token,
         }
