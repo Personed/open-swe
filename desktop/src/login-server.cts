@@ -8,7 +8,7 @@ function page(heading, detail) {
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>${heading} - Robin</title>
+<title>${heading} - Open SWE</title>
 <style>
   :root { color-scheme: light dark }
   body {
@@ -32,21 +32,21 @@ function page(heading, detail) {
 
 const SIGNED_IN_PAGE = page(
   "You're signed in",
-  "You can close this tab and return to Robin.",
+  "You can close this tab and return to Open SWE.",
 );
 const FAILED_PAGE = page(
   "Sign-in failed",
-  "Robin did not receive a sign-in code. Try again from the app.",
+  "Open SWE did not receive a sign-in code. Try again from the app.",
 );
 // The app still has to redeem this code, and that can fail — so this says
 // what actually happened here rather than claiming the account is connected.
 const CONNECTED_PAGE = page(
   "Approval received",
-  "You can close this tab. Robin is finishing the connection.",
+  "You can close this tab. Open SWE is finishing the connection.",
 );
 const CONNECT_FAILED_PAGE = page(
   "Connection failed",
-  "Robin did not receive a code. Try again from the app.",
+  "Open SWE did not receive a code. Try again from the app.",
 );
 
 /**
@@ -55,13 +55,11 @@ const CONNECT_FAILED_PAGE = page(
  *
  * Resolves to the flow's PKCE material, the bound port, and a `code` promise
  * that yields the handoff code — or `null` if the flow timed out or was
- * superseded by `cancel()`. With `requireState`, as when LangSmith redirects
- * here directly, a callback without the flow's `state` yields no code.
+ * superseded by `cancel()`.
  */
-async function beginLogin({ connect = false, requireState = false } = {}) {
+async function beginLogin({ connect = false } = {}) {
   const verifier = randomBytes(32).toString("base64url");
   const challenge = createHash("sha256").update(verifier).digest("base64url");
-  const state = randomBytes(24).toString("base64url");
 
   let resolveCode: (value: string | null) => void = () => {};
   const code = new Promise<string | null>((resolve) => {
@@ -78,10 +76,7 @@ async function beginLogin({ connect = false, requireState = false } = {}) {
       response.writeHead(404).end();
       return;
     }
-    const value =
-      requireState && url.searchParams.get("state") !== state
-        ? null
-        : url.searchParams.get("code");
+    const value = url.searchParams.get("code");
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     response.end(value ? okPage : failedPage);
     finish(value || null);
@@ -110,7 +105,6 @@ async function beginLogin({ connect = false, requireState = false } = {}) {
   return {
     challenge,
     verifier,
-    state,
     port: server.address().port,
     code,
     cancel: () => finish(null),

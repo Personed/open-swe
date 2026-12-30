@@ -17,7 +17,7 @@ async def test_save_user_instructions_requires_login(
     ):
         result = await save_user_instructions("Always run tests.")
     assert result["ok"] is False
-    assert "GitHub login" in str(result["error"])
+    assert "GitHub login" in result["error"]
 
 
 @pytest.mark.asyncio
@@ -37,6 +37,6 @@ async def test_save_user_instructions_writes_record(grant_tool_access: Callable[
     assert result["instructions"] == "Always run tests."
     # The updated text is delivered as a new message, never by rewriting the
     # thread's system prompt, which would invalidate its prefix cache.
-    assert "Always run tests." in str(result["reminder"])
+    assert "Always run tests." in result["reminder"]
     assert result["reminder"].startswith("<system-reminder>")
     mock_set.assert_awaited_once_with("octo", "Always run tests.", updated_by="open-swe")

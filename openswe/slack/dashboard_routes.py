@@ -2,73 +2,31 @@
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Path, Query
-from fastapi.responses import RedirectResponse
+from fastapi import APIRouter, Path
 
 from openswe.audit_logs.middleware import audit_endpoint
-from openswe.dashboard.deps import ADMIN_DEP, SESSION_DEP, DashboardReadDep, session_is_admin
-from openswe.dashboard.oauth import session_user_id
+from openswe.dashboard.deps import ADMIN_DEP, SESSION_DEP, session_is_admin
 from openswe.slack.allowed_bots import (
+    ALLOWED_SLACK_BOTS,
     AllowedSlackBot,
+    AllowedSlackBotEntry,
     AllowSlackBot,
     SlackBotOption,
     allow_slack_bot,
+    allowed_slack_bot_directory,
     list_slack_bots,
 )
-from openswe.slack.channel_options import (
-    SlackChannelDirectory,
-    SlackChannelOption,
-    list_slack_channels,
-    refresh_directory,
-)
-from openswe.slack.channels import SlackChannel
-from openswe.slack.client import get_slack_user_names
+from openswe.slack.channel_options import SlackChannelDirectory, list_slack_channels
+from openswe.slack.client import get_slack_user_names, lookup_slack_thread_id
 from openswe.slack.connect import router as connect_router
 from openswe.slack.dm import CONCIERGE_TS, open_dm
-from openswe.slack.http import SlackClient, slack_http_errors, slack_identity
-from openswe.slack.links import SlackLink
-from openswe.slack.records import lookup_slack_thread_id
-from openswe.slack.user_options import SlackUserDirectory, SlackUserOption
-from openswe.threads.store import THREADS
 from openswe.threads.summary import assert_thread_readable
 from openswe.users import User
+from openswe.utils.json_types import thread_metadata
+from openswe.utils.thread_ops import langgraph_client
 
 router = APIRouter(tags=["slack"])
 router.include_router(connect_router)
-
-
-@router.get("/slack/open", response_class=RedirectResponse, status_code=302)
-async def api_open_slack(
-    channel: Annotated[str, Query(pattern=r"^[CGD][A-Z0-9]{2,}$", max_length=32)],
-    message_ts: Annotated[
-        str | None, Query(pattern=r"^[0-9]{1,20}\.[0-9]{1,6}$", max_length=27)
-    ] = None,
-    thread_ts: Annotated[
-        str | None, Query(pattern=r"^[0-9]{1,20}\.[0-9]{1,6}$", max_length=27)
-    ] = None,
-    _session: dict[str, object] = SESSION_DEP,
-) -> RedirectResponse:
-    async with slack_http_errors(), SlackClient.bot() as client:
-        identity = await slack_identity(client)
-    workspace_url = identity.get("url")
-    try:
-        if not isinstance(workspace_url, str):
-            raise ValueError("Slack did not return a workspace URL")
-        url = SlackLink(channel, message_ts or "", thread_ts or "").in_workspace(workspace_url)
-    except ValueError as exc:
-        raise HTTPException(503, "Slack workspace navigation is unavailable. Try again.") from exc
-    return RedirectResponse(
-        url,
-        status_code=302,
-        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
-    )
-
-
-@router.get("/slack/users")
-async def api_slack_users(
-    _session: dict[str, object] = SESSION_DEP,
-) -> SlackUserDirectory:
-    return SlackUserDirectory(users=await SlackUserOption.all())
 
 
 @router.get("/slack/users/{user_id}/name")
@@ -84,17 +42,18 @@ async def api_slack_user_name(
 async def api_concierge(
     session: dict[str, str] = SESSION_DEP,
 ) -> dict[str, str | None]:
-    user = await User.for_session(session_user_id(session), session["sub"])
+    user = await User.for_login("github", session["sub"])
     if user is None or not user.typed_preferences.concierge_mode or not user.slack_user_id:
         return {"thread_id": None, "channel_id": None}
     channel_id = await open_dm(user.slack_user_id)
-    thread_id = await lookup_slack_thread_id(channel_id, CONCIERGE_TS) if channel_id else None
+    thread_id = (
+        await lookup_slack_thread_id(langgraph_client(), channel_id, CONCIERGE_TS)
+        if channel_id
+        else None
+    )
     if thread_id:
-        thread = await THREADS.get(thread_id)
-        if thread is None:
-            thread_id = None
-        else:
-            assert_thread_readable(thread.metadata, session["sub"], session.get("email"))
+        thread = await langgraph_client().threads.get(thread_id)
+        assert_thread_readable(thread_metadata(thread), session["sub"], session.get("email"))
     return {"thread_id": thread_id, "channel_id": channel_id}
 
 
@@ -108,39 +67,13 @@ async def api_list_slack_bots(
 @router.get("/slack/channels")
 async def api_list_slack_channels(
     session: dict[str, Any] = SESSION_DEP,
+    refresh: bool = False,
 ) -> SlackChannelDirectory:
     """Slack channels for the workspace channel picker and ``#`` autocomplete in agent inputs.
 
     Private channels are listed for admins only.
     """
-    return _visible_channels(await list_slack_channels(), session)
-
-
-@router.post("/slack/channels/refresh")
-async def api_refresh_slack_channels(
-    session: dict[str, Any] = SESSION_DEP,
-) -> SlackChannelDirectory:
-    """Walk Slack's channels again now; the directory reloads when the walk ends."""
-    await refresh_directory(by=session_user_id(session))
-    return _visible_channels(await list_slack_channels(), session)
-
-
-@router.get("/slack/personal-listening-channels")
-async def api_personal_listening_channels(reader: DashboardReadDep) -> SlackChannelDirectory:
-    slack_user_id = reader.user.slack_user_id
-    await reader.close()
-    async with slack_http_errors():
-        channels = [
-            SlackChannelOption.of(channel)
-            async for channel in SlackChannel.personal_listening_channels(slack_user_id)
-        ]
-    channels.sort(key=lambda channel: channel.name.casefold())
-    return SlackChannelDirectory(channels=channels)
-
-
-def _visible_channels(
-    directory: SlackChannelDirectory, session: dict[str, Any]
-) -> SlackChannelDirectory:
+    directory = await list_slack_channels(refresh=refresh)
     if session_is_admin(session):
         return directory
     return directory.model_copy(
@@ -152,7 +85,15 @@ def _visible_channels(
 async def api_list_allowed_slack_bots(
     _admin: dict[str, Any] = ADMIN_DEP,
 ) -> list[AllowedSlackBot]:
-    return await AllowedSlackBot.all()
+    return await ALLOWED_SLACK_BOTS.search_all()
+
+
+@router.get("/slack/allowed-bots/directory")
+async def api_allowed_slack_bot_directory(
+    _session: dict[str, Any] = SESSION_DEP,
+) -> list[AllowedSlackBotEntry]:
+    """Names and avatars of allowed bots, for the Bots view every user can open."""
+    return await allowed_slack_bot_directory()
 
 
 @router.post("/slack/allowed-bots")
@@ -171,5 +112,5 @@ async def api_remove_allowed_slack_bot(
     bot_id: str,
     _admin: dict[str, Any] = ADMIN_DEP,
 ) -> dict[str, bool]:
-    await AllowedSlackBot.remove(team_id, bot_id)
+    await ALLOWED_SLACK_BOTS.delete(f"{team_id}:{bot_id}")
     return {"ok": True}

@@ -18,6 +18,7 @@ from openswe.input_messages import build_run_input
 from openswe.review.findings import (
     REVIEWER_EVAL_PUBLICATION_KEY,
     Finding,
+    Severity,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,10 +27,28 @@ DEFAULT_REVIEWER_ASSISTANT_ID = "reviewer"
 DEFAULT_LANGGRAPH_URL = "http://localhost:2024"
 ScoreMode = Literal["all_findings", "surfaced_findings"]
 _VALID_SCORE_MODES: set[ScoreMode] = {"all_findings", "surfaced_findings"}
-_ADD_FINDING_TOOL_NAMES = frozenset({"add_finding"})
+_VALID_SEVERITIES: set[Severity] = {"low", "medium", "high", "critical"}
 
 _THREAD_IDS: set[str] = set()
 _THREAD_IDS_LOCK = threading.Lock()
+
+_COMPLETED = 0
+_COMPLETED_LOCK = threading.Lock()
+
+
+def _record_completed() -> None:
+    global _COMPLETED
+    with _COMPLETED_LOCK:
+        _COMPLETED += 1
+
+
+def get_completed_count() -> int:
+    """Number of examples that have finished so far in this process.
+
+    Read by ``store_reporter`` to publish progress to the dashboard.
+    """
+    with _COMPLETED_LOCK:
+        return _COMPLETED
 
 
 def _record_thread_id(thread_id: str) -> None:
@@ -103,6 +122,7 @@ def _build_configurable(inputs: dict[str, Any]) -> dict[str, Any]:
         "base_sha": inputs.get("base_sha", ""),
         "head_sha": inputs.get("head_sha", ""),
         "branch_name": inputs.get("head_ref", ""),
+        "reviewer_eval_severity_threshold": _score_severity_threshold(),
     }
     model_id = get_reviewer_model_id()
     if model_id:
@@ -128,36 +148,32 @@ async def review_pr(inputs: dict[str, Any]) -> dict[str, Any]:
     thread = await client.threads.create()
     thread_id: str = thread["thread_id"]
     _record_thread_id(thread_id)
-    assistant_id = get_reviewer_assistant_id()
-    run_input = build_run_input(
-        _build_user_message(inputs),
-        {
-            "sender_id": "system:reviewer-eval",
-            "surface": "eval",
-            "kind": "system",
-        },
-        systems=[
-            {
-                "id": "system:reviewer-eval",
-                "display_name": "Reviewer evaluation",
-                "platform": "open-swe",
-            }
-        ],
-    )
-    configurable = _build_configurable(inputs)
     try:
-        # The backend's proxy runs this on Managed Deep Agents.
         result = await client.runs.wait(
             thread_id,
-            assistant_id=assistant_id,
-            input=run_input,
-            config={"configurable": configurable},
+            assistant_id=get_reviewer_assistant_id(),
+            input=build_run_input(
+                _build_user_message(inputs),
+                {
+                    "sender_id": "system:reviewer-eval",
+                    "surface": "eval",
+                    "kind": "system",
+                },
+                systems=[
+                    {
+                        "id": "system:reviewer-eval",
+                        "display_name": "Reviewer evaluation",
+                        "platform": "open-swe",
+                    }
+                ],
+            ),
+            config={"configurable": _build_configurable(inputs)},
         )
         score_mode = get_score_mode()
-        comments, publish_completed = await _extract_surfaced_comments(client, thread_id)
-        if score_mode == "all_findings":
-            if not publish_completed:
-                raise RuntimeError("Reviewer did not publish a final snapshot")
+        publish_completed = True
+        if score_mode == "surfaced_findings":
+            comments, publish_completed = await _extract_surfaced_comments(client, thread_id)
+        else:
             comments = _extract_comments(result)
         logger.info(
             "Finished reviewer eval example: repo=%s pr=%s comments=%d thread_id=%s",
@@ -166,6 +182,7 @@ async def review_pr(inputs: dict[str, Any]) -> dict[str, Any]:
             len(comments),
             thread_id,
         )
+        _record_completed()
         return {
             "thread_id": thread_id,
             "pr_url": pr_url,
@@ -193,7 +210,7 @@ def _extract_comments(result: Any) -> list[dict[str, Any]]:
         if not isinstance(msg, dict):
             continue
         for tc in msg.get("tool_calls") or []:
-            if tc.get("name") not in _ADD_FINDING_TOOL_NAMES:
+            if tc.get("name") != "add_finding":
                 continue
             args = tc.get("args") or {}
             file = args.get("file")
@@ -264,3 +281,10 @@ def _normalize_finding(finding: Finding) -> dict[str, Any]:
         "body": finding.get("description", ""),
         "severity": finding.get("severity"),
     }
+
+
+def _score_severity_threshold() -> Severity:
+    value = os.getenv("REVIEWER_EVAL_SEVERITY_THRESHOLD", "low")
+    if value in _VALID_SEVERITIES:
+        return cast(Severity, value)
+    return "low"

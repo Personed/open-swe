@@ -7,7 +7,7 @@ from sqlalchemy import text
 from openswe.analytics.capture import fail_soft
 from openswe.analytics.identity import DisplayNameSource, opaque_id, opaque_person
 from openswe.config import ENV
-from openswe.database import transaction
+from openswe.database import configured, transaction
 from openswe.database.analytics import workspace_id
 
 _GITHUB_PRECEDES = (
@@ -31,6 +31,74 @@ def _record_name(
         if value is not None and value.strip():
             return value, source
     return None, None
+
+
+@fail_soft
+async def upsert_person(
+    *,
+    provider: str,
+    immutable_person_key: str | int | None,
+    github_login: str | None = None,
+    display_name: str | None = None,
+    display_name_source: DisplayNameSource | None = None,
+    email: str | None = None,
+    team_key: str | None = None,
+) -> None:
+    if provider == "github":
+        await resolve_person(
+            immutable_person_key=immutable_person_key,
+            github_login=github_login,
+            display_name=display_name,
+            display_name_source=display_name_source or "github",
+            email=email,
+            team_key=team_key,
+        )
+        return
+    person_id = opaque_person(provider, immutable_person_key)
+    if person_id is None:
+        return
+    async with transaction() as conn:
+        await conn.execute(
+            text(
+                f"""
+                INSERT INTO identity_directory (
+                    workspace_id, person_id, github_login, display_name, display_name_source,
+                    email, team_id, anonymize_after
+                ) VALUES (
+                    :workspace_id, :person_id, :github_login, :display_name, :display_name_source,
+                    :email, :team_id,
+                    clock_timestamp() + (:months * interval '1 month')
+                ) ON CONFLICT (workspace_id, person_id) DO UPDATE SET
+                    github_login = COALESCE(EXCLUDED.github_login, identity_directory.github_login),
+                    display_name = CASE
+                        WHEN NULLIF(BTRIM(EXCLUDED.display_name), '') IS NULL
+                            THEN identity_directory.display_name
+                        WHEN {_GITHUB_PRECEDES} THEN EXCLUDED.display_name
+                        ELSE identity_directory.display_name
+                    END,
+                    display_name_source = CASE
+                        WHEN NULLIF(BTRIM(EXCLUDED.display_name), '') IS NULL
+                            THEN identity_directory.display_name_source
+                        WHEN {_GITHUB_PRECEDES} THEN EXCLUDED.display_name_source
+                        ELSE identity_directory.display_name_source
+                    END,
+                    email = COALESCE(EXCLUDED.email, identity_directory.email),
+                    team_id = COALESCE(EXCLUDED.team_id, identity_directory.team_id),
+                    anonymize_after = EXCLUDED.anonymize_after,
+                    updated_at = clock_timestamp()
+                """
+            ),
+            {
+                "workspace_id": workspace_id(),
+                "person_id": person_id,
+                "github_login": github_login,
+                "display_name": display_name,
+                "display_name_source": display_name_source,
+                "email": email,
+                "team_id": opaque_id("team", team_key),
+                "months": ENV.ANALYTICS_PERSON_MONTHS.get_int(13),
+            },
+        )
 
 
 @fail_soft
@@ -86,6 +154,8 @@ async def resolve_person(
     team_key: str | None = None,
 ) -> UUID | None:
     """Resolve verified product identity, upgrading earlier login/email-only captures."""
+    if not configured():
+        return None
     login = github_login.strip().lower() if github_login else None
     email = email.strip().lower() if email else None
     immutable_id = opaque_person("github", immutable_person_key)

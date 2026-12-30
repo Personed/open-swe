@@ -3,10 +3,12 @@
   "python_version": "3.14",
   "dependencies": ["."],
   "graphs": {
-    "backend-placeholder": "./openswe/graphs/placeholder.py:graph"
+    "agent": "./tests/e2e/agent_entrypoint.py:traced_agent",
+    "chat": "./tests/e2e/chat_entrypoint.py:traced_chat_agent",
+    "review-scout": "./tests/e2e/review_scout_entrypoint.py:traced_review_scout",
+    "scheduler": "./tests/e2e/scheduler_entrypoint.py:get_scheduler"
   },
   "http": {
-    "disable_event_streaming": true,
     "app": "./tests/e2e/harness.py:app"
   },
   "webhooks": {

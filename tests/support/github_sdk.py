@@ -1,23 +1,22 @@
 """Run the real GitHub SDK against a deterministic HTTP transport."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
+from functools import partial
 
-import httpx2
+import httpx
 import pytest
+from githubkit import GitHub
 
 from openswe.github import sdk
-from openswe.github.metering import MeteredTransport
-from openswe.github.quota_gate import QuotaGate
-from openswe.github.revalidation import RevalidatingTransport
 
 
 def mock_github_sdk(
     monkeypatch: pytest.MonkeyPatch,
-    handler: Callable[[httpx2.Request], httpx2.Response | Awaitable[httpx2.Response]],
+    handler: Callable[[httpx.Request], httpx.Response],
 ) -> None:
-    # Under the layers every GitHub request passes in production, with a fresh ETag store.
-    transport = RevalidatingTransport(httpx2.MockTransport(handler))
-    monkeypatch.setattr(sdk, "GITHUB_TRANSPORT", MeteredTransport(QuotaGate(transport)))
+    monkeypatch.setattr(
+        sdk, "GitHub", partial(GitHub, async_transport=httpx.MockTransport(handler))
+    )
 
     def sign(*args: object, **kwargs: object) -> str:
         return "test-app-jwt"

@@ -1,53 +1,32 @@
-"""Connecting to the sandbox bound to a thread.
+"""Get-or-create lifecycle for the sandbox bound to a thread.
 
-Managed Deep Agents creates and replaces every thread's sandbox, and writes its proxy
-config; the backend never creates one, and works that config out as it plans each run
-(``ManagedSandbox``).
-This module connects to the sandbox a thread is bound to, writes its git identity, and
-hands MDA a sandbox the backend made before MDA owned them (``BackendSandbox``): MDA adopts
-it, or starts the thread in a fresh one where it is gone. The registry lives in ``state``.
+Creation, reconnection, proxy-credential refresh, git identity, and the
+recreate rebind. The registry itself lives in ``state``.
 """
 
 import asyncio
 import logging
-import shlex
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from typing import Any, Self
+from typing import Any, Literal
 
 from deepagents.backends.protocol import SandboxBackendProtocol
 from langgraph_sdk import get_client
-from pydantic import JsonValue
-from runtime_api.sandbox_setup import GitIdentity
 
-from openswe.dashboard.execution_defaults import EXECUTION_DEFAULTS, ExecutionDefaults
-from openswe.execution import SANDBOX_EXECUTION, ExecutionProfile
-from openswe.github.app import PermissionMap
-from openswe.github.repositories import Repository
-from openswe.github.sandbox_access import (
-    READ_ONLY_REVIEW_PERMISSIONS,
-    RECHECK_MISSING_AFTER,
-    SandboxGitHubAccess,
-    sandbox_token,
-)
-from openswe.review.findings import REVIEWER_SHADOW_THREAD_KIND, REVIEWER_THREAD_KIND
-from openswe.sandboxes.configuration import SandboxResources
-from openswe.sandboxes.errors import (
-    SandboxDeletedError,
-    SandboxHandedOverError,
-    SandboxUnreachableError,
-)
-from openswe.sandboxes.paths import declared_work_dir, remember_work_dir
-from openswe.sandboxes.personal_access import personal_thread
-from openswe.sandboxes.providers.langsmith import (
-    LangSmithCreateOptions,
-    get_sandbox_proxy_config,
-)
-from openswe.sandboxes.providers.registry import SandboxGoneError, connect_existing_sandbox
+from openswe.bridge.backend import BridgeSandboxBackend
+from openswe.bridge.store import Bridge
+from openswe.config import ENV
+from openswe.github.proxy import get_recorded_proxy_base_config, record_proxy_token_expiry
+from openswe.github.sandbox_access import SandboxGitHubAccess, workspace_token
+from openswe.sandboxes.handoff import complete_handoff
+from openswe.sandboxes.providers.langsmith import configure_sandbox_proxy, get_sandbox_proxy_config
+from openswe.sandboxes.providers.registry import SandboxGoneError, create_sandbox
 from openswe.sandboxes.state import (
+    SANDBOX_BACKENDS,
     SANDBOX_CONNECTIONS,
     SandboxBackendProxy,
+    SandboxUnreachableError,
     get_or_create_sandbox_backend_proxy,
     get_sandbox_metadata,
     narrowed_repositories,
@@ -55,135 +34,30 @@ from openswe.sandboxes.state import (
     thread_token_repositories,
     unwrap_sandbox_backend,
 )
-from openswe.sandboxes.thread_sandbox import ThreadSandbox
 from openswe.sandboxes.tool_access import SANDBOX_PROXY_CONFIG_METADATA_KEY
 from openswe.tasks.schemas import ThreadMetadata
 from openswe.tasks.store import TaskMembership
-from openswe.threads.store import THREADS
-from openswe.utils.json_types import JsonObject
+from openswe.users import User
+from openswe.utils.authorship import OPEN_SWE_BOT_EMAIL, OPEN_SWE_BOT_NAME
 from openswe.utils.startup_trace import aphase
+from openswe.workspaces.refresh import is_snapshot_stale, maybe_start_update
+from openswe.workspaces.store import (
+    SandboxResources,
+    Workspace,
+    load_workspace,
+)
 
 logger = logging.getLogger(__name__)
 
 client = get_client()
 
 
-@dataclass(frozen=True, slots=True)
-class SandboxCredentialPolicy:
-    """The persisted sandbox owner's credential boundary, independent of the current caller."""
-
-    metadata: ThreadMetadata
-
-    async def external(self) -> bool:
-        """Whether the sandbox is one someone brought, which keeps its own proxy config and
-        never carries Robin's GitHub credentials."""
-        if self.metadata.sandbox_owner == "external":
-            return True
-        if self.metadata.task_id is not None and self.metadata.sandbox_host_thread_id:
-            host = await get_sandbox_metadata(self.metadata.sandbox_host_thread_id)
-            if host.get("sandbox_owner") == "external":
-                return True
-        return False
-
-    async def allows_github(self, *, owner_has_github: bool | None = None) -> bool:
-        if await self.external():
-            return False
-        if self.metadata.owner_type != "user":
-            return True
-        if (
-            owner_has_github is not None
-            and self.metadata.owner_user_id is not None
-            and not (self.metadata.owner_login or "").startswith("user:")
-        ):
-            return owner_has_github
-        owner = await self.metadata.owner()
-        subject = self.metadata.owner_subject(owner)
-        return not subject.startswith("user:") and bool(owner.github_login)
-
-    @classmethod
-    async def proxy_token(
-        cls, thread_id: str, metadata: Mapping[str, object]
-    ) -> SandboxGitHubAccess:
-        """The GitHub token requests from ``thread_id``'s sandbox carry: scoped to the thread's
-        own repositories, a review's to its pull request's and read-only; none where the
-        thread may not use GitHub.
-
-        It is the sandbox's owner's whatever run is going on there: a task worker's run in
-        its coordinator's sandbox, or a run whose sender has no linked GitHub account, gets
-        the coordinator's, the thread's own scope.
-        """
-        return await (await SandboxGitHubScope.of(thread_id, metadata)).token()
-
-    @classmethod
-    async def reaches_github(cls, thread_id: str, metadata: Mapping[str, object]) -> bool:
-        """Whether requests from ``thread_id``'s sandbox to GitHub carry a token
-        (``proxy_token``): the thread may use GitHub, and its scope names the whole
-        installation or some repository a recent lookup did not find missing from it. Worked
-        out without minting one; when the lookup cannot be read, a token is assumed. A private
-        thread's requests carry its owner's own token where they have linked GitHub, as it is
-        now, not when the thread was made (``personal_thread``)."""
-        if personal_thread(metadata):
-            policy = cls(ThreadMetadata.model_validate(metadata))
-            return not await policy.external() and bool(
-                (await policy.metadata.owner()).github_login
-            )
-        return await (await SandboxGitHubScope.of(thread_id, metadata)).reaches()
+def _owner_login(metadata: dict[str, Any]) -> str | None:
+    owner = metadata.get("owner_login")
+    return owner.strip() if isinstance(owner, str) and owner.strip() else None
 
 
-@dataclass(frozen=True, slots=True)
-class SandboxGitHubScope:
-    """How far the token of Robin's app reaches for requests from a thread's sandbox, worked
-    out from the thread and its owner without minting it, so that one answer can be used to
-    count a request and to mint for it."""
-
-    thread_id: str
-    # None is the whole installation; empty where the thread's requests carry no token.
-    repositories: Sequence[str] | None
-    permissions: PermissionMap | None = None
-
-    @classmethod
-    async def of(
-        cls,
-        thread_id: str,
-        metadata: Mapping[str, object],
-        *,
-        owner_has_github: bool | None = None,
-    ) -> Self:
-        """The thread's GitHub scope, using its owner's link from the same read if given."""
-        if not await SandboxCredentialPolicy(ThreadMetadata.model_validate(metadata)).allows_github(
-            owner_has_github=owner_has_github
-        ):
-            return cls(thread_id, [])
-        repositories, permissions = await _thread_proxy_scope(thread_id, metadata)
-        return cls(thread_id, repositories, permissions)
-
-    @property
-    def allowed(self) -> bool:
-        """Whether the scope names the whole installation or some repository."""
-        return self.repositories is None or bool(self.repositories)
-
-    async def token(self) -> SandboxGitHubAccess:
-        """The token for this scope; none where it names no repository."""
-        if not self.allowed:
-            return SandboxGitHubAccess()
-        return await _proxy_token(self.thread_id, self.repositories, self.permissions)
-
-    async def reaches(self) -> bool:
-        """Whether requests under this scope carry a token: it names the whole installation
-        or some repository a recent lookup did not find missing from it. When the lookup
-        cannot be read, a token is assumed."""
-        if self.repositories is None:
-            return True
-        if not self.repositories:
-            return False
-        try:
-            return not await Repository.none_installed(
-                (repo.lower() for repo in self.repositories),
-                checked_since=datetime.now(UTC) - RECHECK_MISSING_AFTER,
-            )
-        except Exception:
-            logger.warning("Could not read which repositories are installed", exc_info=True)
-            return True
+SandboxSource = Literal["workspace", "base"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,154 +66,124 @@ class SandboxCreateConfig:
 
     snapshot_id: str | None
     resources: SandboxResources = field(default_factory=SandboxResources)
-    create_params: dict[str, JsonValue] = field(default_factory=dict)
-    options: LangSmithCreateOptions | None = None
-    profile: ExecutionProfile | None = None
+    create_params: dict[str, Any] = field(default_factory=dict)
+    workspace: Workspace | None = None
 
     @classmethod
-    async def resolve(cls) -> SandboxCreateConfig:
-        return await cls.from_profile(
-            ExecutionProfile.current() or await ExecutionProfile.resolve()
+    async def resolve(
+        cls,
+        workspace_slug: str | None = None,
+        *,
+        source: SandboxSource = "workspace",
+        owner_login: str | None = None,
+    ) -> SandboxCreateConfig:
+        async def workspace_for_source() -> Workspace | None:
+            # An absent slug is not "no workspace": load_workspace falls back to the
+            # `default` workspace, so "base" has to skip the lookup outright.
+            return None if source == "base" else await load_workspace(workspace_slug)
+
+        workspace, preserve_memory = await asyncio.gather(
+            workspace_for_source(), cls._owner_preserves_memory(owner_login)
         )
-
-    @classmethod
-    def from_defaults(cls, defaults: ExecutionDefaults) -> SandboxCreateConfig:
-        resources: SandboxResources = {}
-        if defaults.vcpus is not None:
-            resources["vcpus"] = defaults.vcpus
-        if defaults.mem_bytes is not None:
-            resources["mem_bytes"] = defaults.mem_bytes
-        if defaults.fs_capacity_bytes is not None:
-            resources["fs_capacity_bytes"] = defaults.fs_capacity_bytes
+        if workspace is not None and workspace.inherit_default_sandbox:
+            workspace = await load_workspace(None)
+        create_params = workspace.sandbox_create_params() if workspace is not None else {}
+        if preserve_memory:
+            create_params = {**create_params, "preserve_memory_on_stop": True}
+        if workspace is None:
+            return cls(snapshot_id=None, create_params=create_params)
         return cls(
-            snapshot_id=defaults.snapshot_id,
-            resources=resources,
-            create_params={**defaults.create_params, "preserve_memory_on_stop": True},
+            snapshot_id=workspace.ready_snapshot_id,
+            resources=workspace.sandbox_resources(),
+            create_params=create_params,
+            workspace=workspace,
         )
 
-    @classmethod
-    def from_options(cls, options: LangSmithCreateOptions) -> SandboxCreateConfig:
-        return cls(snapshot_id=options.snapshot_id, options=options)
-
-    @classmethod
-    async def from_profile(cls, profile: ExecutionProfile) -> SandboxCreateConfig:
-        return cls(snapshot_id=profile.create.snapshot_id, options=profile.create, profile=profile)
-
-    def authority_profile(self) -> ExecutionProfile:
-        if self.profile is not None:
-            return self.profile.model_copy(
-                update={"name": None, "instructions": "", "repos": [], "replacement": None}
+    @staticmethod
+    async def _owner_preserves_memory(owner_login: str | None) -> bool:
+        if not owner_login:
+            return False
+        try:
+            preferences = await User.preferences_for_login(owner_login)
+        except Exception:
+            # A preference only picks how the box stops; it must not block the boot.
+            logger.warning(
+                "Could not load sandbox memory preference",
+                exc_info=True,
+                extra={"owner_login": owner_login},
             )
-        return ExecutionProfile(
-            uses_defaults=True,
-            create=self.langsmith_options(),
-        )
+            return False
+        return preferences.preserve_sandbox_memory
 
     @property
     def proxy_config(self) -> dict[str, Any] | None:
-        if self.options is not None:
-            proxy = self.options.extra_fields.get("proxy_config")
-            return dict(proxy) if isinstance(proxy, dict) else None
         return get_sandbox_proxy_config(self.create_params)
 
-    @classmethod
-    async def bound_profile(
-        cls, thread_id: str, metadata: Mapping[str, object]
-    ) -> ExecutionProfile | None:
-        sandbox_id = metadata.get("sandbox_id")
-        if not isinstance(sandbox_id, str):
-            return None
-        if metadata.get("task_id") is not None:
-            worker = ThreadMetadata.model_validate(metadata)
-            context = await TaskMembership.context_for_thread(thread_id)
-            host_id = context.task.coordinator_thread_id if context is not None else None
-            if (
-                context is None
-                or context.membership.role != "worker"
-                or context.task.id != worker.task_id
-                or not host_id
-                or host_id == thread_id
-                or host_id != worker.sandbox_host_thread_id
-            ):
-                raise PermissionError("The shared sandbox host does not match this worker's task")
-            host = ThreadMetadata.model_validate(await get_sandbox_metadata(host_id))
-            if host.sandbox_host_thread_id or host.task_id or host.sandbox_id != sandbox_id:
-                raise PermissionError("The coordinator's shared sandbox binding changed")
-            thread_id = host_id
-        return await SANDBOX_EXECUTION.bound(thread_id, sandbox_id)
-
-    @classmethod
-    async def for_thread(
-        cls,
-        metadata: Mapping[str, object],
-        *,
-        thread_id: str,
-    ) -> SandboxCreateConfig:
-        """Resolve authority only through this server thread's private sandbox binding."""
-        sandbox_id = metadata.get("sandbox_id")
-        if isinstance(sandbox_id, str):
-            bound = await cls.bound_profile(thread_id, metadata)
-            if bound is not None:
-                return await cls.from_profile(bound)
-            create = LangSmithCreateOptions.resolve().model_copy(
-                update={"extra_fields": {"preserve_memory_on_stop": True, "proxy_config": {}}}
+    async def boot(self) -> SandboxBackendProtocol:
+        if self.create_params:
+            return await create_sandbox(
+                snapshot_id=self.snapshot_id,
+                create_params=self.create_params,
+                **self.resources,
             )
-            return cls.from_options(create)
-        return await cls.resolve()
-
-    async def recreation_options(self) -> LangSmithCreateOptions:
-        """Use the source's current image without changing the bound sandbox's authority."""
-        options = self.langsmith_options()
-        if options.snapshot_id is None:
-            return options
-        current = ExecutionProfile.current()
-        snapshot_id = (
-            current.create.snapshot_id
-            if current is not None and current.uses_defaults
-            else (await EXECUTION_DEFAULTS.load()).snapshot_id
-        )
-        return options.model_copy(update={"snapshot_id": snapshot_id})
-
-    def record_boot(self, thread_id: str) -> None:
-        from openswe.execution_images import EXECUTION_IMAGES
-
-        profile = self.authority_profile()
-        if profile.stale():
-            _STALE_BOOTS[thread_id] = profile
-        _fire_and_forget(EXECUTION_IMAGES.maybe_start_update(), "execution image update trigger")
-
-    def langsmith_options(self) -> LangSmithCreateOptions:
-        """Include immutable federation authority at create; we refresh managed credentials later."""
-        return self.options or LangSmithCreateOptions.resolve(
-            snapshot_id=self.snapshot_id, create_params=self.create_params, **self.resources
-        )
+        return await create_sandbox(snapshot_id=self.snapshot_id, **self.resources)
 
 
-async def _proxy_token(
-    thread_id: str | None,
-    repositories: Sequence[str] | None,
-    permissions: PermissionMap | None,
+async def _create_sandbox_with_proxy(
     *,
-    force_refresh: bool = False,
-) -> SandboxGitHubAccess:
-    async with aphase(thread_id, "sandbox.proxy_token"):
-        return await sandbox_token(
-            repositories=repositories,
-            permissions=permissions,
-            force_refresh=force_refresh,
+    thread_id: str | None = None,
+    github_proxy_repositories: Sequence[str] | None = None,
+    workspace_slug: str | None = None,
+    source: SandboxSource = "workspace",
+    owner_login: str | None = None,
+    record_stale_boot: bool = False,
+) -> SandboxBackendProtocol:
+    """Create a new sandbox with GitHub proxy auth configured."""
+    async with aphase(thread_id, "sandbox.resolve_snapshot"):
+        config = await SandboxCreateConfig.resolve(
+            workspace_slug, source=source, owner_login=owner_login
         )
+    async with aphase(thread_id, "sandbox.boot", snapshot_id=config.snapshot_id):
+        sandbox_backend = await config.boot()
+
+    async with git_identity(thread_id, sandbox_backend):
+        if ENV.SANDBOX_TYPE.get() == "langsmith":
+            async with aphase(thread_id, "sandbox.proxy_token"):
+                access = await workspace_token(
+                    workspace_slug, repositories=github_proxy_repositories
+                )
+            proxy_config = config.proxy_config
+            async with aphase(thread_id, "sandbox.proxy_configure"):
+                await _configure_proxy(
+                    sandbox_backend.id,
+                    access,
+                    proxy_config,
+                    thread_id=thread_id,
+                )
+            record_proxy_token_expiry(
+                thread_id,
+                access.expires_at,
+                repositories=github_proxy_repositories,
+                workspace_slug=workspace_slug,
+                base_proxy_config=proxy_config,
+            )
+
+    if (
+        record_stale_boot
+        and thread_id
+        and config.workspace is not None
+        and is_snapshot_stale(config.workspace)
+    ):
+        _STALE_BOOTS[thread_id] = config.workspace
+    _fire_and_forget(maybe_start_update(config.workspace), "workspace update trigger")
+    return sandbox_backend
 
 
-_STALE_BOOTS: dict[str, ExecutionProfile] = {}
+_STALE_BOOTS: dict[str, Workspace] = {}
 
 
-def has_stale_boot(thread_id: str) -> bool:
-    """Whether ``thread_id`` has an unreported stale-image boot waiting."""
-    return thread_id in _STALE_BOOTS
-
-
-def take_stale_boot(thread_id: str) -> ExecutionProfile | None:
-    """The pinned stale image this thread's new sandbox booted from, once."""
+def take_stale_boot(thread_id: str) -> Workspace | None:
+    """The workspace whose stale snapshot this thread's new sandbox booted from, once."""
     return _STALE_BOOTS.pop(thread_id, None)
 
 
@@ -358,42 +202,112 @@ def _fire_and_forget(coro: Coroutine[Any, Any, Any], what: str) -> None:
 _BACKGROUND: set[asyncio.Task[Any]] = set()
 
 
-_WORK_DIR_READY = "__open_swe_work_dir_ready__"
+async def _configure_proxy(
+    sandbox_id: str,
+    access: SandboxGitHubAccess,
+    base_proxy_config: dict[str, Any] | None,
+    *,
+    thread_id: str | None = None,
+) -> None:
+    kwargs: dict[str, Any] = {}
+    if base_proxy_config is not None:
+        kwargs["base_proxy_config"] = base_proxy_config
+    if thread_id is not None:
+        kwargs["thread_id"] = thread_id
+    await configure_sandbox_proxy(sandbox_id, access.token, **kwargs)
 
 
-async def configure_git_identity(sandbox_backend: SandboxBackendProtocol, git: GitIdentity) -> None:
-    """Write ``git``, the thread owner's identity, and ready the provider's work dir in one command."""
-    identity = git.configure_command()
-    work_dir = declared_work_dir(sandbox_backend)
-    command = identity
-    if work_dir is not None:
-        quoted = shlex.quote(work_dir)
-        command = (
-            f"{{ mkdir -p {quoted} && test -w {quoted} && echo {_WORK_DIR_READY}; }}; {identity}"
+async def _refresh_github_proxy(
+    sandbox_backend: SandboxBackendProtocol,
+    *,
+    thread_id: str | None = None,
+    github_proxy_repositories: Sequence[str] | None = None,
+    base_proxy_config: dict[str, Any] | None = None,
+    workspace_slug: str | None = None,
+) -> None:
+    """Refresh managed proxy credentials for reused LangSmith sandboxes."""
+    if ENV.SANDBOX_TYPE.get() != "langsmith":
+        return
+
+    async with aphase(thread_id, "sandbox.proxy_token"):
+        access = await workspace_token(workspace_slug, repositories=github_proxy_repositories)
+
+    current_backend = unwrap_sandbox_backend(sandbox_backend)
+    async with aphase(thread_id, "sandbox.proxy_refresh"):
+        await _configure_proxy(
+            current_backend.id,
+            access,
+            base_proxy_config,
+            thread_id=thread_id,
         )
-    result = await sandbox_backend.aexecute(command)
-    if result.exit_code != 0:
-        raise RuntimeError(
-            f"Failed to configure sandbox Git identity (exit code {result.exit_code}): {result.output}"
-        )
-    if work_dir is not None and _WORK_DIR_READY in result.output:
-        remember_work_dir(sandbox_backend, work_dir)
+    record_proxy_token_expiry(
+        thread_id,
+        access.expires_at,
+        repositories=github_proxy_repositories,
+        workspace_slug=workspace_slug,
+        base_proxy_config=base_proxy_config,
+    )
 
 
-async def _thread_git_identity(thread_id: str | None) -> GitIdentity:
-    """The thread owner's git identity, or the bot's when it has none or cannot be read."""
-    if thread_id is None:
-        return GitIdentity()
+async def _refresh_github_proxy_or_fail(
+    sandbox_backend: SandboxBackendProtocol,
+    thread_id: str,
+    github_proxy_repositories: Sequence[str] | None = None,
+    base_proxy_config: dict[str, Any] | None = None,
+    workspace_slug: str | None = None,
+) -> SandboxBackendProtocol:
+    """Refresh proxy credentials; a sandbox we can't reconfigure is unreachable."""
     try:
-        metadata = await get_sandbox_metadata(thread_id)
-        return await ThreadMetadata.model_validate(metadata).git_identity()
-    except Exception:
+        await _refresh_github_proxy(
+            sandbox_backend,
+            thread_id=thread_id,
+            github_proxy_repositories=github_proxy_repositories,
+            base_proxy_config=base_proxy_config,
+            workspace_slug=workspace_slug,
+        )
+    except Exception as exc:
         logger.warning(
-            "Could not resolve the thread owner's git identity",
-            extra={"agent_thread_id": thread_id},
+            "Failed to refresh GitHub proxy for sandbox %s on thread %s",
+            sandbox_backend.id,
+            thread_id,
             exc_info=True,
         )
-        return GitIdentity()
+        raise SandboxUnreachableError(thread_id, sandbox_backend.id, str(exc)) from exc
+    return sandbox_backend
+
+
+async def configure_git_identity(sandbox_backend: SandboxBackendProtocol) -> None:
+    await sandbox_backend.aexecute(
+        f"git config --global user.name '{OPEN_SWE_BOT_NAME}' && "
+        f"git config --global user.email '{OPEN_SWE_BOT_EMAIL}'",
+    )
+
+
+@asynccontextmanager
+async def git_identity(
+    thread_id: str | None, sandbox_backend: SandboxBackendProtocol
+) -> AsyncIterator[None]:
+    """Write the bot identity while the body configures the proxy.
+
+    The identity needs the box, not the proxy, and the cost is the round trip
+    rather than the two `git config` calls — on a cold sandbox that round trip
+    is over a second of the critical path before the first model call. A body
+    that raises has lost the sandbox, so the write is dropped rather than joined.
+    """
+
+    async def run() -> None:
+        async with aphase(thread_id, "sandbox.git_identity"):
+            await configure_git_identity(sandbox_backend)
+
+    task = asyncio.create_task(run())
+    try:
+        yield
+    except BaseException:
+        task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+        raise
+    await task
 
 
 async def _connect_existing_sandbox(
@@ -401,13 +315,15 @@ async def _connect_existing_sandbox(
     *,
     cached: SandboxBackendProtocol | None,
     sandbox_id: str | None,
-    external: bool = False,
+    github_proxy_repositories: Sequence[str] | None = None,
+    base_proxy_config: dict[str, Any] | None = None,
+    workspace_slug: str | None = None,
 ) -> SandboxBackendProtocol:
     """Reuse the sandbox already bound to ``thread_id``, or fail unreachable.
 
     A ``SandboxGoneError`` propagates untouched so the caller recreates. Nothing
-    pings the sandbox first: writing the git identity below has to reach it anyway,
-    and fails unreachable when it cannot. An external sandbox is used as it is.
+    pings the box first: refreshing the proxy below has to reach it anyway, and
+    raises the same unreachable error when it cannot.
     """
     if cached is not None:
         logger.info("Using cached sandbox backend for thread %s", thread_id)
@@ -416,233 +332,264 @@ async def _connect_existing_sandbox(
         logger.info("Connecting to existing sandbox %s", sandbox_id)
         try:
             async with aphase(thread_id, "sandbox.reconnect", sandbox_id=sandbox_id):
-                sandbox_backend = await connect_existing_sandbox(str(sandbox_id))
+                sandbox_backend = await create_sandbox(str(sandbox_id))
         except SandboxGoneError:
             raise
         except Exception as exc:
             logger.warning("Failed to connect to existing sandbox %s", sandbox_id)
             raise SandboxUnreachableError(thread_id, sandbox_id, str(exc)) from exc
-    if external:
-        return sandbox_backend
-    try:
-        async with aphase(thread_id, "sandbox.git_identity"):
-            await configure_git_identity(sandbox_backend, await _thread_git_identity(thread_id))
-    except Exception as exc:
-        logger.warning(
-            "Failed to write the git identity in the sandbox",
-            extra={"agent_thread_id": thread_id, "sandbox_id": sandbox_backend.id},
-            exc_info=True,
+    async with git_identity(thread_id, sandbox_backend):
+        refreshed = await _refresh_github_proxy_or_fail(
+            sandbox_backend,
+            thread_id,
+            github_proxy_repositories,
+            base_proxy_config,
+            workspace_slug,
         )
-        raise SandboxUnreachableError(thread_id, sandbox_backend.id, str(exc)) from exc
-    return sandbox_backend
+    return refreshed
 
 
-@dataclass(frozen=True, slots=True)
-class TaskWorkerSandbox:
-    """A task worker's share of its coordinator's sandbox.
-
-    The backend writes the worker's ``task_id`` and ``sandbox_host_thread_id`` when its
-    coordinator delegates; the worker may work in the coordinator's sandbox only while the
-    task's membership and both threads' ownership, visibility and GitHub scope agree.
-    """
-
-    thread_id: str
-    worker: ThreadMetadata
-
-    async def host(self, github_proxy_repositories: Sequence[str] | None = None) -> str:
-        """The coordinator whose sandbox the worker may work in; raises ``PermissionError``
-        when it may not."""
-        worker, thread_id = self.worker, self.thread_id
-        context = await TaskMembership.context_for_thread(thread_id)
-        host_id = worker.sandbox_host_thread_id
-        if (
-            context is None
-            or not host_id
-            or context.membership.role != "worker"
-            or context.task.id != worker.task_id
-            or host_id != context.task.coordinator_thread_id
-            or host_id == thread_id
-        ):
-            raise PermissionError("The shared sandbox host does not match this worker's task")
-        host_context = await TaskMembership.context_for_thread(host_id)
-        if (
-            host_context is None
-            or host_context.task.id != context.task.id
-            or host_context.membership.role != "coordinator"
-        ):
-            raise PermissionError("The shared sandbox host is not this task's coordinator")
-        host = ThreadMetadata.model_validate(await get_sandbox_metadata(host_id))
-        if (
-            host.sandbox_host_thread_id
-            or host.task_id
-            or worker.owner_type != host.owner_type
-            or (worker.owner_type == "system" and worker.visibility != "public")
-            or worker.admin_thread != host.admin_thread
-            or worker.visibility != host.visibility
-        ):
-            raise PermissionError("The shared sandbox host has different ownership or permissions")
-        if (
-            await SandboxCredentialPolicy(worker).allows_github()
-            != await SandboxCredentialPolicy(host).allows_github()
-        ):
-            raise PermissionError("The shared sandbox host has different credential permissions")
-        host_repositories = host.github_token_repositories
-        worker_repositories = narrowed_repositories(
-            github_proxy_repositories, worker.github_token_repositories
-        )
-        if worker_repositories is not None and (
-            host_repositories is None
-            or not {repo.lower() for repo in host_repositories}.issubset(
-                repo.lower() for repo in worker_repositories
-            )
-        ):
-            raise PermissionError(
-                "The shared sandbox grants repositories outside this worker's scope"
-            )
-        if worker.owner_type != "system":
-            owner = await worker.owner()
-            host_owner = await host.owner()
-            if owner.id != host_owner.id:
-                raise PermissionError(
-                    "The shared sandbox host has different ownership or permissions"
-                )
-            for target_id, binding in ((thread_id, worker), (host_id, host)):
-                if binding.owner_user_id is None:
-                    await THREADS.update(target_id, {"owner_user_id": str(owner.id)})
-        return host_id
-
-    async def attach(self) -> SandboxBackendProtocol:
-        """Connect the worker to its coordinator's existing sandbox and bind it there."""
-        host_id = await self.host()
-        backend = await ensure_sandbox_for_thread(host_id, require_existing=True)
-        current_host = ThreadMetadata.model_validate(await get_sandbox_metadata(host_id))
-        if current_host.sandbox_id != backend.id:
-            raise RuntimeError("The coordinator's sandbox changed while the worker was attaching")
-        await THREADS.update(
-            self.thread_id,
-            {
-                "sandbox_id": backend.id,
-                SANDBOX_PROXY_CONFIG_METADATA_KEY: current_host.sandbox_base_proxy_config,
-            },
-        )
-        published = set_sandbox_backend(self.thread_id, unwrap_sandbox_backend(backend))
-        if self.worker.running_background_tasks:
-            from openswe.background_tasks import reconcile_background_tasks
-
-            # Ensuring the host's sandbox reconciles only its own commands; reconcile this worker's.
-            _fire_and_forget(
-                reconcile_background_tasks(self.thread_id), "background task reconcile"
-            )
-        return published
-
-
-async def _thread_proxy_scope(
+async def _attach_task_worker_sandbox(
     thread_id: str,
     metadata: Mapping[str, object],
-    repositories: Sequence[str] | None = None,
-    permissions: PermissionMap | None = None,
-) -> tuple[Sequence[str] | None, PermissionMap | None]:
-    if metadata.get("kind") in {REVIEWER_THREAD_KIND, REVIEWER_SHADOW_THREAD_KIND, "review-scout"}:
-        permissions = READ_ONLY_REVIEW_PERMISSIONS
-        reviewed_pr = metadata.get("pr")
-        owner = reviewed_pr.get("owner") if isinstance(reviewed_pr, dict) else None
-        name = reviewed_pr.get("name") if isinstance(reviewed_pr, dict) else None
-        reviewed_repo = (
-            [f"{owner}/{name}"]
-            if isinstance(owner, str) and owner and isinstance(name, str) and name
-            else []
+    *,
+    github_proxy_repositories: Sequence[str] | None,
+    workspace_slug: str | None,
+) -> SandboxBackendProtocol:
+    worker = ThreadMetadata.model_validate(metadata)
+    context = await TaskMembership.context_for_thread(thread_id)
+    host_id = worker.sandbox_host_thread_id
+    if (
+        context is None
+        or not host_id
+        or context.membership.role != "worker"
+        or context.task.id != worker.task_id
+        or host_id != context.task.coordinator_thread_id
+        or host_id == thread_id
+    ):
+        raise PermissionError("The shared sandbox host does not match this worker's task")
+    host_context = await TaskMembership.context_for_thread(host_id)
+    if (
+        host_context is None
+        or host_context.task.id != context.task.id
+        or host_context.membership.role != "coordinator"
+    ):
+        raise PermissionError("The shared sandbox host is not this task's coordinator")
+    host = ThreadMetadata.model_validate(await get_sandbox_metadata(host_id))
+    owner = await worker.owner()
+    host_owner = await host.owner()
+    if (
+        host.sandbox_host_thread_id
+        or host.task_id
+        or owner.id != host_owner.id
+        or worker.workspace != context.task.workspace.slug
+        or (host.workspace or host.environment or "default") != context.task.workspace.slug
+        or (workspace_slug is not None and workspace_slug != context.task.workspace.slug)
+        or worker.admin_thread != host.admin_thread
+        or worker.visibility != host.visibility
+    ):
+        raise PermissionError("The shared sandbox host has different ownership or permissions")
+    host_repositories = host.github_token_repositories
+    worker_repositories = narrowed_repositories(
+        github_proxy_repositories, worker.github_token_repositories
+    )
+    if worker_repositories is not None and (
+        host_repositories is None
+        or not {repo.lower() for repo in host_repositories}.issubset(
+            repo.lower() for repo in worker_repositories
         )
-        repositories = narrowed_repositories(repositories, reviewed_repo)
-    async with aphase(thread_id, "sandbox.token_scope"):
-        recorded = await thread_token_repositories(thread_id)
-        if metadata.get("merge_queue_watchdog") is True:
-            permissions = READ_ONLY_REVIEW_PERMISSIONS
-            recorded = recorded or []
-        repositories = narrowed_repositories(repositories, recorded)
-    return repositories, permissions
+    ):
+        raise PermissionError("The shared sandbox grants repositories outside this worker's scope")
+    for target_id, binding, person in ((thread_id, worker, owner), (host_id, host, host_owner)):
+        if binding.owner_user_id is None:
+            await client.threads.update(target_id, metadata={"owner_user_id": str(person.id)})
+    backend = await ensure_sandbox_for_thread(
+        host_id, workspace_slug=context.task.workspace.slug, require_existing=True
+    )
+    current_host = ThreadMetadata.model_validate(await get_sandbox_metadata(host_id))
+    if current_host.sandbox_id != backend.id:
+        raise RuntimeError("The coordinator's sandbox changed while the worker was attaching")
+    await client.threads.update(
+        thread_id=thread_id,
+        metadata={
+            "sandbox_id": backend.id,
+            SANDBOX_PROXY_CONFIG_METADATA_KEY: current_host.sandbox_base_proxy_config,
+        },
+    )
+    published = set_sandbox_backend(thread_id, unwrap_sandbox_backend(backend))
+    if worker.running_background_tasks:
+        from openswe.background_tasks import reconcile_background_tasks
+
+        # Ensuring the host's sandbox reconciles only its own commands; reconcile this worker's.
+        _fire_and_forget(reconcile_background_tasks(thread_id), "background task reconcile")
+    return published
 
 
 async def ensure_sandbox_for_thread(
     thread_id: str,
     *,
-    abandon_unreachable: bool = False,
+    github_proxy_repositories: Sequence[str] | None = None,
+    workspace_slug: str | None = None,
+    allow_replacement: bool = False,
+    record_stale_boot: bool = False,
     require_existing: bool = False,
 ) -> SandboxBackendProtocol:
-    """Connect to the sandbox bound to ``thread_id``; the backend never creates one.
+    """Get-or-create a healthy sandbox bound to ``thread_id``.
+
+    Three cases (dispatch uses ``multitask_strategy="interrupt"``, so a thread
+    never provisions two sandboxes concurrently — no cross-process sentinel is
+    needed):
 
     1. Metadata has an id -> reuse this process's connection to that sandbox if
-       it has one, else reconnect; then write the git identity.
-    2. A task worker (metadata has ``task_id``) -> attach to its coordinator's
-       existing sandbox.
-    3. No sandbox yet -> ``SandboxUnreachableError``: MDA creates the thread's sandbox
-       when its run starts, and binds the thread to it before preparing.
+       it has one, else reconnect; then refresh proxy.
+    2. No sandbox at all -> create one and persist the id.
+    3. A task worker (metadata has ``task_id``) -> attach to its coordinator's
+       existing sandbox; it never creates or replaces one.
 
-    A sandbox that can't be reached raises ``SandboxUnreachableError``: swapping in an
-    empty one would destroy whatever the agent had not yet committed. MDA recovers
-    its own sandboxes. A sandbox the backend made before MDA owned them that is *deleted*
-    (``SandboxGoneError``) holds nothing, so the thread is handed to MDA: unbound,
-    its next run starts in MDA's sandbox rather than reconnecting to the deleted one.
+    A sandbox that exists but can't be reached raises ``SandboxUnreachableError``
+    instead of being replaced, because a replacement is empty and swapping one in
+    silently destroys whatever the agent had not yet committed. A *deleted* one
+    (``SandboxGoneError``) is always replaced: it holds nothing, and the stale id
+    in thread metadata is what every later run keeps reconnecting to, so refusing
+    would brick the thread permanently.
 
-    ``abandon_unreachable`` hands over a merely unreachable sandbox too, for callers
-    whose sandbox holds nothing but a re-derivable checkout — the read-only
-    reviewer and review scout.
+    ``allow_replacement`` extends replacement to merely unreachable sandboxes,
+    for callers whose sandbox holds nothing but a re-derivable checkout — the
+    read-only reviewer, which re-preps the repo every run.
 
-    ``require_existing`` is for a task worker attaching to its coordinator's sandbox,
-    which it must never hand over.
+    ``record_stale_boot`` is for callers that collect ``take_stale_boot``.
 
-    The git identity is written on every connection: reused sandboxes can lose their
-    global config, and Vercel rejects commits whose email cannot resolve to a GitHub
-    account. MDA writes the proxy config (``ManagedSandbox``).
+    ``require_existing`` raises ``SandboxUnreachableError`` instead of creating or
+    replacing a sandbox.
+
+    For LangSmith sandboxes, also refreshes the GitHub App proxy auth. Newly
+    created sandboxes boot from the workspace's snapshot when one is ready,
+    otherwise LangSmith's own base snapshot.
+    Re-applies git identity every run because reused/reconnected sandboxes can
+    lose their ``--global`` config, and Vercel preview deploys reject commits
+    whose author email can't be resolved to a GitHub account.
     """
     async with aphase(thread_id, "sandbox.thread_metadata"):
         sandbox_metadata = await get_sandbox_metadata(thread_id)
     if sandbox_metadata.get("task_id") is not None:
-        worker = TaskWorkerSandbox(thread_id, ThreadMetadata.model_validate(sandbox_metadata))
-        return await worker.attach()
+        return await _attach_task_worker_sandbox(
+            thread_id,
+            sandbox_metadata,
+            github_proxy_repositories=github_proxy_repositories,
+            workspace_slug=workspace_slug,
+        )
     raw_sandbox_id = sandbox_metadata.get("sandbox_id")
     sandbox_id = raw_sandbox_id if isinstance(raw_sandbox_id, str) else None
-    if sandbox_id is None:
+    if require_existing and sandbox_id is None:
         raise SandboxUnreachableError(
-            thread_id,
-            None,
-            "The coordinator must attach its sandbox first"
-            if require_existing
-            else "Managed Deep Agents could not open this thread's sandbox"
-            if sandbox_metadata.get("sandbox_owner") == "mda"
-            else "Managed Deep Agents opens this thread's sandbox when its run starts",
+            thread_id, None, "The coordinator must attach its sandbox first"
         )
-    external = sandbox_metadata.get("sandbox_owner") == "external"
-    try:
-        sandbox_backend = await _connect_existing_sandbox(
-            thread_id,
-            cached=SANDBOX_CONNECTIONS.get(sandbox_id),
-            sandbox_id=sandbox_id,
-            external=external,
+    bridge_id = Bridge.bridge_id_of(sandbox_id)
+    if bridge_id is not None:
+        # The sandbox is the user's own machine: there is nothing to boot, no
+        # managed proxy to reconfigure, and no global git config of theirs to
+        # rewrite. An unreachable bridge fails the run, as any bound sandbox does.
+        async with aphase(thread_id, "sandbox.bridge_connect", sandbox_id=sandbox_id):
+            bridged = await BridgeSandboxBackend.connect(thread_id, bridge_id)
+        async with aphase(thread_id, "sandbox.handoff"):
+            await complete_handoff(thread_id, sandbox_metadata, bridged)
+        return set_sandbox_backend(thread_id, bridged)
+    metadata_proxy_config = sandbox_metadata.get(SANDBOX_PROXY_CONFIG_METADATA_KEY)
+    base_proxy_config = (
+        metadata_proxy_config
+        if isinstance(metadata_proxy_config, dict)
+        else get_recorded_proxy_base_config(thread_id)
+    )
+    owner_login = _owner_login(sandbox_metadata)
+    created = False
+    created_proxy_config: dict[str, Any] | None = None
+    async with aphase(thread_id, "sandbox.token_scope"):
+        github_proxy_repositories = narrowed_repositories(
+            github_proxy_repositories, await thread_token_repositories(thread_id)
         )
-    except (SandboxGoneError, SandboxUnreachableError) as exc:
-        if require_existing:
-            raise SandboxUnreachableError(
+
+    if sandbox_id is None:
+        logger.info("Creating new sandbox for thread %s", thread_id)
+        sandbox_backend = await _create_sandbox_with_proxy(
+            thread_id=thread_id,
+            github_proxy_repositories=github_proxy_repositories,
+            workspace_slug=workspace_slug,
+            owner_login=owner_login,
+            record_stale_boot=record_stale_boot,
+        )
+        created = True
+        created_proxy_config = get_recorded_proxy_base_config(thread_id)
+        logger.info("Sandbox created: %s", sandbox_backend.id)
+    else:
+        try:
+            sandbox_backend = await _connect_existing_sandbox(
                 thread_id,
+                cached=SANDBOX_CONNECTIONS.get(sandbox_id),
+                sandbox_id=sandbox_id,
+                github_proxy_repositories=github_proxy_repositories,
+                base_proxy_config=base_proxy_config,
+                workspace_slug=workspace_slug,
+            )
+        except (SandboxGoneError, SandboxUnreachableError) as exc:
+            if require_existing:
+                raise SandboxUnreachableError(
+                    thread_id,
+                    sandbox_id,
+                    "The coordinator must recover its sandbox before workers attach",
+                ) from exc
+            gone = isinstance(exc, SandboxGoneError)
+            if not (gone or allow_replacement):
+                raise
+            logger.warning(
+                "Replacing %s sandbox %s for thread %s",
+                "deleted" if gone else "unreachable",
                 sandbox_id,
-                "The coordinator must recover its sandbox before workers attach",
-            ) from exc
-        owned_by_mda = sandbox_metadata.get("sandbox_owner") == "mda"
-        if (
-            not owned_by_mda
-            and not external
-            and (isinstance(exc, SandboxGoneError) or abandon_unreachable)
-        ):
-            await BackendSandbox(thread_id, sandbox_id).release()
-            raise SandboxHandedOverError(thread_id, sandbox_id, str(exc)) from exc
-        # Nothing replaces a sandbox of MDA's: the thread stays bound to it.
-        raise SandboxUnreachableError(thread_id, sandbox_id, str(exc)) from exc
+                thread_id,
+            )
+            try:
+                sandbox_backend = await _create_sandbox_with_proxy(
+                    thread_id=thread_id,
+                    github_proxy_repositories=github_proxy_repositories,
+                    workspace_slug=workspace_slug,
+                    owner_login=owner_login,
+                    record_stale_boot=record_stale_boot,
+                )
+                created = True
+                created_proxy_config = get_recorded_proxy_base_config(thread_id)
+            except Exception as create_exc:
+                # Keep the failure typed so callers still recognize "this run has no
+                # sandbox" and can notify the user.
+                logger.warning(
+                    "Failed to replace sandbox %s for thread %s",
+                    sandbox_id,
+                    thread_id,
+                    exc_info=True,
+                )
+                raise SandboxUnreachableError(
+                    thread_id, sandbox_id, str(create_exc)
+                ) from create_exc
+            logger.info("Replacement sandbox created: %s", sandbox_backend.id)
+
+    # Bind the thread only once the sandbox is created and initialized: a run
+    # that dies earlier leaves no id to reconnect to, so the next run creates
+    # rather than adopting a half-built box.
+    if created:
+        bind_metadata: dict[str, Any] = {"sandbox_id": sandbox_backend.id}
+        if created_proxy_config is not None:
+            bind_metadata[SANDBOX_PROXY_CONFIG_METADATA_KEY] = created_proxy_config
+        async with aphase(thread_id, "sandbox.bind_thread"):
+            await client.threads.update(thread_id=thread_id, metadata=bind_metadata)
 
     # Publishing last is what makes a failure above visible. Callers reach the
     # proxy's cached backend without awaiting the startup task that produced it,
     # so a backend published before this point would be used by the rest of the
     # run while the initialization that failed is only logged.
+    from openswe.sandboxes.tool_access import provision_tool_url
     from openswe.utils.background_task_state import RUNNING_BACKGROUND_TASKS_KEY
 
+    async with aphase(thread_id, "sandbox.handoff"):
+        await complete_handoff(thread_id, sandbox_metadata, sandbox_backend)
+    await provision_tool_url(thread_id, sandbox_backend)
     published = set_sandbox_backend(thread_id, sandbox_backend)
     if sandbox_metadata.get(RUNNING_BACKGROUND_TASKS_KEY):
         from openswe.background_tasks import reconcile_background_tasks
@@ -652,187 +599,97 @@ async def ensure_sandbox_for_thread(
     return published
 
 
-async def bind_mda_sandbox(
+class SandboxRecreationStopError(RuntimeError):
+    def __init__(self, old_sandbox_id: str, new_sandbox_id: str, reason: str) -> None:
+        super().__init__(reason)
+        self.old_sandbox_id = old_sandbox_id
+        self.new_sandbox_id = new_sandbox_id
+
+
+async def recreate_sandbox_for_thread(
     thread_id: str,
-    sandbox_id: str | None,
     *,
-    open_error: str | None = None,
-) -> None:
-    """Bind a thread to the sandbox Managed Deep Agents opened for it, and mark the thread MDA's.
-
-    MDA names and creates the sandbox, and writes its proxy config; the next connection
-    writes its git identity, as it does on any reused sandbox. A sandbox under the name the
-    thread is bound to, such as one MDA adopted, keeps the creation authority and proxy
-    rules recorded for it; a new one is bound with the run's. With no ``sandbox_id`` MDA
-    could not open the sandbox (``open_error`` says why), and the thread stays MDA's:
-    preparing connects to the sandbox it was bound to before, unless LangSmith confirms it
-    deleted (``SandboxDeletedError``), since nothing replaces it, and a thread bound to none is
-    unreachable rather than given one here. A task worker attaches to its coordinator's
-    sandbox through the backend.
-    """
-    raw = await get_sandbox_metadata(thread_id)
-    metadata = ThreadMetadata.model_validate(raw)
-    if "user_mount_scope" in raw and (
-        metadata.task_id is not None or metadata.sandbox_owner != "mda"
-    ):
-        raise SandboxUnreachableError(
-            thread_id,
-            sandbox_id,
-            "Private mount authority changed",
-            reason="Cannot reuse a mounted sandbox under a different authority.",
+    workspace_slug: str | None = None,
+    source: SandboxSource = "workspace",
+) -> tuple[str, str]:
+    """Bind a fresh sandbox, then raise with its IDs if stopping the old one failed."""
+    cached = SANDBOX_BACKENDS.get(thread_id)
+    metadata = await get_sandbox_metadata(thread_id)
+    if metadata.get("task_id") is not None:
+        raise PermissionError(
+            "Task workers cannot recreate the shared sandbox; the coordinator must recover it"
         )
-    if metadata.task_id is not None:
-        return
-    if metadata.sandbox_owner == "external":
-        if metadata.sandbox_id is None or (sandbox_id is None and open_error is not None):
-            raise SandboxUnreachableError(
-                thread_id,
-                metadata.sandbox_id,
-                "Could not open this thread's external sandbox",
-                reason=open_error,
-            )
-        if sandbox_id not in (None, metadata.sandbox_id):
-            raise SandboxUnreachableError(
-                thread_id,
-                metadata.sandbox_id,
-                "Managed Deep Agents opened a different sandbox than this thread is bound to",
-                reason=f"Expected {metadata.sandbox_id}; opened {sandbox_id}. The binding was preserved.",
-            )
-        return
-    if (
-        metadata.sandbox_owner == "mda"
-        and metadata.sandbox_id is not None
-        and sandbox_id not in (None, metadata.sandbox_id)
-    ):
-        raise SandboxUnreachableError(
-            thread_id,
-            metadata.sandbox_id,
-            "Managed Deep Agents opened a different sandbox than this thread is bound to",
-            reason=f"Expected {metadata.sandbox_id}; opened {sandbox_id}. The binding was preserved.",
+    raw_sandbox_id = metadata.get("sandbox_id")
+    metadata_sandbox_id = raw_sandbox_id if isinstance(raw_sandbox_id, str) else None
+    old_sandbox_id = cached.id if cached is not None and cached.has_backend else metadata_sandbox_id
+    if not old_sandbox_id:
+        raise ValueError(f"Thread {thread_id} has no sandbox to recreate")
+    if Bridge.bridge_id_of(old_sandbox_id) is not None:
+        raise ValueError("A thread bridged to a local machine cannot be given a cloud sandbox")
+
+    from openswe.sandboxes.providers.langsmith import get_async_sandbox_client
+
+    stop_error = None
+    try:
+        async with asyncio.timeout(10):
+            if ENV.SANDBOX_TYPE.get() != "langsmith":
+                stop_error = "Stopping this sandbox provider is not supported"
+                logger.warning(
+                    "Stopping this sandbox provider is not supported",
+                    extra={"sandbox_id": old_sandbox_id, "thread_id": thread_id},
+                )
+            else:
+                async with get_async_sandbox_client() as sandbox_client:
+                    await sandbox_client.stop_sandbox(old_sandbox_id)
+    except Exception as exc:
+        stop_error = (
+            "Stopping the old sandbox timed out after 10 seconds"
+            if isinstance(exc, TimeoutError)
+            else str(exc)
         )
-    if sandbox_id is None and open_error is not None and await metadata.mda_sandbox_deleted():
-        raise SandboxDeletedError(
-            thread_id,
-            metadata.sandbox_id,
-            "LangSmith deleted this thread's sandbox",
-            reason=open_error,
+        logger.warning(
+            "Failed to stop old sandbox before recreation",
+            extra={"sandbox_id": old_sandbox_id, "thread_id": thread_id},
+            exc_info=True,
         )
-    if not (metadata.sandbox_owner == "mda" and sandbox_id in (None, metadata.sandbox_id)):
-        await _bind_mda_sandbox(thread_id, sandbox_id, raw)
-    from openswe.sandboxes.user_mount import UserMount, eligible
-
-    if "user_mount_scope" in raw or (raw.get("user_files_owner") and eligible(raw)):
-        try:
-            bound = sandbox_id or metadata.sandbox_id
-            if not bound:
-                raise PermissionError("Missing user sandbox binding")
-            async with asyncio.timeout(255):
-                await UserMount.attach(thread_id, bound)
-        except Exception as exc:
-            raise SandboxUnreachableError(
-                thread_id,
-                sandbox_id,
-                "Private mount unavailable",
-                reason="Could not mount /mnt/user; refusing to use a local directory instead.",
-            ) from exc
-    if sandbox_id is None and metadata.sandbox_id is None:
-        raise SandboxUnreachableError(
-            thread_id,
-            None,
-            "Managed Deep Agents could not open this thread's sandbox",
-            reason=open_error,
-        )
-
-
-async def _bind_mda_sandbox(
-    thread_id: str, sandbox_id: str | None, raw: Mapping[str, object]
-) -> None:
-    metadata = ThreadMetadata.model_validate(raw)
-    bind_metadata: JsonObject = {"sandbox_owner": "mda"}
-    if sandbox_id is None or sandbox_id == metadata.sandbox_id:
-        await THREADS.update(thread_id=thread_id, metadata=bind_metadata)
-        return
-    config = await SandboxCreateConfig.for_thread(raw, thread_id=thread_id)
-    bind_metadata["sandbox_id"] = sandbox_id
-    bind_metadata[SANDBOX_PROXY_CONFIG_METADATA_KEY] = config.proxy_config or {}
-    async with aphase(thread_id, "sandbox.bind_thread"):
-        await SANDBOX_EXECUTION.bind(
-            thread_id, sandbox_id, config.authority_profile(), bind_metadata
-        )
-    if metadata.sandbox_id is not None:
-        SANDBOX_CONNECTIONS.pop(metadata.sandbox_id, None)
-    config.record_boot(thread_id)
-    logger.info(
-        "Bound a thread to a new sandbox",
-        extra={
-            "thread_id": thread_id,
-            "sandbox_id": sandbox_id,
-            "thread_kind": raw.get("kind"),
-            "preserve_memory_on_stop": config.langsmith_options().extra_fields.get(
-                "preserve_memory_on_stop"
-            ),
-        },
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class BackendSandbox(ThreadSandbox):
-    """A sandbox the backend made for a thread before Managed Deep Agents owned them."""
-
-    async def hand_to_mda(self) -> str | None:
-        """Make MDA the owner of the thread's sandbox; the name MDA adopts it by, or None when
-        the thread is unbound and its run starts in a fresh sandbox MDA creates.
-
-        MDA keeps one sandbox per thread, so it adopts this one under its own name unless
-        another thread is bound to it too or LangSmith says it is gone. A sandbox LangSmith
-        cannot account for is adopted, never abandoned: MDA's adoption raises rather than
-        create a second sandbox while it cannot find the first.
-        """
-        from openswe.sandboxes.providers.langsmith import sandbox_exists
-
-        if await self.shared():
+    else:
+        if stop_error is None:
             logger.info(
-                "Another thread is bound to this thread's sandbox, so Managed Deep Agents "
-                "starts it in a fresh one",
-                extra={"thread_id": self.thread_id, "sandbox_id": self.sandbox_id},
+                "Stopped old sandbox before recreation", extra={"sandbox_id": old_sandbox_id}
             )
-            await self.release()
-            return None
-        try:
-            gone = not await sandbox_exists(self.sandbox_id)
-        except Exception:
-            logger.warning(
-                "Could not tell whether a thread's old sandbox still exists",
-                extra={"thread_id": self.thread_id, "sandbox_id": self.sandbox_id},
-                exc_info=True,
-            )
-            gone = False
-        if gone:
-            await self.release()
-            return None
-        await self.adopt()
-        return self.sandbox_id
 
-    async def adopt(self) -> None:
-        """Bind the thread to the sandbox as MDA's, under the name it has.
+    new_sandbox = await _create_sandbox_with_proxy(
+        thread_id=thread_id,
+        github_proxy_repositories=await thread_token_repositories(thread_id),
+        workspace_slug=workspace_slug,
+        source=source,
+        owner_login=_owner_login(metadata),
+    )
+    if new_sandbox.id == old_sandbox_id:
+        raise RuntimeError("Sandbox provider did not create a distinct sandbox")
 
-        The binding keeps the creation authority and proxy rules recorded for the sandbox, as
-        it does for any sandbox MDA reports under the name the thread is bound to.
-        """
-        self._forget()
-        await bind_mda_sandbox(self.thread_id, self.sandbox_id)
-        logger.info(
-            "Managed Deep Agents adopted a thread's sandbox",
-            extra={"thread_id": self.thread_id, "sandbox_id": self.sandbox_id},
-        )
+    await configure_git_identity(new_sandbox)
+    sandbox_metadata: dict[str, Any] = {"sandbox_id": new_sandbox.id}
+    base_proxy_config = get_recorded_proxy_base_config(thread_id)
+    if base_proxy_config is not None:
+        sandbox_metadata[SANDBOX_PROXY_CONFIG_METADATA_KEY] = base_proxy_config
+    await client.threads.update(
+        thread_id=thread_id,
+        metadata=sandbox_metadata,
+    )
+    set_sandbox_backend(thread_id, new_sandbox)
+    from openswe.sandboxes.tool_access import provision_tool_url
 
-    async def release(self) -> None:
-        """Unbind the thread from the sandbox, so its next run starts in a fresh one of MDA's."""
-        await self.unbind()
-        logger.info(
-            "Handed a thread to Managed Deep Agents",
-            extra={"thread_id": self.thread_id, "sandbox_id": self.sandbox_id},
-        )
+    await provision_tool_url(thread_id, new_sandbox)
+    logger.info(
+        "Rebound thread %s from sandbox %s to sandbox %s",
+        thread_id,
+        old_sandbox_id,
+        new_sandbox.id,
+    )
+    if stop_error is not None:
+        raise SandboxRecreationStopError(old_sandbox_id, new_sandbox.id, stop_error)
+    return old_sandbox_id, new_sandbox.id
 
 
 def get_cached_sandbox_backend(

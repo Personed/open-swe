@@ -1,60 +1,33 @@
-import asyncio
 import logging
 import re
-from typing import Final, Literal, NotRequired, TypedDict
+from typing import Literal, TypedDict
 
 from fastapi import HTTPException
 
-from openswe.audit_logs.tools import audit_tool
 from openswe.run_config import RunConfig
-from openswe.schedules.delivery import CreatorDelivery, DeliveryRefused
-from openswe.slack.availability import SlackUserInfo
 from openswe.slack.blocks import block_payload
 from openswe.slack.cards import origin_footer, run_slack_location
-from openswe.slack.channels import SlackChannel as ChannelDirectory
 from openswe.slack.client import (
     SLACK_USER_ID_RE,
     convert_mentions_to_slack_format,
-    get_slack_user_info,
-    post_slack_thread_message_with_ts,
+    get_slack_user_names,
     post_slack_top_level_message_with_ts,
 )
-from openswe.slack.http import (
-    SLACK_REQUEST_ERRORS,
-    SlackClient,
-    SlackConfigurationError,
-    SlackRequestError,
-    slack_error,
-)
+from openswe.slack.http import SLACK_REQUEST_ERRORS, SlackClient, SlackRequestError, slack_error
 from openswe.slack.markdown import markdown_blocks, markdown_to_mrkdwn
 from openswe.slack.payloads import SlackChannelPayload
-from openswe.tools import access as tool_access
+from openswe.tools.sandbox_preference import sandbox_only
 from openswe.users import User
 
 logger = logging.getLogger(__name__)
 
 _CHANNEL_ID_RE = re.compile(r"^[CG][A-Z0-9]{1,99}$")
-_SLACK_TEXT_MAX_CHARS: Final = 40_000
-_AUTOMATION_HEADLINE_MAX_CHARS: Final = 400
 
 
 class SlackChannel(TypedDict):
     id: str
     name: str
     is_private: bool
-
-
-class SlackDirectoryChannel(TypedDict):
-    id: str
-    name: str
-    purpose: str
-    topic: str
-    num_members: int | None
-
-
-class SlackDirectoryResults(TypedDict):
-    success: Literal[True]
-    channels: list[SlackDirectoryChannel]
 
 
 class SlackChannelError(TypedDict):
@@ -72,9 +45,6 @@ class SlackChannelMember(TypedDict):
     id: str
     name: str
     github_login: str | None
-    status_text: str | None
-    status_emoji: str | None
-    status_expiration: int | None
 
 
 class SlackChannelMemberList(TypedDict):
@@ -88,49 +58,11 @@ class SlackMessageReceipt(TypedDict):
     success: Literal[True]
     channel_id: str
     message_ts: str
-    details_ts: NotRequired[str]
-    details_error: NotRequired[str]
 
 
-@tool_access.access(tool_access.Policy(trusted="anywhere"), per_call=lambda _: None)
-async def slack_search_channel_directory(
-    query: str, limit: int = 10
-) -> SlackDirectoryResults | SlackChannelError:
-    """Search the cached directory for public, internal Slack channels."""
-    cfg = RunConfig.from_runtime()
-    slack = cfg.slack_thread
-    if slack is not None and not slack.is_dm:
-        try:
-            destination = await ChannelDirectory.load(slack.channel_id)
-        except SlackConfigurationError:
-            logger.warning("Slack channel verification failed: bot token is unavailable")
-            destination = None
-        if destination is None or destination.id != slack.channel_id or not destination.public:
-            return {
-                "success": False,
-                "error": "The Slack thread's channel cannot be verified as public and internal.",
-            }
-    matches = await ChannelDirectory.search_directory(query, limit)
-    channels: list[SlackDirectoryChannel] = []
-    for channel in matches:
-        details = channel.details
-        members = channel.payload.get("num_members")
-        channels.append(
-            {
-                "id": channel.id,
-                "name": details.name or channel.name,
-                "purpose": details.purpose,
-                "topic": details.topic,
-                "num_members": members
-                if isinstance(members, int) and not isinstance(members, bool)
-                else None,
-            }
-        )
-    return {"success": True, "channels": channels}
-
-
+@sandbox_only
 async def slack_list_channels(cursor: str | None = None) -> SlackChannelList | SlackChannelError:
-    """List a page of public and private channels the Robin bot belongs to."""
+    """List a page of public and private channels the Open SWE bot belongs to."""
     try:
         async with SlackClient.bot() as client:
             response = await client.users_conversations(
@@ -172,10 +104,10 @@ async def slack_list_channels(cursor: str | None = None) -> SlackChannelList | S
     next_cursor = metadata.get("next_cursor", "") if isinstance(metadata, dict) else None
     if not isinstance(next_cursor, str):
         return {"success": False, "error": "invalid_slack_response"}
-    await ChannelDirectory.save_all(*({**channel, "is_member": True} for channel in raw_channels))
     return {"success": True, "channels": channels, "next_cursor": next_cursor}
 
 
+@sandbox_only
 async def slack_list_channel_members(
     channel_id: str, cursor: str | None = None
 ) -> SlackChannelMemberList | SlackChannelError:
@@ -222,20 +154,11 @@ async def slack_list_channel_members(
     next_cursor = metadata.get("next_cursor", "") if isinstance(metadata, dict) else None
     if not isinstance(next_cursor, str):
         return {"success": False, "error": "invalid_slack_response"}
-    infos = await asyncio.gather(*(get_slack_user_info(member) for member in member_ids))
-    members: list[SlackChannelMember] = []
-    for member, info in zip(member_ids, infos, strict=True):
-        user = SlackUserInfo.model_validate(info) if info is not None else None
-        members.append(
-            {
-                "id": member,
-                "name": user.display_name or member if user else member,
-                "github_login": await User.login_for_slack(member),
-                "status_text": user.profile.status_text if user else None,
-                "status_emoji": user.profile.status_emoji if user else None,
-                "status_expiration": user.profile.status_expiration if user else None,
-            }
-        )
+    names = await get_slack_user_names(member_ids)
+    members: list[SlackChannelMember] = [
+        {"id": member, "name": names[member], "github_login": await User.login_for_slack(member)}
+        for member in member_ids
+    ]
     return {
         "success": True,
         "channel_id": channel_id,
@@ -244,55 +167,17 @@ async def slack_list_channel_members(
     }
 
 
-async def _dm_automation_creator(
-    slack_user_id: str, message: str
-) -> SlackMessageReceipt | SlackChannelError:
-    """DM an automation run's result to the automation's creator, the one person it may reach."""
-    if not message.strip():
-        return {"success": False, "error": "message is required"}
-    cfg = RunConfig.from_runtime()
-    try:
-        delivery = await CreatorDelivery.for_run(cfg)
-        if delivery.slack_user_id != slack_user_id:
-            return {
-                "success": False,
-                "error": "An automation run can DM only the automation's creator.",
-            }
-        dm_channel_id, message_ts = await delivery.send(message)
-    except DeliveryRefused as exc:
-        return {"success": False, "error": str(exc)}
-    except SlackRequestError as exc:
-        logger.warning(
-            "Slack refused an automation result DM",
-            extra={
-                "schedule_id": cfg.schedule_id,
-                "agent_thread_id": cfg.thread_id,
-                "slack_error": exc.code,
-            },
-        )
-        return {"success": False, "error": exc.code or "post_failed"}
-    return {"success": True, "channel_id": dm_channel_id, "message_ts": message_ts}
-
-
-@audit_tool()
 async def slack_post_message(
-    channel_id: str, message: str, details: str | None = None
+    channel_id: str, message: str
 ) -> SlackMessageReceipt | SlackChannelError:
-    """Post a standalone message to a channel the bot belongs to, with any details in its thread."""
+    """Post a standalone message to a channel the Open SWE bot belongs to."""
     channel_id = channel_id.strip()
-    if SLACK_USER_ID_RE.fullmatch(channel_id):
-        full = f"{message.strip()}\n\n{details.strip()}" if details and details.strip() else message
-        return await _dm_automation_creator(channel_id, full)
     if not _CHANNEL_ID_RE.fullmatch(channel_id):
         return {"success": False, "error": "channel_id must be a Slack channel ID"}
     if not message.strip():
         return {"success": False, "error": "message is required"}
     message = convert_mentions_to_slack_format(message)
-    details = convert_mentions_to_slack_format(details.strip()) if details else ""
-    if len(message) > _SLACK_TEXT_MAX_CHARS or len(details) > _SLACK_TEXT_MAX_CHARS:
-        return {"success": False, "error": "msg_too_long"}
-    details_text = markdown_to_mrkdwn(details)
-    if len(details_text) > _SLACK_TEXT_MAX_CHARS:
+    if len(message) > 40_000:
         return {"success": False, "error": "msg_too_long"}
     # conversations.info does not guarantee an is_member field.
     cursor: str | None = None
@@ -310,58 +195,20 @@ async def slack_post_message(
             return {"success": False, "error": "invalid_slack_response"}
         seen_cursors.add(cursor)
 
+    blocks = markdown_blocks(message) or []
     cfg = RunConfig.from_runtime()
-    if not cfg.thread_id:
-        return {"success": False, "error": "origin_thread_required"}
-    if cfg.schedule_id and len(message) > _AUTOMATION_HEADLINE_MAX_CHARS:
-        return {
-            "success": False,
-            "error": (
-                f"An automation's channel post must be a short headline of at most "
-                f"{_AUTOMATION_HEADLINE_MAX_CHARS} characters. Put the rest in `details`, "
-                "which is posted as a reply in the headline's thread."
-            ),
-        }
-    location = await run_slack_location(cfg, cfg.thread_id)
-    footer = await origin_footer(cfg.thread_id, location)
-    if not footer:
-        return {"success": False, "error": "origin_link_unavailable"}
-    footer_text = " · ".join(
-        element["text"]
-        for block in footer
-        if block["type"] == "context"
-        for element in block["elements"]
-    )
-    blocks = [*(markdown_blocks(message) or []), *footer]
-    fallback_text = f"{markdown_to_mrkdwn(message)}\n\n{footer_text}"
-    if len(fallback_text) > _SLACK_TEXT_MAX_CHARS:
-        return {"success": False, "error": "msg_too_long"}
+    if cfg.thread_id:
+        location = await run_slack_location(cfg, cfg.thread_id)
+        if location[0] and location[1] and location[0] != channel_id:
+            blocks.extend(await origin_footer(cfg.thread_id, location))
     try:
         message_ts = await post_slack_top_level_message_with_ts(
             channel_id,
-            fallback_text,
+            markdown_to_mrkdwn(message),
             unfurl_links=False,
             unfurl_media=False,
             blocks=block_payload(blocks) if blocks else None,
         )
     except SlackRequestError as exc:
         return {"success": False, "error": exc.code or "post_failed"}
-    receipt: SlackMessageReceipt = {
-        "success": True,
-        "channel_id": channel_id,
-        "message_ts": message_ts,
-    }
-    if not details:
-        return receipt
-    details_blocks = markdown_blocks(details)
-    try:
-        receipt["details_ts"] = await post_slack_thread_message_with_ts(
-            channel_id,
-            message_ts,
-            details_text,
-            blocks=block_payload(details_blocks) if details_blocks else None,
-            unfurl=False,
-        )
-    except SlackRequestError as exc:
-        receipt["details_error"] = exc.code or "post_failed"
-    return receipt
+    return {"success": True, "channel_id": channel_id, "message_ts": message_ts}

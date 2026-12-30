@@ -5,12 +5,11 @@ from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event, make_url, text
+from sqlalchemy import make_url, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from openswe.database import postgres
-from openswe.webhooks import event_log
 
 TEST_SCHEMA = "open_swe_test"
 
@@ -37,9 +36,8 @@ class MigratedTemplate:
                 await conn.execute(text(f'CREATE DATABASE "{name}"'))
             engine = create_async_engine(cls.database_uri(uri, name), poolclass=NullPool)
             try:
-                async with engine.connect() as conn:
+                async with engine.begin() as conn:
                     await conn.execute(text(f"CREATE SCHEMA {TEST_SCHEMA}"))
-                    await conn.commit()
                     await conn.run_sync(postgres.upgrade, postgres.load_migrations(), TEST_SCHEMA)
             finally:
                 await engine.dispose()
@@ -79,12 +77,9 @@ async def isolated_database(uri: str, monkeypatch: pytest.MonkeyPatch) -> AsyncI
         engine = create_async_engine(
             postgres.uri() or uri, connect_args={"server_settings": {"TimeZone": "UTC"}}
         )
-        event.listen(engine.sync_engine, "connect", postgres._set_search_path)
         monkeypatch.setattr(postgres, "SCHEMA", TEST_SCHEMA)
         monkeypatch.setattr(postgres, "_ENGINE", engine)
         monkeypatch.setattr(postgres, "_ENGINE_URI", postgres.uri())
-        # The process remembers rotating event_log partitions, but this database has none yet.
-        monkeypatch.setattr(event_log, "_ROTATED_AT", None)
         try:
             yield
         finally:

@@ -3,13 +3,14 @@
 import base64
 import json
 import logging
+from functools import cache
+from importlib import resources
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
 from openswe.github.http import GitHubClient
 from openswe.github.pull_request_diff import build_compare_diff_files, build_pr_diff_files
-from openswe.sandboxes import scripts as sandbox_scripts
 from openswe.slack.client import parse_github_pr_url
 from openswe.threads.access import _authorized_thread, _readable_thread_metadata
 from openswe.threads.proxy import _PROXY_REQUEST_TIMEOUT
@@ -26,20 +27,25 @@ _RECOVERY_PATCH_TIMEOUT_SECONDS = 120
 _UNSAFE_REF_CHARACTERS = set(" ~^:?*[\\\x7f") | {chr(code) for code in range(32)}
 
 
-async def connect_sandbox(sandbox_id: str) -> SandboxBackendProtocol:
+async def connect_sandbox(sandbox_id: str, *, thread_id: str) -> SandboxBackendProtocol:
     # deferred: pulls deepagents -> langchain_anthropic -> anthropic at import time
     from openswe.sandboxes.connect import connect_sandbox as _connect_sandbox
 
-    return await _connect_sandbox(sandbox_id)
+    return await _connect_sandbox(sandbox_id, thread_id=thread_id)
 
 
+@cache
 def _recovery_patch_script() -> str:
-    return sandbox_scripts.source("recovery_patch.py")
+    return (
+        resources.files("openswe.resources")
+        .joinpath("recovery_patch.py")
+        .read_text(encoding="utf-8")
+    )
 
 
 def _recovery_patch_filename(thread_id: str) -> str:
     safe = "".join(c if c.isalnum() or c in {"-", "_", "."} else "-" for c in thread_id)
-    return f"robin-{(safe or 'thread')[:80]}.patch"
+    return f"open-swe-{(safe or 'thread')[:80]}.patch"
 
 
 def _response_output(result: Any) -> str:
@@ -102,7 +108,7 @@ async def get_dashboard_thread_recovery_patch(
         raise HTTPException(404, "thread has no recoverable sandbox")
 
     try:
-        sandbox = await connect_sandbox(sandbox_id)
+        sandbox = await connect_sandbox(sandbox_id, thread_id=thread_id)
     except Exception as exc:  # noqa: BLE001
         logger.debug("Could not connect to sandbox %s for recovery", sandbox_id, exc_info=True)
         raise HTTPException(502, "could not connect to thread sandbox") from exc
@@ -174,15 +180,11 @@ async def get_dashboard_thread_working_tree_diff(
     if not isinstance(sandbox_id, str) or not sandbox_id:
         return _missing_diff()
     try:
-        sandbox = await connect_sandbox(sandbox_id)
+        sandbox = await connect_sandbox(sandbox_id, thread_id=thread_id)
     except Exception as exc:  # noqa: BLE001
         logger.exception("Could not connect to sandbox %s for working tree diff", sandbox_id)
         raise HTTPException(503, "Could not connect to the workspace.") from exc
-    from openswe.sandboxes.external import ExternalSandbox
-
-    work_dir = ExternalSandbox.configured_work_dir(metadata) or await resolve_sandbox_work_dir(
-        sandbox
-    )
+    work_dir = await resolve_sandbox_work_dir(sandbox)
     _, repo_name, _ = _metadata_repo(metadata)
     repo_path = await resolve_checkout_dir(sandbox, work_dir, repo_name) if repo_name else None
     return await read_turn_diff(sandbox, work_dir, "HEAD", None, repo_path=repo_path)
@@ -214,10 +216,10 @@ async def get_dashboard_thread_branch_diff(
     metadata = await _readable_thread_metadata(thread_id, login=login, email=email)
     pr_number = metadata.get("pr_number")
     pr_ref = parse_github_pr_url(str(metadata.get("pr_url") or ""))
-    owner, name, _ = _metadata_repo(metadata)
+    _, _, full_name = _metadata_repo(metadata)
     if pr_ref and pr_ref.number == pr_number:
-        owner, name = pr_ref.owner, pr_ref.repo
-    if not owner or not name:
+        full_name = f"{pr_ref.owner}/{pr_ref.repo}"
+    if not full_name:
         raise HTTPException(404, "thread has no repository")
     pull_request: int | None = pr_number if isinstance(pr_number, int) else None
 
@@ -227,11 +229,10 @@ async def get_dashboard_thread_branch_diff(
         raise HTTPException(404, "thread never branched off its base")
 
     async with GitHubClient.as_user(login, timeout=_PROXY_REQUEST_TIMEOUT) as github:
-        repository = github.repo(owner, name)
         if pull_request is not None:
-            diff = await build_pr_diff_files(repository.pull_request(pull_request))
+            diff = await build_pr_diff_files(github.http, full_name, pull_request)
         elif head_ref is not None:
-            diff = await build_compare_diff_files(repository, base_ref, head_ref)
+            diff = await build_compare_diff_files(github.http, full_name, base_ref, head_ref)
         else:
             raise HTTPException(404, "thread has no branch")
 

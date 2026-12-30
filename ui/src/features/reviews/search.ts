@@ -3,18 +3,15 @@ import { parseScrollAnchor } from "./lib/scrollAnchor"
 export type ReviewSort = "updatedAt" | "createdAt"
 export const reviewStatuses = [
   "Draft",
-  "Queued",
   "Conflicted",
   "Failing",
-  "Blocked",
   "Pending",
-  "Behind",
   "Reviewable",
   "Approved",
   "Changes Requested",
 ] as const
 export type ReviewStatus = (typeof reviewStatuses)[number]
-export interface ReviewsSearch extends ReviewQueueSearch {
+export interface ReviewsSearch {
   tab?: "mine" | "to-review" | "all"
   github?: boolean
   repo?: string[]
@@ -28,43 +25,19 @@ export interface ReviewsSearch extends ReviewQueueSearch {
   pr?: string
   /** Files expanded in the open pull request's preview. */
   files?: string[]
-  /** The preview's scroll position, as `offset@path`. */
+  /** The preview's scroll position, as `formatScrollAnchor` writes it. */
   at?: string
 }
 
 const prSelectionPattern = /^[\w.-]+\/[\w.-]+#\d+$/
 
-/** The most pull requests one review queue carries, so its URL stays bounded. */
-export const REVIEW_QUEUE_LIMIT = 100
-
-export interface ReviewQueueSearch {
-  /** The pull requests being worked through one by one, as `pullRequestKey`s, in order. */
-  queue?: string[]
-}
-
-export function validateReviewQueueSearch(
-  search: Record<string, unknown>
-): ReviewQueueSearch {
-  const queue = [
-    ...new Set(
-      (Array.isArray(search.queue) ? search.queue : []).filter(
-        (value): value is string =>
-          typeof value === "string" && parsePullRequestSelection(value) !== null
-      )
-    ),
-  ].slice(0, REVIEW_QUEUE_LIMIT)
-  return { queue: queue.length ? queue : undefined }
-}
-
 export function parsePullRequestSelection(
-  value: unknown
+  value: string | undefined
 ): { owner: string; repo: string; number: number } | null {
-  if (typeof value !== "string" || !prSelectionPattern.test(value)) return null
+  if (!value || !prSelectionPattern.test(value)) return null
   const [fullName, rawNumber] = value.split("#")
   const [owner, repo] = fullName!.split("/")
-  const number = Number(rawNumber)
-  if (!Number.isSafeInteger(number) || number <= 0) return null
-  return { owner: owner!, repo: repo!, number }
+  return { owner: owner!, repo: repo!, number: Number(rawNumber) }
 }
 
 const pullRequestUrlPattern =
@@ -108,11 +81,8 @@ export function validateReviewsSearch(
     )
     .slice(0, 100)
   return {
-    ...validateReviewQueueSearch(search),
     tab:
-      search.tab === "mine" ||
-      search.tab === "all" ||
-      search.tab === "to-review"
+      search.tab === "all" || search.tab === "to-review"
         ? search.tab
         : undefined,
     github:
@@ -129,7 +99,7 @@ export function validateReviewsSearch(
         : undefined,
     page: Number.isInteger(page) && page > 0 && page <= 50 ? page : undefined,
     pr:
-      typeof search.pr === "string" && parsePullRequestSelection(search.pr)
+      typeof search.pr === "string" && prSelectionPattern.test(search.pr)
         ? search.pr
         : undefined,
     files: expandedFiles.length ? expandedFiles : undefined,

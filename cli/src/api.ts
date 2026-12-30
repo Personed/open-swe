@@ -6,110 +6,23 @@ import {
   type JsonObject,
 } from "./json.ts"
 import type { Credential } from "./credentials.ts"
+import {
+  identitySchema,
+  threadsPageSchema,
+  type Identity,
+  type ThreadsPage,
+} from "./threads.ts"
+import {
+  humanReviewDismissSchema,
+  humanReviewRequestSchema,
+  pullRequestApiPath,
+  type HumanReviewDismissResult,
+  type HumanReviewRequestResult,
+} from "./review.ts"
+import { uploadedThreadSchema } from "./upload.ts"
+import { cliToolSchema, type CliTool } from "./mcp-catalog.ts"
+import { BridgeHttpApi } from "open-swe-bridge-client"
 import * as z from "zod"
-
-const identitySchema = z.object({
-  login: z.string(),
-  email: z.string().nullish(),
-  is_admin: z.boolean().nullish(),
-})
-
-export type Identity = z.infer<typeof identitySchema>
-
-const workerSchema = z.object({
-  worker_thread_id: z.string(),
-  thread_url: z.string().nullable(),
-  instructions: z.string(),
-  state: z.string(),
-  run_status: z.string().nullish(),
-  error: z.string().nullish(),
-  active: z.boolean(),
-})
-
-const activitySchema = z.object({
-  runs: z.array(z.string()),
-  settled: z.boolean(),
-  workers: z.array(workerSchema),
-})
-
-const messageSchema = z.object({
-  type: z.string().nullish(),
-  content: z.unknown(),
-  response_metadata: z.record(z.string(), z.unknown()).nullish(),
-})
-
-const stateSchema = z.object({
-  values: z
-    .object({ messages: z.array(z.unknown()).nullish() })
-    .loose()
-    .nullish(),
-  interrupts: z.array(z.unknown()).nullish(),
-  tasks: z
-    .array(z.object({ interrupts: z.array(z.unknown()).nullish() }))
-    .nullish(),
-})
-
-/**
- * The response metadata key the runtime marks its own reply with when it could not
- * make a model call (`MODEL_FAILURE_REPLY_KEY` in runtime_api/model_errors.py): a
- * rejected credential, an outage, or a refusal. The run still ends as `success`.
- */
-const MODEL_FAILURE_REPLY_KEY = "open_swe_model_failure"
-
-/** How a settled thread stands once its last run ended as `success`. */
-export interface ThreadEnding {
-  /** Paused on `interrupt()`: only the state shows the pause. */
-  waiting: boolean
-  /** The runtime's reply for a model call it could not make, when that is the thread's last answer. */
-  modelFailure: string | null
-}
-
-function messageText(content: unknown): string {
-  if (typeof content === "string") return content
-  if (!Array.isArray(content)) return ""
-  return content
-    .map((block) =>
-      typeof block === "string"
-        ? block
-        : (stringAt(isRecord(block) ? block : null, "text") ?? "")
-    )
-    .join("")
-}
-
-/** The text of the thread's last AI message when the runtime wrote it for a failed model call. */
-function modelFailureReply(
-  messages: unknown[] | null | undefined
-): string | null {
-  for (let index = (messages?.length ?? 0) - 1; index >= 0; index -= 1) {
-    const parsed = messageSchema.safeParse(messages?.[index])
-    if (!parsed.success || parsed.data.type !== "ai") continue
-    const kind = parsed.data.response_metadata?.[MODEL_FAILURE_REPLY_KEY]
-    if (typeof kind !== "string" || !kind) return null
-    return messageText(parsed.data.content).trim() || kind
-  }
-  return null
-}
-
-const runSchema = z.object({ status: z.string() })
-
-export type WorkerActivity = z.infer<typeof workerSchema>
-
-/**
- * What a thread's coordinator is still doing: its runs created after the one
- * the CLI started, oldest first, and the workers it launched.
- */
-export type TaskActivity = z.infer<typeof activitySchema>
-
-/** One thread the CLI follows, as its coordinator and that coordinator's workers. */
-export interface CoordinatorThread {
-  activity(after: string | null): Promise<TaskActivity>
-  /** How the thread stands after its last run ended as `success`, read from its state. */
-  ending(): Promise<ThreadEnding>
-  /** The status of one of the coordinator's runs, as its runtime reports it, such as `success` or `error`. */
-  runStatus(runId: string): Promise<string>
-  /** Cancels the workers still running, then the coordinator's own runs. */
-  stop(): Promise<void>
-}
 
 export class ApiError extends Error {
   constructor(
@@ -132,6 +45,13 @@ export class ProtocolError extends Error {
 interface RawBody {
   data: Uint8Array
   headers: Record<string, string>
+}
+
+export interface EventStreamInput {
+  channels: readonly string[]
+  namespaces: readonly string[][]
+  depth: number
+  since: number
 }
 
 const MAX_DETAIL_CHARS = 600
@@ -178,21 +98,26 @@ export class ApiClient {
     return `${this.backend}/dashboard/api${path}`
   }
 
-  private async headers(): Promise<Record<string, string>> {
+  private async headers(accept: string): Promise<Record<string, string>> {
     return {
       ...(await this.credential.headers(this.backend)),
       "Content-Type": "application/json",
-      Accept: "application/json",
+      Accept: accept,
     }
   }
 
   private async send(
     method: string,
     path: string,
-    options: { body?: unknown; raw?: RawBody; signal?: AbortSignal } = {}
+    options: {
+      body?: unknown
+      raw?: RawBody
+      accept?: string
+      signal?: AbortSignal
+    } = {}
   ): Promise<Response> {
     const headers = {
-      ...(await this.headers()),
+      ...(await this.headers(options.accept ?? "application/json")),
       ...options.raw?.headers,
     }
     const response = await fetch(this.url(path), {
@@ -230,30 +155,100 @@ export class ApiClient {
     return parsed.data
   }
 
-  /**
-   * The WebSocket URL of the backend's Agent Client Protocol agent. It is the LangGraph
-   * server's own, because the dashboard's origin may be a proxy that forwards no WebSockets.
-   */
-  async acpUrl(): Promise<string> {
-    const parsed = z
-      .object({ acp_url: z.string() })
-      .safeParse(await this.json("GET", "/desktop/environments"))
-    if (!parsed.success)
-      throw new ProtocolError("/desktop/environments response is malformed")
-    return parsed.data.acp_url
-  }
-
-  /** Whether the server accepts this credential, for credentials that have no `/me` session. */
+  /** Whether the server accepts this credential, for machines that have no `/me`. */
   async verifyMachine(): Promise<void> {
     await this.send("GET", "/threads?limit=1")
+  }
+
+  async listThreadsPage(query: URLSearchParams): Promise<ThreadsPage> {
+    const parsed = threadsPageSchema.safeParse(
+      await this.json("GET", `/threads/page?${query}`)
+    )
+    if (!parsed.success)
+      throw new ProtocolError("/threads/page response is malformed")
+    return parsed.data
+  }
+
+  async mcpTools(): Promise<CliTool[]> {
+    const result = z
+      .array(cliToolSchema)
+      .safeParse(await this.json("GET", "/cli/mcp/tools"))
+    if (!result.success)
+      throw new ProtocolError("/cli/mcp/tools response is malformed")
+    return result.data
+  }
+
+  async mcpInvoke(
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<unknown> {
+    return this.json("POST", `/cli/mcp/tools/${encodeURIComponent(name)}`, {
+      body: args,
+    })
+  }
+
+  /** Create a thread from a gzipped JSONL session upload; returns its id. */
+  async uploadSession(gzippedJsonl: Uint8Array): Promise<string> {
+    const parsed = uploadedThreadSchema.safeParse(
+      await this.json("POST", "/threads/uploads", {
+        raw: {
+          data: gzippedJsonl,
+          headers: {
+            "Content-Type": "application/x-ndjson",
+            "Content-Encoding": "gzip",
+          },
+        },
+      })
+    )
+    if (!parsed.success)
+      throw new ProtocolError("/threads/uploads response is malformed")
+    return parsed.data.id
+  }
+
+  /** Post a Slack review card for a pull request, or return (and re-summarize) the open one. */
+  async requestHumanReview(
+    prUrl: string,
+    body: { inline_summary: string; channel?: string }
+  ): Promise<HumanReviewRequestResult> {
+    const parsed = humanReviewRequestSchema.safeParse(
+      await this.json("POST", `${pullRequestApiPath(prUrl)}/human-review`, {
+        body,
+      })
+    )
+    if (!parsed.success)
+      throw new ProtocolError("human review response is malformed")
+    return parsed.data
+  }
+
+  /** Dismiss a pull request's open review request, as its card's Dismiss button does. */
+  async dismissHumanReviewRequest(
+    prUrl: string,
+    body: { reason?: string }
+  ): Promise<HumanReviewDismissResult> {
+    const parsed = humanReviewDismissSchema.safeParse(
+      await this.json(
+        "POST",
+        `${pullRequestApiPath(prUrl)}/human-review/dismiss`,
+        { body }
+      )
+    )
+    if (!parsed.success)
+      throw new ProtocolError("human review dismissal response is malformed")
+    return parsed.data
+  }
+
+  /** The bridge routes, for `Bridge` to serve this machine through. */
+  bridges(): BridgeHttpApi {
+    return new BridgeHttpApi((method, path, options) =>
+      this.json(method, path, options)
+    )
   }
 
   /** Start a run on `threadId`; returns the run id when the server reports one. */
   async startRun(
     threadId: string,
     configurable: JsonObject,
-    prompt: string,
-    metadata: JsonObject = {}
+    prompt: string
   ): Promise<string | null> {
     const payload = await this.json(
       "POST",
@@ -263,12 +258,8 @@ export class ApiClient {
           id: 1,
           method: "run.start",
           params: {
-            input: {
-              messages: [{ type: "human", content: prompt }],
-            },
+            input: { messages: [{ type: "human", content: prompt }] },
             config: { configurable },
-            // The backend copies it onto the run, whose traces carry it.
-            ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
           },
         },
       }
@@ -291,72 +282,16 @@ export class ApiClient {
     await this.send("POST", `/threads/${encodeURIComponent(threadId)}/cancel`)
   }
 
-  async taskActivity(
+  async openEventStream(
     threadId: string,
-    after: string | null
-  ): Promise<TaskActivity> {
-    const query = after === null ? "" : `?after=${encodeURIComponent(after)}`
-    const parsed = activitySchema.safeParse(
-      await this.json(
-        "GET",
-        `/threads/${encodeURIComponent(threadId)}/workers${query}`
-      )
+    input: EventStreamInput,
+    signal?: AbortSignal
+  ): Promise<Response> {
+    return await this.send(
+      "POST",
+      `/threads/${encodeURIComponent(threadId)}/stream/events`,
+      { body: input, accept: "text/event-stream", signal }
     )
-    if (!parsed.success)
-      throw new ProtocolError("worker activity response is malformed")
-    return parsed.data
-  }
-
-  async threadEnding(threadId: string): Promise<ThreadEnding> {
-    const parsed = stateSchema.safeParse(
-      await this.json("GET", `/threads/${encodeURIComponent(threadId)}/state`)
-    )
-    if (!parsed.success)
-      throw new ProtocolError("thread state response is malformed")
-    const { values, interrupts, tasks } = parsed.data
-    return {
-      waiting:
-        (interrupts?.length ?? 0) > 0 ||
-        (tasks ?? []).some((task) => (task.interrupts?.length ?? 0) > 0),
-      modelFailure: modelFailureReply(values?.messages),
-    }
-  }
-
-  async runStatus(threadId: string, runId: string): Promise<string> {
-    const parsed = runSchema.safeParse(
-      await this.json(
-        "GET",
-        `/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(runId)}`
-      )
-    )
-    if (!parsed.success) throw new ProtocolError("run response is malformed")
-    return parsed.data.status
-  }
-
-  async cancelWorkers(threadId: string): Promise<void> {
-    try {
-      await this.send(
-        "POST",
-        `/threads/${encodeURIComponent(threadId)}/workers/cancel`
-      )
-    } catch (cause) {
-      if (!(cause instanceof ApiError && cause.status === 404)) throw cause
-    }
-  }
-
-  coordinator(threadId: string): CoordinatorThread {
-    return {
-      activity: (after) => this.taskActivity(threadId, after),
-      ending: () => this.threadEnding(threadId),
-      runStatus: (runId) => this.runStatus(threadId, runId),
-      stop: async () => {
-        try {
-          await this.cancelWorkers(threadId)
-        } finally {
-          await this.cancelThread(threadId)
-        }
-      },
-    }
   }
 }
 

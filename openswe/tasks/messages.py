@@ -1,13 +1,13 @@
-"""Durable task messages, retained until a run of their recipient receives them."""
+"""Durable task messages, retained until checkpointed by their recipient."""
 
 import logging
-from collections.abc import Collection, Sequence
-from datetime import UTC, datetime, timedelta
+from collections.abc import Sequence
+from datetime import datetime, timedelta
 from typing import Literal, Self
 from uuid import NAMESPACE_URL, UUID, uuid5, uuid7
 
 from pydantic import BaseModel, JsonValue, ValidationError
-from sqlalchemy import ColumnElement, ForeignKey, Select, delete, func, select, text, update
+from sqlalchemy import ForeignKey, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
@@ -16,20 +16,16 @@ from openswe.database import postgres
 from openswe.database.orm import NOW, Base
 from openswe.dispatch import create_durable_run, dispatch_client
 from openswe.input_messages import (
-    EVENT_MESSAGE_PREFIX,
     RunMessage,
     SystemIdentity,
     build_input_messages,
+    delivered_event_match_ids,
 )
-from openswe.jobs import queue
-from openswe.jobs.queue import Job
 from openswe.tasks.presentation import TaskEventMetadata
-from openswe.tasks.store import Task, TaskDelegation
+from openswe.tasks.store import TaskDelegation
 
 logger = logging.getLogger(__name__)
 TASK_MESSAGE_KIND = "task_message"
-RETRY_JOB_KIND = "task_message_delivery"
-_RETRY_DELAY = timedelta(seconds=30)
 _RETAINED = timedelta(days=7)
 _MAX_ATTEMPTS = 3
 _SYSTEM: SystemIdentity = {
@@ -37,6 +33,14 @@ _SYSTEM: SystemIdentity = {
     "display_name": "Task coordination",
     "platform": "open-swe",
 }
+
+
+class _ThreadValues(BaseModel):
+    messages: list[JsonValue] = []
+
+
+class _ThreadState(BaseModel):
+    values: _ThreadValues | None = None
 
 
 class _Thread(BaseModel):
@@ -80,37 +84,31 @@ class TaskMessage(Base):
         return recorded is not None
 
     @classmethod
-    async def owed(cls, thread_id: str) -> list[Self]:
-        """Messages no run of the thread has received yet, oldest first.
-
-        Read before each model call, so it leaves pruning delivered messages to ``record``.
-        """
-        async with postgres.session() as session:
-            return list(await session.scalars(cls.owed_select(thread_id)))
-
-    @classmethod
-    def owed_select(cls, thread_id: str) -> Select[Self]:
-        """The query ``owed`` runs, for a caller reading it alongside others."""
-        return (
-            select(cls)
-            .where(cls.thread_id == thread_id, cls.delivered_at.is_(None))
-            .order_by(cls.matched_at, cls.id)
-        )
-
-    @classmethod
-    async def received(cls, thread_id: str, message_ids: Collection[UUID]) -> None:
-        """A run of ``thread_id`` holds ``message_ids``: none is owed again."""
-        if not message_ids:
-            return
+    async def owed(cls, thread_id: str, messages: Sequence[object]) -> list[Self]:
+        delivered: list[UUID] = []
+        for message_id in delivered_event_match_ids(messages):
+            try:
+                delivered.append(UUID(message_id))
+            except ValueError:
+                logger.warning(
+                    "Ignoring a malformed delivered task-message id",
+                    extra={"agent_thread_id": thread_id, "message_id": message_id},
+                )
         async with postgres.session() as session:
             await session.execute(
                 update(cls)
                 .where(
-                    cls.thread_id == thread_id,
-                    cls.id.in_(list(message_ids)),
-                    cls.delivered_at.is_(None),
+                    cls.thread_id == thread_id, cls.id.in_(delivered), cls.delivered_at.is_(None)
                 )
                 .values(delivered_at=func.now())
+            )
+            await session.execute(delete(cls).where(cls.delivered_at < func.now() - _RETAINED))
+            return list(
+                await session.scalars(
+                    select(cls)
+                    .where(cls.thread_id == thread_id, cls.delivered_at.is_(None))
+                    .order_by(cls.matched_at, cls.id)
+                )
             )
 
     @classmethod
@@ -118,7 +116,7 @@ class TaskMessage(Base):
         introduced: set[str] = set()
         messages: list[RunMessage] = []
         for match in matches:
-            data: dict[str, str] = {"event_match": str(match.id)}
+            data: dict[str, object] = {"event_match": str(match.id)}
             if match.task_event is not None:
                 try:
                     data["task_event"] = TaskEventMetadata.model_validate(
@@ -141,12 +139,14 @@ class TaskMessage(Base):
                 systems=[_SYSTEM],
                 injected_dynamic_context_hashes=introduced,
             )
-            built[-1]["id"] = f"{EVENT_MESSAGE_PREFIX}{match.id}"
+            built[-1]["id"] = f"event-match:{match.id}"
             messages.extend(built)
         return messages
 
     @classmethod
     async def deliver_to(cls, thread_id: str) -> None:
+        if not postgres.configured():
+            return
         try:
             await cls.deliver(thread_id, "enqueue")
         except Exception:
@@ -157,147 +157,14 @@ class TaskMessage(Base):
             )
 
     @classmethod
-    async def recorded(cls, thread_id: str, delivery_id: str) -> bool:
-        async with postgres.session() as session:
-            found = await session.scalar(
-                select(cls.id)
-                .where(cls.thread_id == thread_id, cls.delivery_id == delivery_id)
-                .limit(1)
-            )
-        return found is not None
-
-    @classmethod
-    async def recorded_deliveries(
-        cls, thread_id: str, delivery_ids: Collection[str], *, session: AsyncSession
-    ) -> set[str]:
-        if not delivery_ids:
-            return set()
-        return set(
-            await session.scalars(
-                select(cls.delivery_id).where(
-                    cls.thread_id == thread_id, cls.delivery_id.in_(delivery_ids)
-                )
-            )
-        )
-
-    @classmethod
-    async def _any_undelivered(cls, thread_id: str, *conditions: ColumnElement[bool]) -> bool:
-        async with postgres.session() as session:
-            found = await session.scalar(
-                select(cls.id)
-                .where(cls.thread_id == thread_id, cls.delivered_at.is_(None), *conditions)
-                .limit(1)
-            )
-        return found is not None
-
-    @classmethod
-    async def awaiting_delivery(
-        cls, thread_id: str, *, since: datetime | None, session: AsyncSession | None = None
-    ) -> bool:
-        """Whether a message has yet to reach a run of the thread.
-
-        Only messages recorded after ``since`` count, when given. A message that ran out of
-        delivery attempts awaits nothing.
-        """
-        recent = [] if since is None else [cls.matched_at >= since]
-        async with postgres.session(session) as db:
-            return (
-                await db.scalar(
-                    select(cls.id)
-                    .where(
-                        cls.thread_id == thread_id,
-                        cls.delivered_at.is_(None),
-                        cls.delivery_attempts < _MAX_ATTEMPTS,
-                        *recent,
-                    )
-                    .limit(1)
-                )
-                is not None
-            )
-
-    @classmethod
     async def deliver(cls, thread_id: str, strategy: Literal["enqueue", "interrupt"]) -> bool:
-        try:
-            return await cls._deliver(thread_id, strategy)
-        except Exception:
-            try:
-                await cls._schedule_retry(thread_id, strategy)
-            except Exception:
-                logger.exception(
-                    "Could not schedule task message delivery retry",
-                    extra={"agent_thread_id": thread_id},
-                )
-            raise
-
-    @classmethod
-    async def _schedule_retry(
-        cls, thread_id: str, strategy: Literal["enqueue", "interrupt"]
-    ) -> None:
-        owed = await cls.owed(thread_id)
-        task = await Task.of_thread(thread_id)
-        if not any(message.delivery_attempts < _MAX_ATTEMPTS for message in owed) or task is None:
-            return
-        await queue.schedule(
-            RETRY_JOB_KIND,
-            {
-                "thread_id": thread_id,
-                "strategy": strategy,
-                "message_ids": [str(message.id) for message in owed],
-            },
-            key=f"{RETRY_JOB_KIND}:{thread_id}:{owed[-1].id}",
-            due_at=datetime.now(UTC) + _RETRY_DELAY,
-            metadata={
-                "kind": RETRY_JOB_KIND,
-                "thread_id": thread_id,
-            },
-            replace=False,
-        )
-
-    @classmethod
-    async def retry(cls, job: Job) -> None:
-        thread_id = job.payload["thread_id"]
-        strategy = job.payload["strategy"]
-        message_ids = job.payload["message_ids"]
-        if (
-            not isinstance(thread_id, str)
-            or not isinstance(strategy, str)
-            or strategy not in ("enqueue", "interrupt")
-            or not isinstance(message_ids, list)
-        ):
-            raise ValueError("Invalid task message delivery job")
-        ids = [UUID(message_id) for message_id in message_ids if isinstance(message_id, str)]
-        if len(ids) != len(message_ids):
-            raise ValueError("Invalid task message ids")
-        try:
-            await cls._deliver(thread_id, strategy, message_ids=ids)
-        except Exception:
-            if job.attempts + 1 >= queue.MAX_ATTEMPTS:
-                async with postgres.session() as session:
-                    await session.execute(
-                        text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-                        {"key": f"event_match:{thread_id}"},
-                    )
-                    await session.execute(
-                        update(cls)
-                        .where(
-                            cls.thread_id == thread_id,
-                            cls.id.in_(ids),
-                            cls.delivered_at.is_(None),
-                            cls.delivery_attempts < _MAX_ATTEMPTS,
-                        )
-                        .values(delivery_attempts=_MAX_ATTEMPTS)
-                    )
-            raise
-
-    @classmethod
-    async def _deliver(
-        cls,
-        thread_id: str,
-        strategy: Literal["enqueue", "interrupt"],
-        *,
-        message_ids: Collection[UUID] | None = None,
-    ) -> bool:
-        if not await cls._any_undelivered(thread_id):
+        async with postgres.session() as session:
+            pending = await session.scalar(
+                select(cls.id)
+                .where(cls.thread_id == thread_id, cls.delivered_at.is_(None))
+                .limit(1)
+            )
+        if pending is None:
             return False
         client = dispatch_client()
         async with postgres.transaction() as lock:
@@ -312,11 +179,8 @@ class TaskMessage(Base):
                 thread = _Thread.model_validate(await client.threads.get(thread_id))
                 if thread.status == "busy":
                     return False
-            owed = [
-                message
-                for message in await cls.owed(thread_id)
-                if message_ids is None or message.id in message_ids
-            ]
+            state = _ThreadState.model_validate(await client.threads.get_state(thread_id))
+            owed = await cls.owed(thread_id, state.values.messages if state.values else [])
             if all(message.delivery_attempts >= _MAX_ATTEMPTS for message in owed):
                 return False
             owed_ids = [message.id for message in owed]
@@ -331,7 +195,7 @@ class TaskMessage(Base):
                 thread_id,
                 "agent",
                 input={"messages": cls.messages(owed)},
-                config={"configurable": latest.run_config},
+                config={"configurable": {**latest.run_config, "transcript_turn_id": str(uuid7())}},
                 metadata={
                     "kind": TASK_MESSAGE_KIND,
                     "event_match_ids": [str(message_id) for message_id in owed_ids],
@@ -345,41 +209,6 @@ class TaskMessage(Base):
             return True
 
     @classmethod
-    async def withdraw(cls, thread_id: str, *, sender_thread_id: str) -> None:
-        """Discard what one sender still owes the thread."""
-        async with postgres.session() as session:
-            await session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-                {"key": f"event_match:{thread_id}"},
-            )
-            await session.execute(
-                delete(cls).where(
-                    cls.thread_id == thread_id,
-                    cls.delivered_at.is_(None),
-                    func.jsonb_extract_path_text(cls.task_event, "sender_thread_id")
-                    == sender_thread_id,
-                )
-            )
-
-    @classmethod
-    async def pending_threads(
-        cls, thread_ids: Sequence[str], *, session: AsyncSession | None = None
-    ) -> set[str]:
-        if not thread_ids:
-            return set()
-        async with postgres.session(session) as session:
-            return set(
-                await session.scalars(
-                    select(cls.thread_id).where(
-                        cls.thread_id.in_(thread_ids),
-                        cls.delivered_at.is_(None),
-                        cls.delivery_attempts < _MAX_ATTEMPTS,
-                    )
-                )
-            )
-
-    @classmethod
     async def forget(cls, thread_id: str) -> None:
         async with postgres.session() as session:
             await session.execute(delete(cls).where(cls.thread_id == thread_id))
-        await queue.cancel_matching({"kind": RETRY_JOB_KIND, "thread_id": thread_id})

@@ -3,38 +3,35 @@
 from collections.abc import Mapping
 
 from openswe.dashboard.feature_flags import feature_flag_names
+from openswe.dashboard.options import default_model_pair
 from openswe.dashboard.profiles import (
     PROFILES,
     ProfileUpdate,
     get_profile,
     normalize_profile_for_response,
 )
-from openswe.dashboard.settings import get_settings
 from openswe.dashboard.user_preferences import (
     USER_PREFERENCES,
     UserPreferencesUpdate,
     set_user_preferences,
 )
+from openswe.store import now_iso
 from openswe.users import User, UserPreferencesPatch
-from openswe.utils.time import now_iso
 
-SQL_FLAG_KEYS = feature_flag_names(UserPreferencesPatch)
-SQL_SETTING_KEYS = SQL_FLAG_KEYS | {
-    "thread_title_instructions",
-    "default_thread_model",
-    "default_thread_effort",
-    "progress_updates",
-    "personal_listening_channel_id",
-}
+SQL_SETTING_KEYS = feature_flag_names(UserPreferencesPatch)
 
 PROFILE_SETTING_KEYS = frozenset(
     {
+        "default_model",
+        "reasoning_effort",
+        "default_subagent_model",
+        "subagent_reasoning_effort",
         "default_repo",
         "base_branch",
         "branch_prefix",
         "auto_fix_ci",
-        "auto_human_review_enabled",
-        "review_request_dms_enabled",
+        "model_routing_enabled",
+        "recent_thread_context_enabled",
         "draft_prs",
         "review_draft_prs",
     }
@@ -42,10 +39,9 @@ PROFILE_SETTING_KEYS = frozenset(
 PREFERENCE_SETTING_KEYS = frozenset(
     {
         "default_visibility",
+        "local_tracing_project",
+        "default_workspace",
         "follow_up_behavior",
-        "auto_show_changes",
-        "auto_fix_new_prs",
-        "poorwill_runtime",
     }
 )
 type SettingValue = str | bool | None
@@ -68,17 +64,19 @@ async def patch_personal_settings(
     flag_patch = {
         key: value
         for key, value in settings.items()
-        if key in feature_flag_names(ProfileUpdate) | SQL_FLAG_KEYS
+        if key in feature_flag_names(ProfileUpdate) | SQL_SETTING_KEYS
     }
     if invalid := [key for key, value in flag_patch.items() if not isinstance(value, bool)]:
         raise ValueError(f"Feature flags must be true or false: {', '.join(sorted(invalid))}")
-    (await get_settings()).require_personal_flags(flag_patch)
     sql_update = UserPreferencesPatch.model_validate(sql_patch) if sql_patch else None
     profile = None
     preferences = None
     if profile_patch:
         profile = await get_profile(login) or {}
+        model, effort = default_model_pair()
         merged = {
+            "default_model": model,
+            "reasoning_effort": effort,
             **{
                 key: value
                 for key, value in normalize_profile_for_response(profile).items()
@@ -87,10 +85,19 @@ async def patch_personal_settings(
             **profile_patch,
         }
         update = ProfileUpdate.model_validate(merged)
+        update.validate_pairing()
         validated = update.model_dump()
         profile_patch = {key: validated[key] for key in profile_patch}
         if "draft_prs" in profile_patch and profile_patch["draft_prs"] is None:
             profile_patch["draft_prs"] = profile.get("draft_prs", True)
+        for model_key, effort_key in (
+            ("default_model", "reasoning_effort"),
+            ("default_subagent_model", "subagent_reasoning_effort"),
+        ):
+            if model_key in profile_patch or effort_key in profile_patch:
+                for key in (model_key, effort_key):
+                    if validated[key] != profile.get(key):
+                        profile_patch[key] = validated[key]
     if preferences_patch:
         existing = await USER_PREFERENCES.get(login) or {}
         preferences = UserPreferencesUpdate.model_validate(
@@ -104,7 +111,7 @@ async def patch_personal_settings(
     if sql_update is not None:
         saved_sql = await User.update_preferences(login, sql_update)
         if saved_sql is None:
-            raise ValueError("No Robin user record for this login yet")
+            raise ValueError("No Open SWE user record for this login yet")
         result.update({key: getattr(saved_sql, key) for key in sql_patch})
     if profile is not None:
         await PROFILES.put(

@@ -1,4 +1,3 @@
-from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,7 +10,7 @@ from openswe.expedited_review.readiness import (
     readiness_blockers,
 )
 from openswe.github.ci import RequiredCheck
-from openswe.github.http import CommitCI, GitHubClient, RepoClient
+from openswe.github.http import GitHubClient, RepoClient
 from openswe.github.pull_request_status import Mergeability, PullRequestClient
 
 
@@ -43,10 +42,12 @@ def test_a_required_check_that_has_not_reported_blocks_even_when_the_rest_is_gre
     assert blockers == ["required checks have not reported yet: e2e"]
 
 
-def test_a_failing_check_github_does_not_require_does_not_block() -> None:
+def test_a_failing_check_github_does_not_require_is_named_but_does_not_block() -> None:
     advisory = _snapshot(
         check_state="failure",
         mergeable_state="unstable",
+        failing_checks=["flaky-e2e"],
+        failures_are_required=False,
     )
 
     assert readiness_blockers(advisory) == []
@@ -55,14 +56,16 @@ def test_a_failing_check_github_does_not_require_does_not_block() -> None:
 
 def test_a_failing_required_check_blocks_and_names_itself() -> None:
     blockers = readiness_blockers(
-        _snapshot(check_state="failure", failing_required_checks=["unit tests", "lint"])
+        _snapshot(check_state="failure", failing_checks=["unit tests", "lint"])
     )
 
     assert blockers == ["failing checks: unit tests, lint"]
 
 
 def test_checks_still_running_block_even_when_nothing_is_required() -> None:
-    blockers = readiness_blockers(_snapshot(check_state="pending", mergeable_state="unstable"))
+    blockers = readiness_blockers(
+        _snapshot(check_state="pending", mergeable_state="unstable", failures_are_required=False)
+    )
 
     assert any("still running" in blocker for blocker in blockers)
 
@@ -84,106 +87,9 @@ def test_every_gate_reports_independently() -> None:
     assert any("grace" in b for b in blockers)
 
 
-@pytest.mark.parametrize("status_time", [None, "2026-11-18T10:30:00Z"])
-@pytest.mark.parametrize(
-    ("required", "blockers"),
-    [
-        ({RequiredCheck("unit")}, []),
-        ({RequiredCheck("advisory")}, ["failing check: advisory"]),
-    ],
-)
-async def test_assess_classifies_required_failures_on_a_pr_waiting_for_approval(
-    required: set[RequiredCheck], blockers: list[str], status_time: str | None
-) -> None:
-    with (
-        patch.object(
-            PullRequestClient,
-            "pull",
-            AsyncMock(
-                return_value={
-                    "state": "open",
-                    "head": {"sha": "newsha"},
-                    "base": {"ref": "main"},
-                    "user": {"login": "ada"},
-                    "mergeable": True,
-                    "mergeable_state": "blocked",
-                }
-            ),
-        ),
-        patch.object(
-            RepoClient,
-            "graphql",
-            AsyncMock(
-                return_value={
-                    "repository": {
-                        "object": {
-                            "oid": "newsha",
-                            "status": {
-                                "contexts": [
-                                    {
-                                        "context": "deploy",
-                                        "state": "SUCCESS",
-                                        "createdAt": status_time,
-                                    }
-                                ]
-                            },
-                            "checkSuites": {
-                                "pageInfo": {"hasNextPage": False},
-                                "nodes": [
-                                    {
-                                        "databaseId": 1,
-                                        "app": {"databaseId": 15368, "slug": "github-actions"},
-                                        "checkRuns": {
-                                            "pageInfo": {"hasNextPage": False},
-                                            "nodes": [
-                                                {
-                                                    "databaseId": 1,
-                                                    "name": "unit",
-                                                    "status": "COMPLETED",
-                                                    "conclusion": "SUCCESS",
-                                                    "completedAt": "2026-11-18T10:25:00Z",
-                                                },
-                                                {
-                                                    "databaseId": 2,
-                                                    "name": "advisory",
-                                                    "status": "COMPLETED",
-                                                    "conclusion": "FAILURE",
-                                                },
-                                            ],
-                                        },
-                                    }
-                                ],
-                            },
-                        }
-                    }
-                }
-            ),
-        ),
-        patch.object(RequiredCheck, "for_branch", AsyncMock(return_value=required)),
-        patch.object(PullRequestClient, "unresolved_threads", AsyncMock(return_value=[])),
-        patch.object(PullRequestClient, "reviews", AsyncMock(return_value=[])),
-        patch.object(PullRequestClient, "mergeability", AsyncMock(return_value=None)),
-    ):
-        result = await Readiness.assess(
-            GitHubClient(MagicMock()).repo("lc", "repo").pull_request(7)
-        )
-
-    assert result is not None
-    assert result.blockers == blockers
-    assert result.snapshot.in_merge_queue is None
-    assert result.ready == (not blockers)
-    assert result.snapshot.checks_finished_at == (
-        datetime.fromisoformat(status_time)
-        if status_time
-        else datetime(2026, 11, 18, 10, 25, tzinfo=UTC)
-    )
-
-
 @pytest.mark.parametrize("live_approval_id", [None, 123])
-@pytest.mark.parametrize("review_name", ["Robin Review", "Open SWE Review"])
 async def test_assess_readiness_does_not_wait_on_an_open_swe_review(
     live_approval_id: int | None,
-    review_name: str,
 ) -> None:
     live_reviews = (
         [{"id": live_approval_id, "state": "APPROVED", "user": {"login": "grace"}}]
@@ -207,17 +113,15 @@ async def test_assess_readiness_does_not_wait_on_an_open_swe_review(
         ),
         patch.object(
             RepoClient,
-            "commit_ci",
+            "check_runs",
             AsyncMock(
-                return_value=CommitCI(
-                    runs=[
-                        {"name": review_name, "status": "in_progress"},
-                        {"name": "unit", "status": "completed", "conclusion": "success"},
-                    ],
-                    statuses=[],
-                )
+                return_value=[
+                    {"name": "Open SWE Review", "status": "in_progress"},
+                    {"name": "unit", "status": "completed", "conclusion": "success"},
+                ]
             ),
         ),
+        patch.object(RepoClient, "commit_statuses", AsyncMock(return_value=[])),
         patch.object(RequiredCheck, "for_branch", AsyncMock(return_value=set())),
         patch.object(PullRequestClient, "unresolved_threads", AsyncMock(return_value=[])),
         patch.object(PullRequestClient, "reviews", AsyncMock(return_value=live_reviews)),
@@ -232,9 +136,6 @@ async def test_assess_readiness_does_not_wait_on_an_open_swe_review(
     assert result.ready
     assert result.snapshot.approved_review_ids == (
         frozenset({live_approval_id}) if live_approval_id is not None else frozenset()
-    )
-    assert result.snapshot.review_states == (
-        {"grace": "APPROVED"} if live_approval_id is not None else {}
     )
 
 
@@ -279,96 +180,3 @@ def test_rest_still_decides_when_graphql_is_unavailable_or_unsure() -> None:
 
     assert _resolve_mergeability(rest, None) == (False, "dirty")
     assert _resolve_mergeability(rest, unsure) == (False, "dirty")
-
-
-@pytest.mark.parametrize(
-    ("unit_status", "fresh_reads"),
-    [("completed", 1), ("in_progress", 0)],
-)
-async def test_assess_rereads_cached_required_checks_before_they_alone_block(
-    unit_status: str, fresh_reads: int
-) -> None:
-    async def for_branch(*_args: object, recent: bool = False, **_kwargs: object):
-        # The cache still lists a check the branch has since stopped requiring.
-        return {RequiredCheck("legacy-ci")} if recent else set()
-
-    required = AsyncMock(side_effect=for_branch)
-    with (
-        patch.object(
-            PullRequestClient,
-            "pull",
-            AsyncMock(
-                return_value={
-                    "state": "open",
-                    "head": {"sha": "newsha"},
-                    "base": {"ref": "main"},
-                    "user": {"login": "ada"},
-                    "mergeable": True,
-                    "mergeable_state": "clean",
-                }
-            ),
-        ),
-        patch.object(
-            RepoClient,
-            "commit_ci",
-            AsyncMock(
-                return_value=CommitCI(
-                    runs=[{"name": "unit", "status": unit_status, "conclusion": "success"}],
-                    statuses=[],
-                )
-            ),
-        ),
-        patch.object(RequiredCheck, "for_branch", required),
-        patch.object(PullRequestClient, "unresolved_threads", AsyncMock(return_value=[])),
-        patch.object(PullRequestClient, "reviews", AsyncMock(return_value=[])),
-        patch.object(PullRequestClient, "mergeability", AsyncMock(return_value=None)),
-    ):
-        result = await Readiness.assess(
-            GitHubClient(MagicMock()).repo("lc", "repo").pull_request(7)
-        )
-
-    assert result is not None
-    fresh = [call for call in required.await_args_list if not call.kwargs.get("recent")]
-    assert len(fresh) == fresh_reads
-    if fresh_reads:
-        assert result.ready
-    else:
-        assert "checks are still running" in result.blockers
-
-
-async def test_assess_takes_check_state_from_the_rest_reread_of_current_rules() -> None:
-    async def for_branch(*_args: object, recent: bool = False, **_kwargs: object):
-        return {RequiredCheck("legacy-ci")} if recent else {RequiredCheck("Corridor Review", 1)}
-
-    hidden = {"name": "Corridor Review", "status": "completed", "conclusion": "success"}
-    rerun = {"name": "Corridor Review", "status": "in_progress", "app": {"id": 1}}
-    with (
-        patch.object(
-            PullRequestClient,
-            "pull",
-            AsyncMock(
-                return_value={
-                    "state": "open",
-                    "head": {"sha": "newsha"},
-                    "base": {"ref": "main"},
-                    "user": {"login": "ada"},
-                    "mergeable": True,
-                    "mergeable_state": "clean",
-                }
-            ),
-        ),
-        patch.object(RepoClient, "commit_ci", AsyncMock(return_value=CommitCI([hidden], []))),
-        patch.object(
-            RepoClient, "commit_ci_over_rest", AsyncMock(return_value=CommitCI([rerun], []))
-        ),
-        patch.object(RequiredCheck, "for_branch", AsyncMock(side_effect=for_branch)),
-        patch.object(PullRequestClient, "unresolved_threads", AsyncMock(return_value=[])),
-        patch.object(PullRequestClient, "reviews", AsyncMock(return_value=[])),
-        patch.object(PullRequestClient, "mergeability", AsyncMock(return_value=None)),
-    ):
-        result = await Readiness.assess(
-            GitHubClient(MagicMock()).repo("lc", "repo").pull_request(7)
-        )
-
-    assert result is not None
-    assert result.blockers == ["checks are still running"]

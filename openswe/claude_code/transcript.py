@@ -4,8 +4,10 @@ import json
 import logging
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Annotated, Literal
 
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.messages.tool import ToolCall
 from pydantic import (
     BaseModel,
@@ -20,30 +22,16 @@ from pydantic import (
     WrapValidator,
 )
 
-from openswe.threads.session_messages import (
-    LocalSession,
-    SessionMessages,
-    TranscriptError,
-)
-
 logger = logging.getLogger(__name__)
 
 _SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>\s*", re.DOTALL)
-# Context Claude Code and its desktop app wrap around a prompt or send as one; nobody typed it.
-_HARNESS_CONTEXT = re.compile(
-    r"<(system-reminder|local-command-caveat|local-command-stdout|local-command-stderr"
-    r"|task-notification|ci-monitor-event|side-sessions-event|agent-message"
-    r"|cross-session-message|artifact-view-context|ide_opened_file|ide_selection)\b[^>]*>"
-    r".*?</\1>\s*",
-    re.DOTALL,
-)
-_COMMAND_MESSAGE = re.compile(r"<command-message>.*?</command-message>\s*", re.DOTALL)
-_COMMAND = re.compile(
-    r"<command-name>(.*?)</command-name>\s*(?:<command-args>(.*?)</command-args>)?", re.DOTALL
-)
 IMAGE_PLACEHOLDER = "[image omitted]"
-# How Claude Code opens the summary it carries into a compacted or continued session.
-_CONTINUATION = "This session is being continued from a previous conversation"
+MISSING_TOOL_RESULT = "No result was recorded before the session was uploaded."
+MAX_TITLE_CHARS = 80
+
+
+class TranscriptError(ValueError):
+    """The transcript is not a Claude Code session."""
 
 
 class _Model(BaseModel):
@@ -129,7 +117,6 @@ class _Record(_Model):
     uuid: str
     parent_uuid: str | None = Field(default=None, alias="parentUuid")
     is_sidechain: bool = Field(default=False, alias="isSidechain")
-    session_id: str | None = Field(default=None, alias="sessionId")
 
 
 class UserMessage(_Model):
@@ -142,18 +129,6 @@ class UserRecord(_Record):
     is_meta: bool = Field(default=False, alias="isMeta")
     is_compact_summary: bool = Field(default=False, alias="isCompactSummary")
 
-    @property
-    def typed(self) -> bool:
-        """Whether the person wrote it, rather than Claude Code summarizing an earlier context."""
-        summary = _content_text(self.message.content).startswith(_CONTINUATION)
-        return not (self.is_compact_summary or summary)
-
-    @property
-    def names_work(self) -> bool:
-        """False for a built-in command run without arguments, such as ``/clear``."""
-        text = _content_text(self.message.content)
-        return _COMMAND.search(text) is None or len(prompt_text(text).split()) > 1
-
 
 class AssistantMessage(_Model):
     id: str
@@ -163,11 +138,6 @@ class AssistantMessage(_Model):
 class AssistantRecord(_Record):
     type: Literal["assistant"]
     message: AssistantMessage
-
-    def add_to(self, builder: SessionMessages) -> None:
-        uses = [block for block in self.message.content if isinstance(block, ToolUseBlock)]
-        calls = [ToolCall(id=u.id, name=u.name, args=u.args, type="tool_call") for u in uses]
-        builder.assistant(self.message.id, _parts_text(self.message.content), calls)
 
 
 class QueuedPrompt(_Model):
@@ -232,6 +202,12 @@ _RECORD: TypeAdapter[Record] = TypeAdapter(Record)
 type ConversationRecord = UserRecord | AssistantRecord | AttachmentRecord | LinkRecord
 
 
+@dataclass(frozen=True, kw_only=True)
+class ClaudeSession:
+    title: str | None
+    messages: list[BaseMessage]
+
+
 def _parse_record(number: int, line: str) -> Record | LinkRecord | None:
     try:
         raw = json.loads(line)
@@ -287,12 +263,6 @@ def _clean(text: str) -> str:
     return _SYSTEM_REMINDER.sub("", text).strip()
 
 
-def prompt_text(text: str) -> str:
-    """The prompt as the person typed it, for naming a session; messages keep the full text."""
-    text = _COMMAND_MESSAGE.sub("", _HARNESS_CONTEXT.sub("", text))
-    return _COMMAND.sub(lambda m: f"{m[1].strip()} {(m[2] or '').strip()}".strip(), text).strip()
-
-
 type Block = TextBlock | ImageBlock | ToolUseBlock | ToolResultBlock | OtherBlock
 
 
@@ -313,18 +283,96 @@ def _content_text(content: str | Sequence[Block] | None) -> str:
     return _clean(content) if isinstance(content, str) else _parts_text(content)
 
 
+class _Builder:
+    """Folds the branch into messages, keeping every tool call answered before the next human turn."""
+
+    def __init__(self) -> None:
+        self.messages: list[BaseMessage] = []
+        self._ai: dict[str, AIMessage] = {}
+        self._calls: dict[str, str] = {}
+        self._pending: dict[str, None] = {}
+        self._deferred: list[HumanMessage] = []
+
+    def human(self, text: str, message_id: str | None) -> None:
+        if not text:
+            return
+        message = HumanMessage(content=text, id=message_id)
+        if self._pending:
+            self._deferred.append(message)
+        else:
+            self.messages.append(message)
+
+    def assistant(self, record: AssistantRecord) -> None:
+        text = _parts_text(record.message.content)
+        uses = [block for block in record.message.content if isinstance(block, ToolUseBlock)]
+        calls = [
+            ToolCall(id=use.id, name=use.name, args=use.args, type="tool_call") for use in uses
+        ]
+        existing = self._ai.get(record.message.id)
+        if existing is None:
+            if not text and not calls:
+                return
+            self._flush_deferred()
+            message = AIMessage(content=text, tool_calls=calls, id=record.message.id)
+            self._ai[record.message.id] = message
+            self.messages.append(message)
+        else:
+            existing.content = "\n\n".join(part for part in (str(existing.content), text) if part)
+            existing.tool_calls.extend(calls)
+        for use in uses:
+            self._calls[use.id] = use.name
+            self._pending[use.id] = None
+
+    def tool_result(self, block: ToolResultBlock) -> None:
+        name = self._calls.get(block.tool_use_id)
+        if name is None or block.tool_use_id not in self._pending:
+            logger.warning(
+                "Dropped a Claude Code tool result with no open tool call",
+                extra={"tool_use_id": block.tool_use_id},
+            )
+            return
+        del self._pending[block.tool_use_id]
+        self.messages.append(
+            ToolMessage(
+                content=_content_text(block.content),
+                tool_call_id=block.tool_use_id,
+                name=name,
+                status="error" if block.is_error else "success",
+            )
+        )
+        if not self._pending:
+            self._flush_deferred()
+
+    def finish(self) -> list[BaseMessage]:
+        self._flush_deferred()
+        return self.messages
+
+    def _flush_deferred(self) -> None:
+        """Close calls that never got a result, then release the humans held behind them."""
+        for tool_call_id in list(self._pending):
+            self.messages.append(
+                ToolMessage(
+                    content=MISSING_TOOL_RESULT,
+                    tool_call_id=tool_call_id,
+                    name=self._calls[tool_call_id],
+                )
+            )
+        self._pending.clear()
+        self.messages.extend(self._deferred)
+        self._deferred.clear()
+
+
 class ClaudeTranscript:
     """A session's JSONL taken one line at a time, keeping only what the conversation needs."""
 
     def __init__(self) -> None:
         self._records: list[ConversationRecord] = []
         self._title: str | None = None
-        self._session_id: str | None = None
         self._line = 0
         self._parsed = 0
 
     @classmethod
-    def parse(cls, transcript: str) -> LocalSession:
+    def parse(cls, transcript: str) -> ClaudeSession:
         reader = cls()
         for line in transcript.splitlines():
             reader.add(line)
@@ -342,51 +390,41 @@ class ClaudeTranscript:
             self._title = record.custom_title.strip() or self._title
         elif not isinstance(record, OtherRecord) and not record.is_sidechain:
             self._records.append(record)
-            # A resumed session keeps writing under its new id, which is the one its hooks send.
-            self._session_id = record.session_id or self._session_id
 
-    def session(self) -> LocalSession:
+    def session(self) -> ClaudeSession:
         """Fold the lines into messages; raises ``TranscriptError`` when none was a record."""
         if self._line and not self._parsed:
             raise TranscriptError("no line is a Claude Code transcript record")
-        builder = _messages(self._records)
-        return LocalSession(
-            title=self._title or builder.title(prompt_text),
-            messages=builder.finish(),
-            session_id=self._session_id,
-        )
+        messages = _messages(self._records)
+        first_human = next((m for m in messages if isinstance(m, HumanMessage)), None)
+        title = self._title
+        if title is None and first_human is not None:
+            title = str(first_human.content).strip()[:MAX_TITLE_CHARS] or None
+        return ClaudeSession(title=title, messages=messages)
 
 
-def _messages(records: Sequence[ConversationRecord]) -> SessionMessages:
-    builder = SessionMessages()
+def _messages(records: Sequence[ConversationRecord]) -> list[BaseMessage]:
+    builder = _Builder()
     for record in _active_branch(records):
         match record:
             case AssistantRecord():
-                record.add_to(builder)
+                builder.assistant(record)
             case UserRecord(is_meta=True, is_compact_summary=False):
                 continue
             case UserRecord(message=UserMessage(content=str() as content)):
-                builder.human(
-                    _clean(content), record.uuid, typed=record.typed, names_work=record.names_work
-                )
+                builder.human(_clean(content), record.uuid)
             case UserRecord(message=UserMessage(content=list() as blocks)):
                 for block in blocks:
                     if isinstance(block, ToolResultBlock):
-                        builder.tool_result(
-                            block.tool_use_id,
-                            _content_text(block.content),
-                            error=bool(block.is_error),
-                        )
+                        builder.tool_result(block)
                 builder.human(
                     _parts_text(
                         [block for block in blocks if not isinstance(block, ToolResultBlock)]
                     ),
                     record.uuid,
-                    typed=record.typed,
-                    names_work=record.names_work,
                 )
             case AttachmentRecord(attachment=QueuedPrompt(command_mode="prompt") as queued):
                 builder.human(_content_text(queued.prompt), record.uuid)
             case _:
                 continue
-    return builder
+    return builder.finish()

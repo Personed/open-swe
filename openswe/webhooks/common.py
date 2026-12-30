@@ -2,21 +2,20 @@
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
-import re
-from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any
 from urllib.parse import parse_qs, quote
 
 import httpx2
 from fastapi import BackgroundTasks, HTTPException, Request
 from langgraph_sdk import get_client
 from langgraph_sdk.client import LangGraphClient
-from pydantic import BaseModel, JsonValue
-from runtime_api.slack import SlackNotice
+from pydantic import BaseModel
 
 from openswe.analytics.usage import update_agent_pr_usage_from_webhook
 from openswe.config import ENV
@@ -24,7 +23,6 @@ from openswe.dashboard.agent_overrides import (
     get_profile_default_repo,
     resolve_agent_model_id,  # noqa: F401
 )
-from openswe.dashboard.langsmith_login import LangSmithLogin
 from openswe.dashboard.oauth import build_settings_url
 from openswe.dashboard.options import (
     default_vision_model_pair,
@@ -36,15 +34,13 @@ from openswe.dashboard.profiles import (  # noqa: F401
     get_valid_access_token,
     has_access_token_record,
 )
-from openswe.dashboard.settings import get_settings
+from openswe.dashboard.workspace_settings import get_workspace_settings
 from openswe.dispatch import dispatch_agent_run
 from openswe.github.app import (
     get_github_app_installation_token,  # noqa: F401
     get_github_app_installation_token_with_expiry,
 )
 from openswe.github.checks import (  # noqa: F401
-    REVIEW_CHECK_TIMEOUT,
-    REVIEW_CHECK_TIMEOUT_JOB,
     complete_review_check_run,
     create_review_check_run,
 )
@@ -52,24 +48,30 @@ from openswe.github.comments import (
     OPEN_SWE_TAGS,
     build_pr_prompt,  # noqa: F401
     derive_pr_state,  # noqa: F401
+    describe_open_swe_tags,  # noqa: F401
     extract_pr_context,  # noqa: F401
+    fetch_issue_comments,  # noqa: F401
     fetch_pr_comments_since_last_tag,  # noqa: F401
     fetch_pr_event_comments,  # noqa: F401
     format_github_comment_body_for_prompt,
     mentions_open_swe,  # noqa: F401
     react_to_github_comment,  # noqa: F401
     sanitize_github_comment_body,  # noqa: F401
+    verify_github_signature,
 )
 from openswe.github.http import GitHubClient
 from openswe.github.org_membership import INTERNAL_BOT_LOGINS, is_user_active_org_member
-from openswe.github.pull_requests import PullRequest, PullRequestEvent
+from openswe.github.pull_requests import PullRequestEvent
 from openswe.github.thread_token import (
     cache_github_token_for_thread,
     invalidate_cached_github_token,
 )
+from openswe.github.token import (
+    is_bot_token_only_mode,
+)
 from openswe.github.token_scope import GITHUB_TOKEN_REPOSITORIES_KEY, event_token_repositories
 from openswe.input_messages import PersonIdentity
-from openswe.jobs import queue
+from openswe.linear.comments import get_recent_comments  # noqa: F401
 from openswe.prompts import prompt
 from openswe.review.enabled_repos import is_review_repo_enabled
 from openswe.review.findings import (
@@ -81,42 +83,42 @@ from openswe.review.findings import (
 from openswe.review.findings import (
     list_findings as list_reviewer_findings,  # noqa: F401
 )
-from openswe.review.publish import (  # noqa: F401
-    fetch_pr_review_threads,
-    post_review_started_comment,
-)
+from openswe.review.publish import fetch_pr_review_threads, post_review_started_comment  # noqa: F401
 from openswe.review.reconcile import reconcile_findings_with_review_threads  # noqa: F401
-from openswe.rollout_events import (
-    MERGE_COMMIT_PR_URL,
-    MERGE_COMMIT_SHA,
-    ROLLOUT_CHECK_REQUESTED,
-    ask_to_monitor_rollout,
-    remembered_merge_sha,
-    subscribe_merged_thread,
-)
-from openswe.routing.store import is_listening_channel
+from openswe.rollout_events import ROLLOUT_CHECK_REQUESTED, subscribe_merged_thread
 from openswe.run_config import Repo
 from openswe.slack.channels import SlackChannel
 from openswe.slack.client import (
     GitHubPrRef,
     SlackThreadMappingError,  # noqa: F401
-    add_slack_reaction,
     fetch_slack_thread_messages,  # noqa: F401
     format_slack_messages_for_prompt,  # noqa: F401
     get_slack_permalink,
     get_slack_user_info,
     get_slack_user_names,  # noqa: F401
+    lookup_slack_run_mapping,  # noqa: F401
+    lookup_slack_thread_id,  # noqa: F401
     parse_slack_ts,  # noqa: F401
-    post_slack_ephemeral_message,  # noqa: F401
-    post_slack_thread_message_with_ts,
+    post_slack_ephemeral_message,
     post_slack_thread_reply,
     post_slack_trace_reply,  # noqa: F401
-    remove_slack_reaction,
     resolve_slack_links_in_context,  # noqa: F401
+    resolve_slack_thread_id,  # noqa: F401
     select_slack_context_messages,  # noqa: F401
+    store_slack_run_mapping,  # noqa: F401
     strip_bot_mention,  # noqa: F401
     update_slack_message,
     verify_slack_signature,
+)
+from openswe.slack.code_channels import (  # noqa: F401
+    CODE_CHANNEL_SESSION_TS,
+    DEFAULT_CODE_CHANNEL_COMMANDS,
+    get_block_suggestions,
+    is_code_channel,
+    repo_context_bar_items,
+    set_commands,
+    set_context_bar,
+    set_session_status,
 )
 from openswe.slack.events import (
     claim_slack_event,
@@ -128,17 +130,9 @@ from openswe.slack.feedback import (
     process_slack_reaction_removed,
 )
 from openswe.slack.payloads import SlackChannelContext
-from openswe.slack.records import (  # noqa: F401
-    lookup_slack_run_mapping,
-    lookup_slack_thread_id,
-    resolve_slack_thread_id,
-    store_slack_run_mapping,
-)
-from openswe.slack.stop import process_agent_session_stopped
+from openswe.slack.stop import process_agent_session_stopped, process_slack_stop_reaction
 from openswe.source_context import SourceContext
 from openswe.threads.creation import create_thread, ensure_titled_thread
-from openswe.threads.identity import ThreadIdentity
-from openswe.threads.store import THREADS
 from openswe.threads.summary import (
     SLACK_BOT_TRIGGER_KIND,
     TRIGGERING_BOT_KEY,
@@ -147,11 +141,11 @@ from openswe.threads.summary import (
     thread_is_promptable,
 )
 from openswe.threads.workflow_approval import decide_workflow_push_approval
+from openswe.transcript.mirror import mirror_thread_metadata
 from openswe.users import User
 from openswe.utils.dashboard_links import dashboard_thread_url  # noqa: F401
 from openswe.utils.http import DEFAULT_HTTP_TIMEOUT
-from openswe.utils.http_pool import pooled_transport
-from openswe.utils.json_types import JsonObject, as_thread_dict, thread_metadata
+from openswe.utils.json_types import ThreadLike, as_thread_dict
 from openswe.utils.langsmith import create_langsmith_thread_feedback
 from openswe.utils.multimodal import (
     dedupe_urls,  # noqa: F401
@@ -159,20 +153,24 @@ from openswe.utils.multimodal import (
     fetch_image_block,  # noqa: F401
     vision_not_supported_warning,  # noqa: F401
 )
-from openswe.utils.preview import skip_on_preview
 from openswe.utils.repo import extract_repo_from_text
 from openswe.utils.thread_ops import queue_message_for_thread  # noqa: F401
 from openswe.utils.thread_participants import participant_metadata
 from openswe.utils.thread_pr_state import agent_thread_pr_state_lock
-from openswe.utils.thread_reads import read_thread
+from openswe.workspaces.routing import workspace_for_repo, workspace_for_slack_channel
+from openswe.workspaces.store import DEFAULT_WORKSPACE_SLUG
 
 __all__ = [
     "Any",
     "BackgroundTasks",
+    "CODE_CHANNEL_SESSION_TS",
     "DEFAULT_HTTP_TIMEOUT",
     "DEFAULT_REPO_OWNER",
     "FEEDBACK_REACTIONS",
+    "GITHUB_WEBHOOK_SECRET",
     "HTTPException",
+    "LANGGRAPH_URL",
+    "LINEAR_WEBHOOK_SECRET",
     "OPEN_SWE_TAGS",
     "REVIEWER_THREAD_KIND",
     "Request",
@@ -181,12 +179,16 @@ __all__ = [
     "SLACK_SIGNING_SECRET",
     "SlackThreadMappingError",
     "AGENT_VERSION_METADATA",
+    "describe_open_swe_tags",
     "mentions_open_swe",
     "GH_PR_AGENT_STATE_ACTIONS",
     "GH_PR_FIRST_REVIEW_ACTIONS",
     "GH_PR_WATCH_TOGGLE_ACTIONS",
     "SUPPORTED_GH_COMMENT_ACTIONS",
+    "SUPPORTED_GH_EVENTS",
     "SUPPORTED_GH_ISSUE_ACTIONS",
+    "SUPPORTED_GH_PULL_REQUEST_ACTIONS",
+    "build_github_issue_comments_text",
     "build_queued_finding_reply_prompt",
     "build_reviewer_configurable",
     "draft_review_enabled_for_author",
@@ -197,12 +199,12 @@ __all__ = [
     "get_or_resolve_thread_github_token",
     "resolve_slack_channel_context",
     "get_thread_metadata_safe",
+    "get_thread_workspace",
     "get_thread_model_choice",
     "is_not_found_error",
     "is_pr_diff_unchanged_since_last_review",
     "is_repo_allowed",
     "is_repo_auto_review_enabled",
-    "account_link_reason",
     "post_account_link_prompt",
     "refresh_thread_github_token_after_401",
     "repo_id_from_payload",
@@ -231,6 +233,7 @@ __all__ = [
     "extract_repo_from_text",
     "fetch_github_pr_metadata",
     "fetch_image_block",
+    "fetch_issue_comments",
     "fetch_pr_comments_since_last_tag",
     "fetch_pr_event_comments",
     "fetch_pr_review_threads",
@@ -241,13 +244,16 @@ __all__ = [
     "get_github_app_installation_token",
     "get_github_app_installation_token_with_expiry",
     "get_profile_default_repo",
+    "get_recent_comments",
     "SlackRepoResolution",
     "get_slack_repo_config",
     "get_slack_user_info",
     "get_slack_user_names",
-    "get_settings",
+    "get_workspace_settings",
     "get_valid_access_token",
     "has_access_token_record",
+    "is_bot_token_only_mode",
+    "is_code_channel",
     "json",
     "list_reviewer_findings",
     "logger",
@@ -260,15 +266,19 @@ __all__ = [
     "process_agent_session_stopped",
     "process_slack_reaction_added",
     "process_slack_reaction_removed",
+    "process_slack_stop_reaction",
     "queue_message_for_thread",
     "react_to_github_comment",
     "reconcile_findings_with_review_threads",
+    "repo_context_bar_items",
     "resolve_agent_model_id",
     "resolve_slack_links_in_context",
     "resolve_slack_thread_id",
     "sanitize_github_comment_body",
     "select_slack_context_messages",
+    "set_context_bar",
     "set_reviewer_thread_metadata",
+    "set_session_status",
     "slack_event_already_seen",
     "store_slack_run_mapping",
     "strip_bot_mention",
@@ -276,7 +286,10 @@ __all__ = [
     "update_agent_thread_pr_state",
     "update_slack_message",
     "upsert_agent_thread_metadata",
+    "verify_github_signature",
+    "verify_linear_signature",
     "verify_slack_signature",
+    "workspace_for_repo_config",
 ]
 
 logger = logging.getLogger(__name__)
@@ -302,6 +315,8 @@ if ENV.DEBUG_TRACEMALLOC.optional():
     )
 
 
+LINEAR_WEBHOOK_SECRET = ENV.LINEAR_WEBHOOK_SECRET.get()
+GITHUB_WEBHOOK_SECRET = ENV.GITHUB_WEBHOOK_SECRET.get()
 SLACK_SIGNING_SECRET = ENV.SLACK_SIGNING_SECRET.get()
 SLACK_BOT_USER_ID = ENV.SLACK_BOT_USER_ID.get()
 SLACK_BOT_USERNAME = ENV.SLACK_BOT_USERNAME.get()
@@ -310,6 +325,7 @@ DEFAULT_REPO_NAME = ENV.DEFAULT_REPO_NAME.get()
 SLACK_REPO_OWNER = ENV.SLACK_REPO_OWNER.get() or DEFAULT_REPO_OWNER
 SLACK_REPO_NAME = ENV.SLACK_REPO_NAME.get() or DEFAULT_REPO_NAME
 
+LANGGRAPH_URL = ENV.LANGGRAPH_URL.get()
 
 AGENT_VERSION_METADATA: dict[str, str] = (
     {"LANGSMITH_AGENT_VERSION": ENV.LANGCHAIN_REVISION_ID.require()}
@@ -328,9 +344,24 @@ ALLOWED_GITHUB_REPOS: frozenset[str] = frozenset(
     repo.strip().lower() for repo in ENV.ALLOWED_GITHUB_REPOS.get().split(",") if repo.strip()
 )
 
+_GITHUB_BOT_MESSAGE_PREFIXES = (
+    "🔐 **GitHub Authentication Required**",
+    "✅ **Pull Request Created**",
+    "✅ **Pull Request Updated**",
+    "**Pull Request Created**",
+    "**Pull Request Updated**",
+    "🤖 **Agent Response**",
+    "❌ **Agent Error**",
+)
 
-def _repo_in_thread_metadata(metadata: JsonObject) -> dict[str, str] | None:
-    """The repository a thread's metadata records, in its current or legacy keys."""
+
+def _extract_repo_config_from_thread(thread: ThreadLike) -> dict[str, str] | None:
+    """Extract repo config from persisted thread data."""
+    thread = as_thread_dict(thread)
+    metadata = thread.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+
     repo = metadata.get("repo")
     if isinstance(repo, dict):
         owner = repo.get("owner")
@@ -363,14 +394,12 @@ def run_id_for_logging(run: Any) -> str:
 async def resolve_slack_channel_context(
     channel_id: str, *, use_cache: bool = True
 ) -> SlackChannelContext:
-    """Fetch Slack channel context, marking failed lookups for a retry."""
+    """Fetch Slack channel context without blocking Slack-triggered runs on failure."""
     try:
         return await SlackChannel.context_for(channel_id, use_cache=use_cache)
     except Exception:  # noqa: BLE001
-        logger.exception(
-            "Failed to resolve Slack channel context", extra={"slack_channel_id": channel_id}
-        )
-        return SlackChannelContext(id=channel_id, lookup_retry_after=1)
+        logger.exception("Failed to resolve Slack channel context")
+        return SlackChannelContext(id=channel_id)
 
 
 def is_repo_allowed(repo_config: dict[str, str]) -> bool:
@@ -378,8 +407,7 @@ def is_repo_allowed(repo_config: dict[str, str]) -> bool:
 
     Returns True if no allowlist is configured (both ALLOWED_GITHUB_ORGS and
     ALLOWED_GITHUB_REPOS are empty), or if the repo owner is in
-    ALLOWED_GITHUB_ORGS, or if owner/name is in ALLOWED_GITHUB_REPOS. An owner
-    without a name, as installation events name, passes when any of its repos does.
+    ALLOWED_GITHUB_ORGS, or if owner/name is in ALLOWED_GITHUB_REPOS.
     """
     if not ALLOWED_GITHUB_ORGS and not ALLOWED_GITHUB_REPOS:
         return True
@@ -387,11 +415,9 @@ def is_repo_allowed(repo_config: dict[str, str]) -> bool:
     name = repo_config.get("name", "").lower()
     if ALLOWED_GITHUB_ORGS and owner in ALLOWED_GITHUB_ORGS:
         return True
-    if not owner:
-        return False
-    if name:
-        return f"{owner}/{name}" in ALLOWED_GITHUB_REPOS
-    return any(repo.startswith(f"{owner}/") for repo in ALLOWED_GITHUB_REPOS)
+    if ALLOWED_GITHUB_REPOS and f"{owner}/{name}" in ALLOWED_GITHUB_REPOS:
+        return True
+    return False
 
 
 async def is_repo_auto_review_enabled(repo_config: dict[str, str]) -> bool:
@@ -423,7 +449,7 @@ async def _is_sender_allowed_for_public_repo(payload: dict[str, Any]) -> bool:
 
     sender = payload.get("sender") or {}
     sender_login = sender.get("login", "") or ""
-    if sender_login.lower() in INTERNAL_BOT_LOGINS:
+    if sender_login in INTERNAL_BOT_LOGINS:
         return True
 
     if not sender_login:
@@ -489,16 +515,6 @@ async def _source_context_with_slack_permalink(
     return enriched
 
 
-#: Marks a stub's visibility as a placeholder its first metadata write replaces, such as
-#: the private one a Slack conversation claimed for MDA starts with.
-PROVISIONAL_VISIBILITY_KEY = "provisional_visibility"
-
-
-def visibility_is_settled(metadata: Mapping[str, object]) -> bool:
-    """Whether a thread's visibility was chosen, rather than absent or a stub's placeholder."""
-    return "visibility" in metadata and metadata.get(PROVISIONAL_VISIBILITY_KEY) is not True
-
-
 async def upsert_agent_thread_metadata(
     thread_id: str,
     *,
@@ -509,15 +525,13 @@ async def upsert_agent_thread_metadata(
     title: str,
     static_title: bool = False,
     source_context: SourceContext | None = None,
+    workspace: str | None = None,
     slack_participant_user_ids: Collection[str] = (),
     visibility: str = "public",
     owner_login: str = "",
     owner_type: str = "user",
     unlisted: bool = False,
     token_repositories: Sequence[str] | None = None,
-    identity: ThreadIdentity | None = None,
-    public_only: bool = False,
-    extra_metadata: Mapping[str, JsonValue] | None = None,
 ) -> bool:
     """Persist source/participant metadata so the dashboard can surface non-dashboard threads.
 
@@ -531,7 +545,7 @@ async def upsert_agent_thread_metadata(
     narrowed to (see :mod:`openswe.github.token_scope`).
     Slack events on an existing thread also pass ``slack_participant_user_ids`` so
     every linked human in the Slack thread becomes an Open SWE participant of the
-    agent thread. ``extra_metadata`` is merged in as given, on every call.
+    agent thread.
     """
     now_ms = int(datetime.now(UTC).timestamp() * 1000)
     category = "interactive"
@@ -553,19 +567,19 @@ async def upsert_agent_thread_metadata(
         metadata["repo_name"] = repo_config["name"]
     if title:
         metadata["title"] = title[:80]
-    if extra_metadata:
-        metadata.update(extra_metadata)
+    if workspace:
+        metadata["workspace"] = workspace
+    # Only ever set here: the dashboard clears it when someone continues the
+    # thread on the web, and that promotion must survive later Slack events.
+    if unlisted:
+        metadata["unlisted"] = True
 
-    langgraph_client = get_client()
-    snapshot = None
+    langgraph_client = get_client(url=LANGGRAPH_URL)
     try:
-        snapshot = await THREADS.get(thread_id)
-        existing = snapshot.as_langgraph() if snapshot is not None else None
+        existing = await langgraph_client.threads.get(thread_id)
     except Exception as exc:  # noqa: BLE001
         if not is_not_found_error(exc):
             logger.exception("Failed to read thread %s for owner metadata", thread_id)
-            if public_only:
-                return False
         existing = None
 
     existing_dict = as_thread_dict(existing) if existing is not None else {}
@@ -573,34 +587,10 @@ async def upsert_agent_thread_metadata(
         existing_dict["metadata"] if isinstance(existing_dict.get("metadata"), dict) else {}
     )
     existing_context = SourceContext.from_metadata(existing_meta)
-    if public_only:
-        expected_slack = source_context.slack_thread if source_context else None
-        saved_slack = existing_context.slack_thread
-        if existing is not None and not ThreadRecord.is_unowned_placeholder(existing_meta):
-            if (
-                existing_meta.get(PROVISIONAL_VISIBILITY_KEY) is True
-                or existing_meta.get("visibility") != "public"
-                or saved_slack is None
-            ):
-                return False
-        if expected_slack is None or (
-            saved_slack is not None
-            and (saved_slack.team_id, saved_slack.channel_id, saved_slack.thread_ts)
-            != (expected_slack.team_id, expected_slack.channel_id, expected_slack.thread_ts)
-        ):
-            return False
-    if existing_meta.get("source") == "incidents_agent" or "user_mount_scope" in existing_meta:
-        for key in ("source", "origin", "thread_category", "trigger_kind"):
-            metadata.pop(key, None)
     # A thread a bot started stays one, whoever speaks in its Slack thread later.
     if thread_is_bot_triggered(existing_meta):
-        metadata.pop("trigger_kind", None)
-    if (
-        owner_type == "system"
-        and not public_only
-        and existing_meta
-        and not ThreadRecord.is_unowned_placeholder(existing_meta)
-    ):
+        metadata.pop("trigger_kind")
+    if owner_type == "system" and existing_meta:
         expected_bot = source_context.slack_thread if source_context else None
         saved_bot = existing_context.slack_thread
         if (
@@ -612,17 +602,13 @@ async def upsert_agent_thread_metadata(
             != (expected_bot.team_id, expected_bot.triggering_bot_id)
         ):
             return False
-    sender_login = (
-        identity.github_login or ""
-        if identity is not None
-        else github_login or (await User.login_for_email(user_email) if user_email else "") or ""
-    )
+    sender_login = github_login or await User.login_for_email(user_email) or ""
     slack_ids = set(slack_participant_user_ids)
     triggering_slack = source_context.slack_thread if source_context else None
     if triggering_slack and triggering_slack.triggering_user_id:
         slack_ids.add(triggering_slack.triggering_user_id)
     slack_logins = await asyncio.gather(*(User.login_for_slack(user_id) for user_id in slack_ids))
-    people: list[PersonIdentity] = [identity.person] if identity is not None else []
+    people: list[PersonIdentity] = []
     for user_id, login in zip(slack_ids, slack_logins, strict=True):
         person: PersonIdentity = {"id": f"slack:{user_id}"}
         if triggering_slack and user_id == triggering_slack.triggering_user_id:
@@ -632,10 +618,7 @@ async def upsert_agent_thread_metadata(
         people.append(person)
     metadata.update(
         await participant_metadata(
-            existing_meta,
-            login=sender_login,
-            email=None if identity is not None else user_email,
-            people=people,
+            existing_meta, login=sender_login, email=user_email, people=people
         )
     )
     # The context that opened the thread identifies it; later messages arrive
@@ -658,13 +641,9 @@ async def upsert_agent_thread_metadata(
     # A helper may have pre-created a bare stub this request; it still needs the
     # creation stamps. Legacy threads carry created_at_ms and are left alone.
     if existing is None or (
-        existing_meta.get("created_at_ms") is None and not visibility_is_settled(existing_meta)
+        "visibility" not in existing_meta and existing_meta.get("created_at_ms") is None
     ):
         metadata["visibility"] = visibility
-        if unlisted:
-            metadata["unlisted"] = True
-        if PROVISIONAL_VISIBILITY_KEY in existing_meta:
-            metadata[PROVISIONAL_VISIBILITY_KEY] = None
         metadata["owner_type"] = owner_type
         starting_bot = source_context.slack_thread if source_context else None
         if owner_type == "system" and starting_bot and starting_bot.triggering_bot_id:
@@ -677,36 +656,8 @@ async def upsert_agent_thread_metadata(
         initiating_login = owner_login.strip() or sender_login.strip()
         if initiating_login and owner_type == "user":
             metadata["owner_login"] = initiating_login
-            from openswe.tasks.schemas import ThreadMetadata
-
-            ownership = await ThreadMetadata.for_new_thread({**existing_meta, **metadata})
-            if ownership.get("owner_user_id"):
-                metadata["owner_user_id"] = ownership["owner_user_id"]
 
     try:
-        if public_only:
-            saved = (
-                await THREADS.create(thread_id, title=title[:80], metadata=metadata)
-                if snapshot is None
-                else await THREADS.update_if_current(
-                    snapshot, metadata=metadata, status=snapshot.status
-                )
-            )
-            expected = {**existing_meta, **metadata}
-            return (
-                saved is not None
-                and expected.get("visibility") == "public"
-                and all(
-                    saved.metadata.get(key) == expected.get(key)
-                    for key in (
-                        "visibility",
-                        "owner_type",
-                        "owner_login",
-                        "owner_user_id",
-                        "source_context",
-                    )
-                )
-            )
         if existing is None:
             await create_thread(
                 langgraph_client,
@@ -727,9 +678,22 @@ async def upsert_agent_thread_metadata(
                     )
                 ):
                     return False
+        elif _pr_linked(existing_meta) or _pr_state_reset_for_user_activity(existing_meta):
+            # A person is continuing the thread, so PR-driven resolution or the
+            # "PRs closed" mark no longer applies. Only the PR webhook sets those,
+            # and only on PR-linked threads, so take its lock for any such thread
+            # and derive the reset from a fresh read rather than the pre-lock one.
+            async with agent_thread_pr_state_lock(langgraph_client, thread_id):
+                current = as_thread_dict(await langgraph_client.threads.get(thread_id))
+                current_meta = (
+                    current["metadata"] if isinstance(current.get("metadata"), dict) else {}
+                )
+                metadata.update(_pr_state_reset_for_user_activity(current_meta))
+                await langgraph_client.threads.update(thread_id=thread_id, metadata=metadata)
+                await mirror_thread_metadata(thread_id, metadata)
         else:
-            if await THREADS.update(thread_id, metadata) is None:
-                raise LookupError(f"Thread {thread_id} is not indexed")
+            await langgraph_client.threads.update(thread_id=thread_id, metadata=metadata)
+            await mirror_thread_metadata(thread_id, metadata)
         return True
     except Exception:  # noqa: BLE001
         logger.exception("Failed to persist owner metadata for thread %s", thread_id)
@@ -738,10 +702,23 @@ async def upsert_agent_thread_metadata(
 
 @dataclass(frozen=True)
 class SlackRepoResolution:
-    """A Slack run's repository, explicit only when saved in thread metadata."""
+    """A Slack run's repository, plus whether anything actually named it.
+
+    A named repository may pick the workspace when no Slack channel is bound,
+    while a deployment-wide default behind it never does, so routing needs to
+    tell the two apart. ``explicit`` is true only for a repository the thread
+    or the channel description named.
+    """
 
     repo: Repo | None = None
     explicit: bool = False
+
+    @property
+    def routing_repo(self) -> tuple[str, str] | None:
+        """The repository allowed to decide the workspace, if any."""
+        if self.repo is None or not self.explicit:
+            return None
+        return (self.repo.owner, self.repo.name)
 
 
 async def get_slack_repo_config(
@@ -753,36 +730,71 @@ async def get_slack_repo_config(
 ) -> SlackRepoResolution:
     """Resolve the default repository hint for a Slack-triggered run, if any source names one.
 
-    Priority, only the first explicit:
+    Priority, the first two explicit and the rest defaults:
         1. Repo carried over from the existing Slack thread's metadata.
-        2. The explicitly linked Slack user's dashboard ``default_repo``.
-        3. The instance default repository.
-        4. ``SLACK_REPO_*`` env defaults.
+        2. A ``repo:owner/name`` token in the channel's topic/purpose.
+        3. The triggering user's dashboard ``default_repo`` (if they have a
+           profile and their Slack email maps to a known GitHub login).
+        4. The default repo of the workspace this channel is bound to.
+        5. ``SLACK_REPO_*`` env defaults.
 
     An empty resolution is not an error: the agent clones lazily and the message
     itself usually names the repository when one matters.
     """
     default_owner = SLACK_REPO_OWNER.strip() or DEFAULT_REPO_OWNER
     default_name = SLACK_REPO_NAME.strip() or DEFAULT_REPO_NAME
+    langgraph_client = get_client(url=LANGGRAPH_URL)
 
     repo_config: dict[str, str] | None = None
     explicit = False
 
     try:
-        resolved_thread_id = thread_id or await resolve_slack_thread_id(channel_id, thread_ts)
-        thread = await read_thread(resolved_thread_id)
-        thread_repo_config = _repo_in_thread_metadata(thread_metadata(thread))
+        resolved_thread_id = thread_id or await resolve_slack_thread_id(
+            langgraph_client, channel_id, thread_ts
+        )
+        thread = await langgraph_client.threads.get(resolved_thread_id)
+        thread_repo_config = _extract_repo_config_from_thread(thread)
         if thread_repo_config:
             repo_config = thread_repo_config
             explicit = True
-    except LookupError:
-        pass
-    except Exception:  # noqa: BLE001
-        logger.debug("Failed to fetch Slack thread %s for repo resolution", thread_id)
+    except Exception as exc:  # noqa: BLE001
+        if not is_not_found_error(exc):
+            logger.debug(
+                "Failed to fetch Slack thread %s for repo resolution",
+                thread_id,
+            )
+
+    if not repo_config:
+        try:
+            if channel_context is not None:
+                channel_description = channel_context.description_text
+            else:
+                channel_description = (await SlackChannel.context_for(channel_id)).description_text
+            if channel_description:
+                channel_repo_config = extract_repo_from_text(
+                    channel_description, default_owner=default_owner
+                )
+                if channel_repo_config:
+                    logger.info(
+                        "Applying repo from Slack channel %s description: %s/%s",
+                        channel_id,
+                        channel_repo_config["owner"],
+                        channel_repo_config["name"],
+                    )
+                    repo_config = channel_repo_config
+                    explicit = True
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed to resolve repo from Slack channel description")
 
     if not repo_config and slack_user_id:
         try:
-            profile_repo = await get_profile_default_repo(await User.login_for_slack(slack_user_id))
+            slack_user = await get_slack_user_info(slack_user_id)
+            slack_email = (
+                (slack_user or {}).get("profile", {}).get("email")
+                if isinstance(slack_user, dict)
+                else None
+            )
+            profile_repo = await get_profile_default_repo(await User.login_for_email(slack_email))
             if profile_repo:
                 logger.info(
                     "Applying dashboard default_repo for Slack user %s: %s/%s",
@@ -795,7 +807,11 @@ async def get_slack_repo_config(
             logger.exception("Failed to apply dashboard default_repo for Slack user")
 
     if not repo_config:
-        repo_config = (await get_settings()).default_repo
+        # A channel bound to a workspace takes the default repository that
+        # workspace resolves to: its own override, else the instance record's.
+        repo_config = (
+            await get_workspace_settings(await workspace_for_slack_channel(channel_id))
+        ).default_repo
 
     if not repo_config and default_owner and default_name:
         repo_config = {"owner": default_owner, "name": default_name}
@@ -805,87 +821,17 @@ async def get_slack_repo_config(
     return SlackRepoResolution(Repo.model_validate(repo_config), explicit)
 
 
-@dataclass(frozen=True)
-class ThreadRecord:
-    """One read of a thread, for everything a webhook asks before dispatching to it."""
-
-    exists: bool
-    metadata: JsonObject
-
-    @classmethod
-    async def read(cls, thread_id: str) -> ThreadRecord:
-        """A thread that does not exist yet reads as an empty record; other failures raise."""
-        try:
-            thread = await read_thread(thread_id)
-        except LookupError:
-            return cls(exists=False, metadata={})
-        return cls(exists=True, metadata=thread_metadata(thread))
-
-    @property
-    def started(self) -> bool:
-        """Whether a turn ran here: not a new thread, nor the stub of a claimed conversation.
-
-        A conversation claimed for an MDA channel has a stub, with provisional visibility,
-        until its first run writes the thread's metadata.
-        """
-        return self.exists and self.metadata.get(PROVISIONAL_VISIBILITY_KEY) is not True
-
-    @staticmethod
-    def is_unowned_placeholder(metadata: Mapping[str, object]) -> bool:
-        """Whether MDA claimed an unowned stub whose first public run may settle its visibility."""
-        return (
-            metadata.get(PROVISIONAL_VISIBILITY_KEY) is True
-            and not metadata.get("owner_login")
-            and not metadata.get("owner_user_id")
-        )
-
-    def authorize(self, github_login: str, *, public_opening: bool = False) -> JsonObject:
-        """Reject unauthorized private follow-ups; verified public openings may claim an unowned stub."""
-        if public_opening and self.is_unowned_placeholder(self.metadata):
-            return {**self.metadata, "visibility": "public"}
-        if thread_is_private(self.metadata) and not thread_is_promptable(
-            self.metadata, github_login
-        ):
-            raise HTTPException(404, "thread not found")
-        return self.metadata
-
-    @property
-    def model_choice(self) -> tuple[str, str] | None:
-        """The model the thread was explicitly pinned to, if any."""
-        if self.metadata.get("model_selection") != "explicit":
-            return None
-        model_id, effort = normalize_model_choice(
-            self.metadata.get("model"), self.metadata.get("effort")
-        )
-        return (model_id, effort) if model_id and effort else None
-
-    def model_selection_metadata(
-        self, pin: tuple[str, str | None] | None, *, pinning: bool
-    ) -> JsonObject | None:
-        """What a message records of the thread's model: the pin it makes, or Auto when
-        nothing was selected yet, so the web picker keeps the thread on Auto."""
-        if pinning and pin:
-            return {"model_selection": "explicit", "model": pin[0], "effort": pin[1]}
-        if pin is None and self.metadata.get("model_selection") not in {"auto", "explicit"}:
-            return {"model_selection": "auto"}
-        return None
-
-    @property
-    def repo(self) -> dict[str, str] | None:
-        """The repository the thread works in, as its last run recorded it."""
-        return _repo_in_thread_metadata(self.metadata)
-
-
 async def thread_exists(thread_id: str) -> bool:
-    """Return whether a LangGraph thread already exists; raise when that can't be read."""
-    langgraph_client = get_client()
+    """Return whether a LangGraph thread already exists."""
+    langgraph_client = get_client(url=LANGGRAPH_URL)
     try:
         await langgraph_client.threads.get(thread_id)
-    except Exception as exc:
+        return True
+    except Exception as exc:  # noqa: BLE001
         if is_not_found_error(exc):
             return False
-        raise
-    return True
+        logger.warning("Failed to fetch thread %s, assuming it exists", thread_id)
+        return True
 
 
 async def ensure_thread_exists_for_metadata(
@@ -901,47 +847,55 @@ async def ensure_thread_exists_for_metadata(
 
 async def get_thread_model_choice(thread_id: str) -> tuple[str, str] | None:
     """Return the explicit model choice persisted for a thread, if any."""
+    langgraph_client = get_client(url=LANGGRAPH_URL)
     try:
-        record = await ThreadRecord.read(thread_id)
-    except Exception:  # noqa: BLE001
-        logger.warning("Failed to fetch model metadata for thread %s", thread_id)
+        thread = await langgraph_client.threads.get(thread_id)
+    except Exception as exc:  # noqa: BLE001
+        if not is_not_found_error(exc):
+            logger.warning("Failed to fetch model metadata for thread %s", thread_id)
         return None
-    return record.model_choice
+    metadata = thread.get("metadata") if isinstance(thread, dict) else None
+    if not isinstance(metadata, dict) or metadata.get("model_selection") != "explicit":
+        return None
+    model_id, effort = normalize_model_choice(metadata.get("model"), metadata.get("effort"))
+    return (model_id, effort) if model_id and effort else None
 
 
-AccountLinkReason = Literal["revoked", "unlinked", "unavailable"]
-"""Why a person can't run: ``"unavailable"`` is Robin refused in its LangSmith workspace,
-which no sign-in fixes."""
+async def get_thread_workspace(thread_id: str) -> str | None:
+    """The workspace a thread was created in; ``environment`` is the pre-workspace key."""
+    langgraph_client = get_client(url=LANGGRAPH_URL)
+    try:
+        thread = await langgraph_client.threads.get(thread_id)
+    except Exception as exc:  # noqa: BLE001
+        if not is_not_found_error(exc):
+            logger.warning(
+                "Failed to fetch workspace metadata for thread",
+                extra={"agent_thread_id": thread_id},
+            )
+        return None
+    metadata = thread.get("metadata") if isinstance(thread, dict) else None
+    if not isinstance(metadata, dict):
+        return None
+    for key in ("workspace", "environment"):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
-async def account_link_reason(login: str | None) -> AccountLinkReason | None:
-    """Why ``login`` must sign in to Open SWE before starting a run, or ``None``.
+async def workspace_for_repo_config(repo_config: dict[str, str] | None) -> str:
+    """The workspace that owns ``repo_config``, or the instance default.
 
-    Open SWE acts on GitHub as the person who asked, so a run needs their usable
-    GitHub token. ``"unlinked"``: they never signed in with GitHub. ``"revoked"``:
-    the stored authorization is no longer usable. A failed read asks them to sign
-    in rather than starting a run that can't act as them.
+    A failed ownership lookup lands on the default too:
+    :func:`openswe.workspaces.routing.workspace_for_repo` logs it at error and
+    answers ``None``, because every caller of this is about to start or label a
+    run, and one in ``default`` beats none.
     """
-    if not login:
-        return "unlinked"
-    try:
-        if await get_valid_access_token(login):
-            return None
-    except Exception:
-        logger.warning(
-            "Resolving a GitHub token failed; asking to sign in",
-            exc_info=True,
-            extra={"github_login": login},
-        )
-    try:
-        return "revoked" if await has_access_token_record(login) else "unlinked"
-    except Exception:
-        logger.warning(
-            "Checking for a GitHub token record failed; asking to sign in",
-            exc_info=True,
-            extra={"github_login": login},
-        )
-        return "unlinked"
+    if not repo_config or not repo_config.get("owner") or not repo_config.get("name"):
+        return DEFAULT_WORKSPACE_SLUG
+    return (
+        await workspace_for_repo(repo_config["owner"], repo_config["name"])
+    ) or DEFAULT_WORKSPACE_SLUG
 
 
 async def post_account_link_prompt(
@@ -949,81 +903,97 @@ async def post_account_link_prompt(
     thread_ts: str,
     user_id: str,
     user_email: str | None,
-    reason: AccountLinkReason = "unlinked",
-    langsmith: bool = False,
-    *,
-    acknowledge_in_thread: bool = False,
+    reason: str = "unlinked",
+    agent_thread_id: str | None = None,
+    ephemeral: bool = False,
 ) -> None:
-    """Prompt a Slack user privately and optionally acknowledge the mention in its thread."""
-    settings_url = LangSmithLogin.slack_onboarding_url() if langsmith else build_settings_url()
+    """Prompt a Slack user to connect their account via the dashboard.
+
+    ``reason`` is ``"unlinked"`` (never signed in with GitHub) or ``"revoked"``
+    (signed in before, but the stored GitHub authorization is no longer usable).
+    Open SWE opens PRs as the triggering user, so it cannot start until the user
+    has signed in with GitHub and connected their Slack account in the dashboard.
+
+    Posts a plain, token-free dashboard link as a visible threaded reply. The
+    link carries no per-user identity, so it's safe to show in a shared channel:
+    the user signs in with GitHub from their own session and connects Slack via
+    verified OIDC on the settings page.
+    """
+    settings_url = build_settings_url()
     if not settings_url:
         logger.debug(
             "Dashboard settings URL unavailable (DASHBOARD_BASE_URL unset); skipping prompt"
         )
         return
-    if reason == "unavailable":
-        text = (
-            "⚠️ Robin isn't available in your LangSmith workspace right now, so I can't act "
-            "as you. A workspace admin needs to check Robin's access; signing in again won't help."
-        )
-    elif langsmith:
-        sign_in = (
-            f"<{settings_url}|Sign in with LangSmith> and follow the prompts to link Slack, "
-            "then tag me again."
-        )
-        text = (
-            f"🔐 Your LangSmith sign-in needs to be renewed. {sign_in}"
-            if reason == "revoked"
-            else f"👋 Sign in with LangSmith to chat with Robin. {sign_in} "
-            "GitHub is optional and only needed for coding features."
-        )
-    elif reason == "revoked":
+    if reason == "revoked":
         text = (
             "🔐 Your GitHub sign-in is no longer valid, so I can't resolve your GitHub "
-            f"account. Re-connect it in <{settings_url}|your Robin settings>, then tag me again."
+            f"account. Re-connect it in <{settings_url}|your Open SWE settings>, then tag me again."
         )
     else:
         text = (
             "👋 I couldn't resolve your GitHub account from Slack. Sign in with GitHub and "
-            f"connect your Slack account in <{settings_url}|your Robin settings>, then tag me "
+            f"connect your Slack account in <{settings_url}|your Open SWE settings>, then tag me "
             "again."
         )
-    delivered = False
     try:
-        delivered = await post_slack_ephemeral_message(
-            channel_id,
-            user_id,
-            text,
-            thread_ts="" if thread_ts == "0" else thread_ts,
-        )
+        if ephemeral:
+            await post_slack_ephemeral_message(channel_id, user_id, text)
+        else:
+            await post_slack_thread_reply(
+                channel_id, thread_ts, text, agent_thread_id=agent_thread_id
+            )
     except Exception:  # noqa: BLE001
         logger.debug("Failed to post account-link prompt to Slack", exc_info=True)
 
-    if acknowledge_in_thread and thread_ts not in {"", "0"}:
-        acknowledgement = "I saw the mention, but couldn't start a reply."
-        if delivered:
-            acknowledgement += " The person who tagged me can see the next step in this thread."
-        notice = SlackNotice(kind="account_link", key=acknowledgement)
-        try:
-            await post_slack_thread_message_with_ts(
-                channel_id,
-                thread_ts,
-                acknowledgement,
-                blocks=[
-                    {
-                        "type": "section",
-                        "block_id": notice.block_id,
-                        "text": {"type": "mrkdwn", "text": acknowledgement},
-                    }
-                ],
-                unfurl=False,
-            )
-        except Exception:  # noqa: BLE001
-            logger.warning("Failed to acknowledge a Slack mention", exc_info=True)
+
+def verify_linear_signature(body: bytes, signature: str, secret: str) -> bool:
+    """Verify the Linear webhook signature.
+
+    Args:
+        body: Raw request body bytes
+        signature: The Linear-Signature header value
+        secret: The webhook signing secret
+
+    Returns:
+        True if signature is valid, False otherwise
+    """
+    if not secret:
+        logger.warning("LINEAR_WEBHOOK_SECRET is not configured — rejecting webhook request")
+        return False
+
+    if not signature:
+        return False
+
+    expected = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+    return hmac.compare_digest(expected, signature)
 
 
 GITHUB_CI_EVENTS = frozenset(["check_run", "check_suite", "workflow_run", "status"])
+SUPPORTED_GH_EVENTS = frozenset(
+    [
+        "issue_comment",
+        "issues",
+        "pull_request",
+        "pull_request_review_comment",
+        "pull_request_review",
+        "push",
+        *GITHUB_CI_EVENTS,
+    ]
+)
 SUPPORTED_GH_ISSUE_ACTIONS = frozenset(["edited", "opened", "reopened"])
+SUPPORTED_GH_PULL_REQUEST_ACTIONS = frozenset(
+    [
+        "opened",
+        "edited",
+        "ready_for_review",
+        "converted_to_draft",
+        "closed",
+        "reopened",
+        "synchronize",
+    ]
+)
 GH_PR_WATCH_TOGGLE_ACTIONS = frozenset(["closed", "reopened", "converted_to_draft"])
 GH_PR_FIRST_REVIEW_ACTIONS = frozenset(["opened", "ready_for_review"])
 # PR lifecycle actions that should refresh the agent thread's tracked pr_state.
@@ -1031,7 +1001,24 @@ GH_PR_AGENT_STATE_ACTIONS = frozenset(
     ["closed", "reopened", "converted_to_draft", "ready_for_review", "synchronize"]
 )
 _TERMINAL_PR_STATES = frozenset(["closed", "merged"])
+_PRS_CLOSED_ATTENTION_REASON = "prs_closed"
 PR_MERGED_FEEDBACK_KEY = "pr_merged"
+
+
+def _pr_linked(metadata: Mapping[str, Any]) -> bool:
+    return any(metadata.get(key) for key in ("pr_url", "pr_urls", "pull_requests"))
+
+
+def _pr_state_reset_for_user_activity(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Metadata that a new user message invalidates: PR-driven resolution and attention."""
+    reset: dict[str, Any] = {}
+    if metadata.get("attention_reason"):
+        reset["attention_reason"] = None
+    if metadata.get("auto_resolved_by_prs") is True:
+        reset["resolved"] = False
+        reset["resolved_at_ms"] = None
+        reset["auto_resolved_by_prs"] = False
+    return reset
 
 
 SUPPORTED_GH_COMMENT_ACTIONS = {
@@ -1041,9 +1028,35 @@ SUPPORTED_GH_COMMENT_ACTIONS = {
 }
 
 
-async def authorize_github_thread(thread_id: str, github_login: str) -> JsonObject:
+def build_github_issue_comments_text(
+    comments: list[dict[str, Any]], *, trusted: Collection[str]
+) -> str:
+    lines: list[str] = []
+    for comment in comments:
+        body = comment.get("body", "")
+        if not body or any(body.startswith(prefix) for prefix in _GITHUB_BOT_MESSAGE_PREFIXES):
+            continue
+        author = comment.get("author", "unknown")
+        formatted_body = format_github_comment_body_for_prompt(author, body, trusted=trusted)
+        lines.append(f"\n**{author}:**\n{formatted_body}\n")
+
+    if not lines:
+        return ""
+    return "\n\n## Comments:\n" + "".join(lines)
+
+
+async def authorize_github_thread(thread_id: str, github_login: str) -> dict[str, Any]:
     """Reject private-thread follow-ups before reading credentials or dispatching."""
-    return (await ThreadRecord.read(thread_id)).authorize(github_login)
+    try:
+        thread = await get_client(url=LANGGRAPH_URL).threads.get(thread_id)
+    except Exception as exc:
+        if is_not_found_error(exc):
+            return {}
+        raise
+    metadata = as_thread_dict(thread).get("metadata") or {}
+    if thread_is_private(metadata) and not thread_is_promptable(metadata, github_login):
+        raise HTTPException(404, "thread not found")
+    return metadata
 
 
 async def trigger_or_queue_run(
@@ -1056,17 +1069,19 @@ async def trigger_or_queue_run(
     repo_config: dict[str, str],
     pr_number: int,
     token_repositories: Sequence[str] | None = None,
-    start: Callable[[str, dict[str, object], Any], Awaitable[bool]] | None = None,
 ) -> bool:
     """Return whether a new agent run was created or queued for a busy thread.
 
     ``token_repositories`` is recorded if this creates the thread; a thread that
-    must be narrowed but could not record it is not started. ``start`` starts the
-    run instead of the backend, with the thread, its configurable and its input:
-    MDA's GitHub channel, for a pull request's own thread.
+    must be narrowed but could not record it is not started.
     """
-    record = await ThreadRecord.read(thread_id)
-    record.authorize(github_login)
+    await authorize_github_thread(thread_id, github_login)
+    # An existing thread keeps the workspace it started in even if its
+    # repository has since moved: the settings and MCP connections a
+    # conversation began with must not change under it.
+    workspace = await get_thread_workspace(thread_id) or await workspace_for_repo_config(
+        repo_config
+    )
     persisted = await upsert_agent_thread_metadata(
         thread_id,
         source="github",
@@ -1074,6 +1089,7 @@ async def trigger_or_queue_run(
         github_login=github_login,
         title=f"PR #{pr_number}" if pr_number else "Pull request",
         source_context=SourceContext(pr_number=pr_number) if pr_number else None,
+        workspace=workspace,
         token_repositories=token_repositories,
     )
     if not persisted and token_repositories is not None:
@@ -1082,23 +1098,19 @@ async def trigger_or_queue_run(
             extra={"agent_thread_id": thread_id},
         )
         return False
-    configurable: dict[str, object] = {
-        "source": "github",
-        "github_login": github_login,
-        "github_user_id": github_user_id,
-        "repo": repo_config,
-        "pr_number": pr_number,
-    }
-    slack_thread = SourceContext.from_metadata(record.metadata).slack_thread
-    if slack_thread is not None:
-        configurable["slack_thread"] = slack_thread.dump()
-    if start is not None:
-        return await start(thread_id, configurable, input)
     logger.info("Dispatching LangGraph run for thread %s from GitHub PR comment", thread_id)
     await dispatch_agent_run(
         thread_id,
         None if input is not None else prompt,
-        configurable,
+        {
+            "source": "github",
+            "github_login": github_login,
+            "github_user_id": github_user_id,
+            "repo": repo_config,
+            "pr_number": pr_number,
+            "workspace": workspace,
+            "environment": workspace,
+        },
         source="github",
         thread_title=None,
         input=input,
@@ -1114,9 +1126,7 @@ async def fetch_github_pr_metadata(pr_ref: GitHubPrRef, *, token: str) -> dict[s
         "Authorization": f"Bearer {token}",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    async with httpx2.AsyncClient(
-        transport=pooled_transport(), timeout=DEFAULT_HTTP_TIMEOUT
-    ) as http_client:
+    async with httpx2.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT) as http_client:
         try:
             response = await http_client.get(
                 f"https://api.github.com/repos/{pr_ref.owner}/{pr_ref.repo}/pulls/{pr_ref.number}",
@@ -1224,7 +1234,7 @@ async def track_review_check_run(
             token=token,
             conclusion="neutral",
             title="Superseded by a newer review",
-            summary="A newer Robin review run replaced this one.",
+            summary="A newer Open SWE review run replaced this one.",
         )
     ]
     await set_reviewer_thread_metadata(
@@ -1235,17 +1245,6 @@ async def track_review_check_run(
             "superseded_review_check_run_ids": unsettled,
         },
     )
-    try:
-        await queue.schedule(
-            REVIEW_CHECK_TIMEOUT_JOB,
-            {"thread_id": thread_id, "owner": owner, "repo": repo, "check_run_id": check_run_id},
-            due_at=datetime.now(UTC) + REVIEW_CHECK_TIMEOUT,
-            key=f"{REVIEW_CHECK_TIMEOUT_JOB}:{thread_id}",
-        )
-    except Exception:
-        logger.exception(
-            "Could not schedule the review check timeout", extra={"thread_id": thread_id}
-        )
 
 
 async def build_reviewer_configurable(
@@ -1266,6 +1265,7 @@ async def build_reviewer_configurable(
     slack_thread_ts: str = "",
 ) -> dict[str, Any]:
     """Assemble the runnable-config ``configurable`` dict for a reviewer run."""
+    workspace = await workspace_for_repo_config(repo_config)
     configurable: dict[str, Any] = {
         "source": source,
         "github_login": github_login,
@@ -1277,6 +1277,8 @@ async def build_reviewer_configurable(
         "head_sha": head_sha,
         "review_requested": True,
         "re_review": re_review,
+        "workspace": workspace,
+        "environment": workspace,
     }
     if branch_name:
         configurable["branch_name"] = branch_name
@@ -1299,7 +1301,7 @@ async def draft_review_enabled_for_author(
 
     Tri-state: the PR author's profile ``review_draft_prs`` wins when set to
     True/False; ``None`` (or no profile, e.g. external contributors) falls back
-    to the instance default.
+    to the default of the workspace that owns ``repo_config``.
     """
     if author_login:
         profile = await get_profile(author_login)
@@ -1307,7 +1309,7 @@ async def draft_review_enabled_for_author(
             override = profile.get("review_draft_prs")
             if isinstance(override, bool):
                 return override
-    settings = await get_settings()
+    settings = await get_workspace_settings(await workspace_for_repo_config(repo_config))
     return bool(settings.get("review_draft_prs"))
 
 
@@ -1321,96 +1323,11 @@ async def fetch_open_pr_for_branch(
         ).open_pull_for_branch(head_ref)
 
 
-class PatchFingerprint:
-    """A PR patch's identity that survives a restack onto a moved base.
-
-    Each run of added/removed lines is keyed by its enclosing section and its
-    nearest non-blank neighbours, not by line numbers or git's hunk boundaries:
-    base edits elsewhere keep the fingerprint, while the same edit applied at a
-    different place changes it.
-    """
-
-    _HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@ ?(.*)$")
-    # git's default funcname rule, which picks a hunk header's section text.
-    _SECTION_LINE = re.compile(r"^[A-Za-z_$]")
-    # git keeps at most 80 bytes of a section line.
-    _SECTION_WIDTH = 80
-    _ANCHOR_REACH = 3
-
-    def __init__(self) -> None:
-        self._records: list[str | list[str | list[str]]] = []
-
-    @classmethod
-    def of(cls, diff_text: str) -> str | None:
-        """Return the fingerprint, or None when the diff can't be compared safely."""
-        fingerprint = cls()
-        for file_diff in re.split(r"(?=^diff --git )", diff_text, flags=re.MULTILINE):
-            if not fingerprint._add_file(file_diff):
-                return None
-        encoded = json.dumps(fingerprint._records, ensure_ascii=False)
-        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-    def _add_file(self, file_diff: str) -> bool:
-        binary = "\nBinary files " in file_diff or "\nGIT binary patch" in file_diff
-        if binary:
-            if not re.search(
-                r"^index [0-9a-f]{40}\.\.[0-9a-f]{40}(?: |$)", file_diff, re.MULTILINE
-            ):
-                return False
-            self._records.extend(file_diff.split("\n"))
-            return True
-        hunk: list[str] | None = None
-        section = ""
-        for line in file_diff.split("\n"):
-            if line.startswith("@@"):
-                header = self._HUNK_HEADER.match(line)
-                if header is None:
-                    return False
-                if hunk is not None:
-                    self._add_hunk(hunk, section)
-                hunk, section = [], header.group(1).rstrip()
-            elif hunk is not None:
-                if line and not line.startswith((" ", "+", "-", "\\")):
-                    return False
-                hunk.append(line)
-            elif not line.startswith("index "):
-                self._records.append(line)
-        if hunk is not None:
-            self._add_hunk(hunk, section)
-        return True
-
-    def _add_hunk(self, hunk: list[str], section: str) -> None:
-        i = 0
-        while i < len(hunk):
-            if not hunk[i].startswith(("+", "-")):
-                section = self._section_after(hunk[i], section)
-                i += 1
-                continue
-            start = i
-            while i < len(hunk) and hunk[i].startswith(("+", "-", "\\")):
-                i += 1
-            change = hunk[start:i]
-            before = self._anchor(reversed(hunk[max(0, start - self._ANCHOR_REACH) : start]))
-            after = self._anchor(hunk[i : i + self._ANCHOR_REACH])
-            self._records.append([section, before, change, after])
-            for line in change:
-                section = self._section_after(line, section)
-
-    @classmethod
-    def _section_after(cls, line: str, section: str) -> str:
-        """Track git's section text across pre-image lines, so it doesn't depend on hunk splits."""
-        if line.startswith((" ", "-")) and cls._SECTION_LINE.match(line[1:]):
-            return line[1 : 1 + cls._SECTION_WIDTH].rstrip()
-        return section
-
-    @staticmethod
-    def _anchor(context: Iterable[str]) -> str:
-        for line in context:
-            if line.startswith(("+", "-")):
-                break
-            if not line.startswith("\\") and line[1:].strip():
-                return line[1:]
-        return ""
+def _normalized_diff_hash(diff_text: str) -> str:
+    normalized = "\n".join(
+        line.rstrip() for line in diff_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    ).strip()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 async def _fetch_compare_diff(
@@ -1428,9 +1345,7 @@ async def _fetch_compare_diff(
         "Authorization": f"Bearer {token}",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    async with httpx2.AsyncClient(
-        transport=pooled_transport(), timeout=DEFAULT_HTTP_TIMEOUT
-    ) as http_client:
+    async with httpx2.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT) as http_client:
         try:
             response = await http_client.get(
                 f"https://api.github.com/repos/{owner}/{repo}/compare/{base}...{head}",
@@ -1452,29 +1367,26 @@ async def is_pr_diff_unchanged_since_last_review(
     last_reviewed_sha: str,
     head_sha: str,
     token: str,
-    last_reviewed_base_sha: str = "",
-    base_sha: str = "",
 ) -> bool:
-    previous_diff, current_diff = await asyncio.gather(
-        _fetch_compare_diff(
-            repo_config, last_reviewed_base_sha or base_ref, last_reviewed_sha, token=token
-        ),
-        _fetch_compare_diff(repo_config, base_sha or base_ref, head_sha, token=token),
-    )
+    previous_diff = await _fetch_compare_diff(repo_config, base_ref, last_reviewed_sha, token=token)
+    current_diff = await _fetch_compare_diff(repo_config, base_ref, head_sha, token=token)
     if previous_diff is None or current_diff is None:
         return False
-    previous_hash = PatchFingerprint.of(previous_diff)
-    return previous_hash is not None and previous_hash == PatchFingerprint.of(current_diff)
+    return _normalized_diff_hash(previous_diff) == _normalized_diff_hash(current_diff)
 
 
-async def get_thread_metadata_safe(thread_id: str) -> JsonObject | None:
-    """Read webhook metadata, including retired threads that may need a successor."""
+async def get_thread_metadata_safe(thread_id: str) -> dict[str, Any] | None:
+    """Fetch a thread's metadata; return ``None`` if the thread doesn't exist."""
+    langgraph_client = get_client(url=LANGGRAPH_URL)
     try:
-        thread = await THREADS.get(thread_id)
-    except Exception:  # noqa: BLE001
-        logger.warning("Failed to fetch webhook thread metadata for %s", thread_id, exc_info=True)
+        thread = await langgraph_client.threads.get(thread_id)
+    except Exception as exc:  # noqa: BLE001
+        if is_not_found_error(exc):
+            return None
+        logger.warning("Failed to fetch reviewer thread metadata for %s", thread_id)
         return None
-    return thread.metadata if thread is not None else None
+    metadata = thread.get("metadata") if isinstance(thread, dict) else None
+    return metadata if isinstance(metadata, dict) else {}
 
 
 async def _record_pr_merge_feedback(thread_id: str, *, pr_url: str) -> None:
@@ -1482,14 +1394,13 @@ async def _record_pr_merge_feedback(thread_id: str, *, pr_url: str) -> None:
 
     ``github_pr_merged:<url>`` stays unique per PR; ``pr_merged`` is constant
     across threads so LangSmith can filter and count merges project-wide.
-    A failed write is logged, never raised.
 
     Args:
         thread_id: LangGraph thread the PR was opened from.
         pr_url: Stored as the feedback comment.
     """
     source_info = {"source": "github_pr_merged", "thread_id": thread_id, "pr_url": pr_url}
-    results = await asyncio.gather(
+    await asyncio.gather(
         create_langsmith_thread_feedback(
             thread_id,
             f"github_pr_merged:{pr_url}",
@@ -1504,15 +1415,7 @@ async def _record_pr_merge_feedback(thread_id: str, *, pr_url: str) -> None:
             comment=pr_url,
             source_info=source_info,
         ),
-        return_exceptions=True,
     )
-    for result in results:
-        if isinstance(result, BaseException):
-            logger.warning(
-                "Failed to record pull request merge feedback",
-                extra={"thread_id": thread_id, "pr_url": pr_url},
-                exc_info=result,
-            )
 
 
 async def update_agent_thread_pr_state(payload: dict[str, Any]) -> None:
@@ -1522,8 +1425,10 @@ async def update_agent_thread_pr_state(payload: dict[str, Any]) -> None:
     falls back to a one-time scan of ``pr_url`` thread metadata. Reviewer
     threads are skipped.
 
-    The PR's counts, outcome and merge are recorded once, on the thread that
-    opened it, when Robin did.
+    A thread auto-resolves only when every tracked PR is merged or closed and the
+    agent opened at least one of them with ``resolves_thread=True``. Without that
+    flag the thread is instead marked ``attention_reason="prs_closed"`` so a
+    person decides whether to resolve it; any PR reopening clears the mark.
     """
     event = PullRequestEvent.parse(payload)
     pull_request = event.to_pull_request() if event is not None else None
@@ -1532,11 +1437,10 @@ async def update_agent_thread_pr_state(payload: dict[str, Any]) -> None:
     pr_url = pull_request.url
     new_state = pull_request.state
 
-    langgraph_client = get_client()
-    stored: PullRequest | None = None
+    langgraph_client = get_client(url=LANGGRAPH_URL)
     try:
-        stored = await pull_request.save(repository_private=event.repo_private)
-        thread_ids = await stored.linked_threads()
+        saved = await pull_request.save(repository_private=event.repo_private)
+        thread_ids = await saved.linked_threads()
     except Exception:  # noqa: BLE001
         logger.warning(
             "Pull request registry unavailable; scanning thread metadata instead",
@@ -1544,30 +1448,12 @@ async def update_agent_thread_pr_state(payload: dict[str, Any]) -> None:
             exc_info=True,
         )
         thread_ids = list(await pull_request.discover_threads() or [])
-        if stored is None:
-            # Thread metadata can't tell the opener from a thread that reused the PR, but a
-            # rejected save can leave the stored row that names it readable.
-            try:
-                stored = await PullRequest.get(
-                    pull_request.owner, pull_request.repo, pull_request.number
-                )
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "Failed to read pull request opener from registry",
-                    extra={"pr_url": pr_url},
-                    exc_info=True,
-                )
-    opener = stored.agent_thread_id if stored is not None else None
-    if opener is not None:
-        await event.record_feedback(opener)
-        if new_state == "merged":
-            await _record_pr_merge_feedback(opener, pr_url=pr_url)
 
     for thread_id in thread_ids:
         metadata: dict[str, Any] | None = None
         newly_merged = False
         try:
-            async with agent_thread_pr_state_lock(thread_id):
+            async with agent_thread_pr_state_lock(langgraph_client, thread_id):
                 current = await langgraph_client.threads.get(thread_id)
                 metadata = current.get("metadata") if isinstance(current, dict) else None
                 if not isinstance(metadata, dict) or metadata.get("kind") == REVIEWER_THREAD_KIND:
@@ -1603,53 +1489,37 @@ async def update_agent_thread_pr_state(payload: dict[str, Any]) -> None:
                 if metadata.get("pr_url") == pr_url and metadata.get("pr_state") != new_state:
                     metadata_update["pr_state"] = new_state
 
-                previous_tracked_states = (
-                    [record.get("state") for record in pull_requests if isinstance(record, dict)]
-                    if isinstance(pull_requests, list)
-                    else []
-                )
                 tracked_states = [record.get("state") for record in updated_pull_requests]
                 if not tracked_states and metadata.get("pr_url") == pr_url:
-                    previous_tracked_states = [previous_state]
                     tracked_states = [new_state]
-                was_all_merged = bool(previous_tracked_states) and all(
-                    state == "merged" for state in previous_tracked_states
+                all_terminal = bool(tracked_states) and all(
+                    state in _TERMINAL_PR_STATES for state in tracked_states
                 )
-                all_merged = bool(tracked_states) and all(
-                    state == "merged" for state in tracked_states
+                resolves_thread = any(
+                    record.get("resolves_thread") is True for record in updated_pull_requests
                 )
-                if newly_merged:
-                    merge_sha = remembered_merge_sha(event.pull_request.merge_commit_sha or "")
-                    if merge_sha and any(
-                        record.get("url") == pr_url for record in updated_pull_requests
-                    ):
-                        updated_pull_requests = [
-                            {**record, MERGE_COMMIT_SHA: merge_sha}
-                            if record.get("url") == pr_url
-                            else record
-                            for record in updated_pull_requests
-                        ]
-                        metadata_update["pull_requests"] = updated_pull_requests
-                    if merge_sha and metadata.get("pr_url") == pr_url:
-                        metadata_update[MERGE_COMMIT_SHA] = merge_sha
-                        metadata_update[MERGE_COMMIT_PR_URL] = pr_url
+                needs_attention = metadata.get("attention_reason") == _PRS_CLOSED_ATTENTION_REASON
+                if all_terminal:
+                    if state_changed and metadata.get("resolved") is not True:
+                        if resolves_thread:
+                            metadata_update["resolved"] = True
+                            metadata_update["resolved_at_ms"] = int(
+                                datetime.now(UTC).timestamp() * 1000
+                            )
+                            metadata_update["auto_resolved_by_prs"] = True
+                        elif not needs_attention:
+                            metadata_update["attention_reason"] = _PRS_CLOSED_ATTENTION_REASON
+                else:
+                    if metadata.get("auto_resolved_by_prs") is True:
+                        metadata_update["resolved"] = False
+                        metadata_update["resolved_at_ms"] = None
+                        metadata_update["auto_resolved_by_prs"] = False
+                    if needs_attention:
+                        metadata_update["attention_reason"] = None
                 if metadata_update:
                     await langgraph_client.threads.update(
                         thread_id=thread_id, metadata=metadata_update
                     )
-                location = SourceContext.from_metadata(metadata).slack_location
-                if (
-                    was_all_merged != all_merged
-                    and location is not None
-                    and not skip_on_preview("listening_thread_merge_reaction")
-                    and await is_listening_channel(location[0])
-                ):
-                    if all_merged:
-                        if not await add_slack_reaction(*location, "merged"):
-                            await add_slack_reaction(*location, "twisted_rightwards_arrows")
-                    else:
-                        await remove_slack_reaction(*location, "merged")
-                        await remove_slack_reaction(*location, "twisted_rightwards_arrows")
         except Exception:  # noqa: BLE001
             logger.debug("Failed to update pr_state for thread %s", thread_id, exc_info=True)
             continue
@@ -1657,30 +1527,29 @@ async def update_agent_thread_pr_state(payload: dict[str, Any]) -> None:
             from openswe.analytics.emitter import task_marked_complete
 
             await task_marked_complete(thread_id, source="github", auto=True)
+            await _record_pr_merge_feedback(thread_id, pr_url=pr_url)
+            from openswe.thread_feedback import schedule_pr_feedback
+
+            await schedule_pr_feedback(thread_id, metadata, pr_url)
         elif new_state == "open" and previous_state in _TERMINAL_PR_STATES:
             from openswe.analytics.emitter import task_rework
 
             await task_rework(thread_id, source="github", scope="major", reason="pr_reopened")
-        if newly_merged and event.identity is not None and isinstance(metadata, dict):
+        if (
+            newly_merged
+            and event.identity is not None
+            and isinstance(metadata, dict)
+            and metadata.get(ROLLOUT_CHECK_REQUESTED) is True
+        ):
             owner, repo, number = event.identity
-            if metadata.get(ROLLOUT_CHECK_REQUESTED) is True:
-                await subscribe_merged_thread(
-                    thread_id,
-                    owner=owner,
-                    repo=repo,
-                    number=number,
-                    sha=event.pull_request.merge_commit_sha or "",
-                    metadata=metadata,
-                )
-            else:
-                await ask_to_monitor_rollout(
-                    thread_id,
-                    owner=owner,
-                    repo=repo,
-                    number=number,
-                    metadata=metadata,
-                    sha=event.pull_request.merge_commit_sha or "",
-                )
+            await subscribe_merged_thread(
+                thread_id,
+                owner=owner,
+                repo=repo,
+                number=number,
+                sha=event.pull_request.merge_commit_sha or "",
+                metadata=metadata if isinstance(metadata, dict) else {},
+            )
 
 
 async def refresh_thread_github_token_after_401(thread_id: str, email: str) -> str | None:
@@ -1694,7 +1563,7 @@ async def refresh_thread_github_token_after_401(thread_id: str, email: str) -> s
 
 
 async def get_or_resolve_thread_github_token(thread_id: str, email: str) -> str | None:
-    """GitHub webhook conversations always use the deployment's bot identity."""
+    """GitHub webhook conversations always use the workspace bot identity."""
     del email
     await invalidate_cached_github_token(thread_id)
     bot_token, expires_at = await get_github_app_installation_token_with_expiry()
@@ -1703,7 +1572,7 @@ async def get_or_resolve_thread_github_token(thread_id: str, email: str) -> str 
             thread_id, bot_token, expires_at=expires_at, is_bot_token=True
         )
         return bot_token
-    logger.warning("Deployment GitHub App token unavailable", extra={"thread_id": thread_id})
+    logger.warning("Workspace GitHub App token unavailable", extra={"thread_id": thread_id})
     return None
 
 

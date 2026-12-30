@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import BackgroundTasks
+from langgraph_sdk.client import LangGraphClient
 from starlette.requests import Request
 
 from openswe.slack import routes, solo_threads
@@ -18,8 +19,21 @@ from openswe.utils.json_types import JsonObject
 from openswe.webhooks import common
 
 
+class _Store:
+    def __init__(self) -> None:
+        self.items: dict[tuple[tuple[str, ...], str], JsonObject] = {}
+
+    async def get_item(self, namespace: tuple[str, ...], key: str) -> JsonObject | None:
+        value = self.items.get((namespace, key))
+        return {"value": dict(value)} if value is not None else None
+
+    async def put_item(self, namespace: tuple[str, ...], key: str, value: JsonObject) -> None:
+        self.items[(namespace, key)] = dict(value)
+
+
 class _Harness:
     def __init__(self) -> None:
+        self.store = _Store()
         self.history: list[JsonObject] = []
         self.pages: list[JsonObject] | None = None
         self.now = 1000.0
@@ -91,14 +105,16 @@ class _Harness:
 
 
 @pytest.fixture
-def harness(registry_db: None, monkeypatch: pytest.MonkeyPatch) -> _Harness:
+def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
     state = _Harness()
     state.history.append({"ts": "1000.0", "user": "U1", "text": "initial question"})
     monkeypatch.setattr(solo_threads.SlackClient, "bot", state.bot)
     monkeypatch.setattr(solo_threads, "slack_thread_mutation_lock", state.mutation_lock)
-    monkeypatch.setattr(routes, "is_listening_channel", AsyncMock(return_value=False))
+    monkeypatch.setattr(routes, "get_langgraph_client", lambda: cast(LangGraphClient, state))
+    monkeypatch.setattr(routes, "is_kitchen_channel", AsyncMock(return_value=False))
     monkeypatch.setattr(routes.service, "process_slack_mention", state.process)
     monkeypatch.setattr(common, "verify_slack_signature", lambda **_kwargs: True)
+    monkeypatch.setattr(common, "is_code_channel", AsyncMock(return_value=False))
     monkeypatch.setattr(common, "resolve_slack_thread_id", AsyncMock(return_value="t1"))
     monkeypatch.setattr(common, "get_slack_repo_config", AsyncMock(return_value=None))
     monkeypatch.setattr(common, "claim_slack_event", state.claim)
@@ -112,7 +128,7 @@ def harness(registry_db: None, monkeypatch: pytest.MonkeyPatch) -> _Harness:
         ),
     )
     monkeypatch.setattr(
-        "openswe.routing.channel_rules.handle_slack_event", AsyncMock(return_value=None)
+        "openswe.incidents.channels.handle_slack_event", AsyncMock(return_value=None)
     )
     return state
 

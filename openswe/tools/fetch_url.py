@@ -1,15 +1,13 @@
 from typing import Any
 
 import httpx2
-from runtime_api.web_pages import PageText
+from markdownify import markdownify
 
-from openswe.tools.mcp_exposure import expose_mcp
 from openswe.utils.url_safety import UnsafeUrlError, request_with_safe_redirects
 
 FETCH_URL_MAX_CHARS = 100_000
 
 
-@expose_mcp()
 async def fetch_url(url: str, timeout: int = 30) -> dict[str, Any]:
     """Implement the `fetch_url` tool."""
     try:
@@ -22,7 +20,8 @@ async def fetch_url(url: str, timeout: int = 30) -> dict[str, Any]:
             )
             response.raise_for_status()
 
-            markdown_content = await PageText.markdown(response.text)
+            # Convert HTML content to markdown
+            markdown_content = markdownify(response.text)
 
         if len(markdown_content) > FETCH_URL_MAX_CHARS:
             markdown_content = (

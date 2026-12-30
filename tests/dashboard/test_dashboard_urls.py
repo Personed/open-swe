@@ -34,15 +34,19 @@ def test_cross_origin_https_session_cookie_is_none(monkeypatch: pytest.MonkeyPat
     assert dashboard_oauth.cookie_security() == (True, "none")
 
 
-def test_https_without_a_dashboard_keeps_the_session_cookie_lax(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_local_dev_model_check_needs_an_explicit_localhost_dashboard(
+    monkeypatch: pytest.MonkeyPatch, bundled: Path
 ) -> None:
-    """With no dashboard origin the CSRF origin check is off, so the cookie must not go cross-site."""
-    monkeypatch.delenv("DASHBOARD_BASE_URL", raising=False)
-    monkeypatch.delenv("DASHBOARD_ALLOWED_ORIGINS", raising=False)
-    monkeypatch.delenv("DASHBOARD_DEV_SERVER_URL", raising=False)
-    monkeypatch.setenv("DASHBOARD_STATIC_DIR", str(tmp_path))
-    monkeypatch.setenv("DASHBOARD_API_BASE_URL", "https://api.example")
+    """A fresh platform deployment has the bundled UI and no LANGGRAPH_URL yet; it must boot."""
+    from openswe.utils import model
 
-    assert dashboard_links.dashboard_base_url() == ""
-    assert dashboard_oauth.cookie_security() == (True, "lax")
+    for name in ("DASHBOARD_BASE_URL", "LANGGRAPH_URL", "OPENAI_API_KEY", "LLM_MODEL_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(model, "desktop_openai_oauth_available", lambda: False)
+
+    assert dashboard_links.dashboard_base_url() == "http://localhost:2024"
+    model.validate_local_dev_llm_config()
+
+    monkeypatch.setenv("DASHBOARD_BASE_URL", "http://localhost:3000")
+    with pytest.raises(ValueError, match="_API_KEY is required"):
+        model.validate_local_dev_llm_config()

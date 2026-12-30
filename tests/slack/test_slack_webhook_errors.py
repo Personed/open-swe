@@ -1,16 +1,13 @@
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
-from langgraph_api import metrics_otlp
 
 from openswe.run_config import Repo
 from openswe.slack import failures as slack_failures
-from openswe.slack import thread_owner
 from openswe.slack import webhook as slack_webhook
 from openswe.slack.payloads import SlackChannelContext
 from openswe.slack.request import SlackRequest
-from openswe.users.models import UserIdentity
 from openswe.webhooks import common as webhook_common
 
 
@@ -66,35 +63,10 @@ async def test_slack_processing_error_replies_even_without_an_agent_thread(
 
 
 @pytest.mark.asyncio
-async def test_refused_request_leaves_the_thread_it_was_refused_from_alone(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    mark_errored = AsyncMock()
-    post_reply = AsyncMock(return_value=True)
-    monkeypatch.setattr(slack_webhook, "_mark_slack_thread_errored", mark_errored)
-    monkeypatch.setattr(slack_failures, "post_slack_thread_reply", post_reply)
-    request = _event_data().model_copy(update={"thread_id": "owned-thread"})
-
-    await slack_webhook.notify_slack_processing_error(
-        request, None, slack_failures.SlackRequestError("refused")
-    )
-
-    mark_errored.assert_not_awaited()
-    post_reply.assert_awaited_once()
-    await_args = post_reply.await_args
-    assert await_args is not None
-    assert "refused" in await_args.args[2]
-
-
-@pytest.mark.asyncio
 async def test_private_dm_does_not_dispatch_when_privacy_metadata_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        slack_webhook.common.ThreadRecord,
-        "read",
-        AsyncMock(return_value=webhook_common.ThreadRecord(exists=False, metadata={})),
-    )
+    monkeypatch.setattr(slack_webhook.common, "authorize_github_thread", AsyncMock(return_value={}))
     dispatch = AsyncMock(return_value={"run_id": "run-1"})
     monkeypatch.setattr(slack_webhook, "get_langgraph_client", lambda: _FakeClient())
     monkeypatch.setattr(slack_webhook.common, "get_slack_user_info", AsyncMock(return_value=None))
@@ -108,6 +80,11 @@ async def test_private_dm_does_not_dispatch_when_privacy_metadata_fails(
     monkeypatch.setattr(slack_webhook.User, "login_for_slack", AsyncMock(return_value="alice"))
     monkeypatch.setattr(
         slack_webhook.common, "get_valid_access_token", AsyncMock(return_value="tok")
+    )
+    monkeypatch.setattr(slack_webhook.common, "thread_exists", AsyncMock(return_value=False))
+    monkeypatch.setattr(slack_webhook.common, "get_thread_workspace", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        slack_webhook.common, "get_thread_model_choice", AsyncMock(return_value=None)
     )
     monkeypatch.setattr(
         slack_webhook.common, "upsert_agent_thread_metadata", AsyncMock(return_value=False)
@@ -134,16 +111,9 @@ async def test_private_dm_does_not_dispatch_when_privacy_metadata_fails(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("linked", [True, False])
-async def test_errored_dm_owner_requires_explicit_slack_identity(
-    monkeypatch: pytest.MonkeyPatch, langsmith_users, linked: bool
+async def test_errored_dm_owner_falls_back_to_email_mapping(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    alice = langsmith_users.add("alice")
-    if linked:
-        alice.identities.append(UserIdentity(provider="slack", external_id="U1"))
-    else:
-        monkeypatch.setattr(slack_webhook.User, "for_identity", AsyncMock(return_value=None))
-    monkeypatch.setattr(slack_webhook.common, "account_link_reason", AsyncMock(return_value=None))
     upsert = AsyncMock(return_value=True)
     monkeypatch.setattr(slack_webhook.common, "upsert_agent_thread_metadata", upsert)
     monkeypatch.setattr(slack_webhook, "get_langgraph_client", lambda: _FakeClient())
@@ -156,66 +126,18 @@ async def test_errored_dm_owner_requires_explicit_slack_identity(
         "get_slack_user_info",
         AsyncMock(return_value={"profile": {"email": "alice@example.com"}}),
     )
-    email_lookup = AsyncMock(return_value="alice")
-    monkeypatch.setattr(slack_webhook.User, "login_for_email", email_lookup)
+    monkeypatch.setattr(slack_webhook.User, "login_for_email", AsyncMock(return_value="alice"))
 
     request = _event_data().model_copy(update={"channel_context": SlackChannelContext(is_im=True)})
     await slack_webhook._mark_slack_thread_errored("t1", request, None)
 
-    if linked:
-        kwargs = upsert.await_args.kwargs
-        assert kwargs["visibility"] == "private"
-        assert kwargs["owner_login"] == "alice"
-    else:
-        upsert.assert_not_awaited()
-    email_lookup.assert_not_awaited()
+    kwargs = upsert.await_args.kwargs
+    assert kwargs["visibility"] == "private"
+    assert kwargs["owner_login"] == "alice"
 
-
-@pytest.mark.parametrize("result", ["started", "folded", "failed", "lookup_error"])
-async def test_background_handoff_reports_delivery_outcome(
-    monkeypatch: pytest.MonkeyPatch, result: str
-) -> None:
-    reporter = Mock()
-    monkeypatch.setattr(metrics_otlp, "get_otlp_metrics_reporter", lambda: reporter)
-    resolve = AsyncMock(return_value="thread-1")
-    if result == "lookup_error":
-        resolve.side_effect = RuntimeError("lookup unavailable")
-    else:
-        monkeypatch.setattr(
-            slack_webhook,
-            "start_slack_run",
-            AsyncMock(return_value=slack_webhook.SlackRunOutcome(result)),
-        )
-    monkeypatch.setattr(thread_owner, "resolve_slack_thread_id", resolve)
-    monkeypatch.setattr(
-        thread_owner.SlackChannel,
-        "context_for",
-        AsyncMock(return_value=SlackChannelContext(id="C1")),
-    )
-    monkeypatch.setattr(webhook_common, "get_slack_repo_config", AsyncMock(return_value=None))
-
-    pending = thread_owner.wake_thread_owner(
-        "C1",
-        "123.45",
-        "U1",
-        "reviewer needed",
-        workflow=thread_owner.WakeWorkflow.REVIEWER_PICK,
-    )
-    if result == "lookup_error":
-        with pytest.raises(RuntimeError, match="lookup unavailable"):
-            await pending
-    elif result == "failed":
-        with pytest.raises(thread_owner.ThreadOwnerWakeError):
-            await pending
-    else:
-        assert await pending == "thread-1"
-
-    reporter.inc_counter.assert_called_once_with(
-        metrics_otlp.def_counter(
-            "open_swe_slack_background_handoffs", metrics_otlp.METRIC_TIER_INFO
-        ),
-        attributes={
-            "workflow": "reviewer_pick",
-            "outcome": "failed" if result == "lookup_error" else result,
-        },
-    )
+    # An unlinked DM sender never reaches thread creation, so the error path
+    # must not leave a private thread nobody owns.
+    upsert.reset_mock()
+    monkeypatch.setattr(slack_webhook.User, "login_for_email", AsyncMock(return_value=None))
+    await slack_webhook._mark_slack_thread_errored("t1", request, None)
+    upsert.assert_not_awaited()

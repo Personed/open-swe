@@ -1,21 +1,6 @@
 """Per-person preferences stored on the ``users`` row."""
 
-from typing import Annotated, Literal
-
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
-from runtime_api.models import SUPPORTED_MODELS
-
-# How much Robin writes in the dashboard while it works, before its answer.
-type ProgressUpdates = Literal["quiet", "balanced", "detailed"]
-
-
-type PersonalListeningChannelId = Annotated[
-    str, StringConstraints(pattern=r"^(?:[CG][A-Z0-9]{2,31})?$")
-]
-
-
-class InvalidPersonalListeningChannel(ValueError):
-    pass
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class UserPreferences(BaseModel):
@@ -23,57 +8,36 @@ class UserPreferences(BaseModel):
 
     # The person's Slack DM with the bot is one conversation instead of a thread per message.
     concierge_mode: bool = False
-    personal_listening_channel_id: str = ""
-    thread_title_instructions: str = ""
-    default_thread_model: str = ""
-    default_thread_effort: str = ""
-    progress_updates: ProgressUpdates = "quiet"
-    baby_sit_on_auto_merge: bool = False
-    experimental_proactivity: bool = False
-    # The private thread Robin's proactive check-ins report in, and when one last started.
-    proactive_thread_id: str = ""
-    proactive_checked_at: str = ""
+    # Sandboxes created for this person's threads suspend RAM on idle stop and resume warm.
+    preserve_sandbox_memory: bool = True
+    pr_review_links: bool = False
+    pr_failure_reactions: bool = False
+    # Threads this person starts reach MCP and large-result tools only through the sandbox.
+    prefer_tools_in_sandbox: bool = False
+    experimental_task_coordination: bool = False
+    # Ask this person before Open SWE opens a PR as them in a shared thread.
+    experimental_act_as_approval: bool = False
+    # Open SWE acts as this person in shared threads without asking first.
+    act_as_always_allowed: bool = False
 
 
-class AgentPreferencesPatch(BaseModel):
-    """How Robin works for this person, saved from the profile form or a preferences patch."""
-
-    # How Robin titles the threads this person starts; blank keeps Robin's own style.
-    thread_title_instructions: (
-        Annotated[str, StringConstraints(strip_whitespace=True, max_length=2_000)] | None
-    ) = None
-    progress_updates: ProgressUpdates | None = None
-    personal_listening_channel_id: PersonalListeningChannelId | None = None
-    default_thread_model: str | None = None
-    default_thread_effort: str | None = None
-
-    @field_validator("default_thread_effort")
-    @classmethod
-    def validate_default_thread_effort(cls, value: str | None) -> str | None:
-        if value and not any(value in model["efforts"] for model in SUPPORTED_MODELS):
-            raise ValueError("Choose a supported reasoning effort")
-        return value
-
-    @field_validator("default_thread_model")
-    @classmethod
-    def validate_default_thread_model(cls, value: str | None) -> str | None:
-        if value and not any(
-            model["id"] == value
-            and not model.get("hidden")
-            and model.get("can_be_personal_default", model.get("can_be_default", True))
-            for model in SUPPORTED_MODELS
-        ):
-            raise ValueError("Choose a supported default model, or Auto")
-        return value
-
-
-class UserPreferencesPatch(AgentPreferencesPatch):
+class UserPreferencesPatch(BaseModel):
+    experimental_task_coordination: bool | None = Field(
+        default=None, json_schema_extra={"agent_feature_flag": True}
+    )
     concierge_mode: bool | None = None
-    baby_sit_on_auto_merge: bool | None = Field(
+    preserve_sandbox_memory: bool | None = Field(
         default=None, json_schema_extra={"agent_feature_flag": True}
     )
-    experimental_proactivity: bool | None = Field(
+    pr_review_links: bool | None = Field(
         default=None, json_schema_extra={"agent_feature_flag": True}
     )
-    proactive_thread_id: str | None = None
-    proactive_checked_at: str | None = None
+    pr_failure_reactions: bool | None = Field(
+        default=None, json_schema_extra={"agent_feature_flag": True}
+    )
+    prefer_tools_in_sandbox: bool | None = Field(
+        default=None, json_schema_extra={"agent_feature_flag": True}
+    )
+    # A consent control, so never agent-manageable.
+    experimental_act_as_approval: bool | None = None
+    act_as_always_allowed: bool | None = None

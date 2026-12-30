@@ -3,6 +3,7 @@ to the same agent thread. Off by default, where a DM keeps a thread per message.
 """
 
 import json
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
@@ -74,7 +75,7 @@ def _dm_payload(
 def _patch(monkeypatch: pytest.MonkeyPatch) -> None:
     slack_events.reset_slack_event_claims()
     monkeypatch.setattr(
-        "openswe.routing.channel_rules.handle_slack_event", AsyncMock(return_value=None)
+        "openswe.incidents.channels.handle_slack_event", AsyncMock(return_value=None)
     )
 
     async def channel_context(_channel_id: str, *, use_cache: bool = True) -> SlackChannelContext:
@@ -83,10 +84,11 @@ def _patch(monkeypatch: pytest.MonkeyPatch) -> None:
     async def repo_config(*_args: Any, **_kwargs: Any) -> dict[str, str]:
         return {"owner": "langchain-ai", "name": "open-swe"}
 
-    monkeypatch.setattr(slack_events.event_claims, "claim", AsyncMock(return_value=True))
+    monkeypatch.setattr(slack_events, "get_client", lambda url: _FakeClient())
     monkeypatch.setattr(webhook_common, "verify_slack_signature", lambda **_kwargs: True)
     monkeypatch.setattr(webhook_common, "resolve_slack_thread_id", AsyncMock(return_value="t1"))
     monkeypatch.setattr(webhook_common, "lookup_slack_thread_id", AsyncMock(return_value="t1"))
+    monkeypatch.setattr(webhook_common, "is_code_channel", AsyncMock(return_value=False))
     monkeypatch.setattr(webhook_common, "resolve_slack_channel_context", channel_context)
     monkeypatch.setattr(webhook_common, "get_slack_repo_config", repo_config)
     monkeypatch.setattr(webhook_common, "SLACK_BOT_USER_ID", "BOT")
@@ -156,18 +158,23 @@ async def test_external_dm_is_preserved_while_concierge_is_busy_or_idle(
 ) -> None:
     from openswe.slack import dm
 
+    threads = AsyncMock()
+    threads.get.return_value = {"status": status}
+    client = SimpleNamespace(threads=threads)
+    monkeypatch.setattr(dm, "langgraph_client", lambda: client)
     monkeypatch.setattr(dm, "lookup_slack_thread_id", AsyncMock(return_value="concierge-thread"))
     queue = AsyncMock(return_value=True)
-    monkeypatch.setattr(dm, "queue_system_note_for_thread", queue)
+    monkeypatch.setattr(dm, "queue_message_for_thread", queue)
 
     await dm._record_in_concierge_thread("D1", "Mark the PR ready for review")
 
     queue.assert_awaited_once()
     assert queue.await_args.args[0] == "concierge-thread"
-    note = queue.await_args.args[1]
+    note = queue.await_args.args[1][0]["text"]
     assert "Mark the PR ready for review" in note
     assert "not written by this person" in note
     assert "already sent" in note
+    threads.update_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -180,13 +187,14 @@ async def test_a_note_reaches_the_concierge_thread_only_in_concierge_mode(
     monkeypatch.setattr(dm.User, "concierge_mode_for_slack", AsyncMock(return_value=concierge_on))
     lookup = AsyncMock(return_value="concierge-thread")
     monkeypatch.setattr(dm, "lookup_slack_thread_id", lookup)
+    monkeypatch.setattr(dm, "langgraph_client", lambda: object())
     queue = AsyncMock(return_value=True)
-    monkeypatch.setattr(dm, "queue_system_note_for_thread", queue)
+    monkeypatch.setattr(dm, "queue_message_for_thread", queue)
 
     await dm.note_for_concierge("U1", "D1", "a note")
 
     if concierge_on:
-        lookup.assert_awaited_once_with("D1", CONCIERGE_TS)
-        queue.assert_awaited_once_with("concierge-thread", "a note")
+        assert lookup.await_args.args[1:] == ("D1", CONCIERGE_TS)
+        queue.assert_awaited_once_with("concierge-thread", [{"type": "text", "text": "a note"}])
     else:
         queue.assert_not_awaited()

@@ -9,17 +9,13 @@ import hmac
 import logging
 
 from openswe.config import ENV
-from openswe.github.org_membership import MembershipVerificationError, Org
+from openswe.github.org_membership import is_user_active_org_member
 
 logger = logging.getLogger(__name__)
 
 
 class UnauthorizedUser(Exception):
     """A provider account that may not be given a user record."""
-
-
-class AccountConflict(UnauthorizedUser):
-    """A sign in that would give one person both a GitHub and a LangSmith account."""
 
 
 def allowed_logins() -> tuple[str, ...]:
@@ -30,22 +26,13 @@ def allowed_orgs() -> tuple[str, ...]:
     return tuple(dict.fromkeys(org.lower() for org in ENV.ALLOWED_GITHUB_ORGS.get_list()))
 
 
-async def is_authorized_github_login(login: str, *, strict: bool = False) -> bool:
+async def is_authorized_github_login(login: str) -> bool:
     normalized = login.strip().lower()
     if not normalized:
         return False
     if any(hmac.compare_digest(normalized, allowed) for allowed in allowed_logins()):
         return True
-    failures: list[MembershipVerificationError] = []
     for org in allowed_orgs():
-        try:
-            if await Org(org).verify_active_member(normalized):
-                return True
-        except MembershipVerificationError as exc:
-            failures.append(exc)
-    if failures and strict:
-        raise MembershipVerificationError(
-            rate_limited=any(exc.rate_limited for exc in failures),
-            status_codes=tuple(sorted({code for exc in failures for code in exc.status_codes})),
-        )
+        if await is_user_active_org_member(normalized, org):
+            return True
     return False

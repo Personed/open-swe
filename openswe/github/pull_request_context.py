@@ -1,6 +1,5 @@
 """Build actionable model context from a live GitHub pull request."""
 
-import asyncio
 import re
 from collections.abc import Mapping
 from typing import Any, Literal
@@ -17,7 +16,7 @@ from openswe.github.pull_request_status import pull_request_identity
 from openswe.prompts import prompt
 from openswe.users import User
 
-PullRequestFixScope = Literal["repair", "comments"]
+PullRequestFixScope = Literal["conflicts", "checks", "comments"]
 
 _CONTEXT_LIMIT = 100
 _FIELD_LIMIT = 4_000
@@ -473,8 +472,7 @@ def _stack_lines(context: Mapping[str, Any]) -> list[str]:
         lines.append(
             "This PR is part of a stack. Rebase onto its parent branch, not the default branch. "
             "Failures may originate in a parent layer; do not assume divergence from the default "
-            "branch. Merging a parent layer changes this PR's base. GitHub reports conflicts against "
-            "the stack base too, so check this PR against both its parent and the stack base."
+            "branch. Merging a parent layer changes this PR's base."
         )
     elif default_branch and base_branch and base_branch != default_branch:
         lines.append(
@@ -492,19 +490,20 @@ def build_fix_prompt(context: Mapping[str, Any], scope: PullRequestFixScope) -> 
     """Render the bounded PR context ``scope`` concerns into a model-ready request.
 
     Each scope carries only its own section, so the agent is never handed review
-    comments while it was asked to repair the PR, or the other way round.
+    comments while it was asked to fix checks, or the other way round.
     """
     lines = [
         "Fresh GitHub scan:",
         f"- Head SHA: {context.get('headSha') or 'unavailable'}",
         f"- Merge state: {context.get('mergeState') or 'unavailable'}",
     ]
-    if scope == "repair":
+    if scope == "checks":
         lines.extend(_check_lines(context))
-        lines.extend(_stack_lines(context))
-    else:
+    if scope == "comments":
         lines.append(f"- Review decision: {context.get('reviewDecision') or 'unavailable'}")
         lines.extend(_review_lines(context))
+    if scope != "comments":
+        lines.extend(_stack_lines(context))
     if context.get("truncated") is True:
         lines.extend(
             [
@@ -585,10 +584,8 @@ async def get_pull_request_context(
     if identity is None:
         return None
     owner, repo, number = identity
-    reviews, checks = await asyncio.gather(
-        _fetch_reviews(github.http, owner, repo, number),
-        _fetch_checks(github.http, owner, repo, number),
-    )
+    reviews = await _fetch_reviews(github.http, owner, repo, number)
+    checks = await _fetch_checks(github.http, owner, repo, number)
     context: dict[str, Any] = {
         "repoFullName": f"{owner}/{repo}",
         "number": number,

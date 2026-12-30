@@ -6,37 +6,40 @@ Usage:
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import os
+import sys
+import threading
 import tomllib
-from collections import Counter
 from collections.abc import Iterable, Mapping
-from contextlib import AsyncExitStack
 from pathlib import Path
-from tempfile import mkdtemp
 from typing import Any, Literal, TypedDict
-from uuid import UUID
 
-import yaml
 from dotenv import load_dotenv
 from langgraph_sdk import get_client
 from langsmith import Client, aevaluate
+from langsmith.schemas import Example
 
 from evals.reviewer.costs import print_summary, record_experiment_costs
-from evals.reviewer.diagnostics import EvalDiagnostics, PartialBenchmarkError, Stage
 from evals.reviewer.judge import aggregate_pr, judge_match
-from evals.reviewer.target import get_langgraph_url
+from evals.reviewer.store_reporter import StoreReporter, is_enabled
+from evals.reviewer.target import (
+    drain_thread_ids,
+    get_completed_count,
+    get_langgraph_url,
+    review_pr,
+)
+from openswe.review.eval_store import EXPERIMENT_URL_RE, LOG_TAIL_CHARS
 
 logger = logging.getLogger(__name__)
 
 CONFIG_PATH = Path(__file__).with_name("config.toml")
-_LANGSMITH_ENDPOINTS = {
-    "prod": "https://api.smith.langchain.com",
-    "dev": "https://dev.api.smith.langchain.com",
-}
 DEFAULT_LANGSMITH_PROJECT = "open-swe-evals"
 ScoreMode = Literal["all_findings", "surfaced_findings"]
+Severity = Literal["low", "medium", "high", "critical"]
 _VALID_SCORE_MODES: set[str] = {"all_findings", "surfaced_findings"}
+_VALID_SEVERITIES: set[str] = {"low", "medium", "high", "critical"}
 
 _ENV_MAPPING: dict[str, str] = {
     "dataset_name": "REVIEWER_EVAL_DATASET_NAME",
@@ -49,6 +52,7 @@ _ENV_MAPPING: dict[str, str] = {
     "model_id": "REVIEWER_EVAL_MODEL_ID",
     "reasoning_effort": "REVIEWER_EVAL_REASONING_EFFORT",
     "score_mode": "REVIEWER_EVAL_SCORE_MODE",
+    "severity_threshold": "REVIEWER_EVAL_SEVERITY_THRESHOLD",
 }
 
 
@@ -63,6 +67,7 @@ class ReviewerEvalConfig(TypedDict, total=False):
     model_id: str
     reasoning_effort: str
     score_mode: ScoreMode
+    severity_threshold: Severity
 
 
 DEFAULT_CONFIG: ReviewerEvalConfig = {
@@ -75,6 +80,7 @@ DEFAULT_CONFIG: ReviewerEvalConfig = {
     "model_id": "anthropic:claude-opus-5-5",
     "reasoning_effort": "high",
     "score_mode": "surfaced_findings",
+    "severity_threshold": "low",
 }
 
 
@@ -134,6 +140,10 @@ def _coerce_config(raw: dict[str, Any]) -> ReviewerEvalConfig:
     score_mode = raw.get("score_mode")
     if score_mode in _VALID_SCORE_MODES:
         config["score_mode"] = score_mode
+
+    severity_threshold = raw.get("severity_threshold")
+    if severity_threshold in _VALID_SEVERITIES:
+        config["severity_threshold"] = severity_threshold
     return config
 
 
@@ -193,43 +203,75 @@ def _apply_langsmith_project(project: str | None) -> None:
     os.environ.setdefault("LANGSMITH_TRACING", "true")
 
 
-class DatasetSource:
-    def __init__(self, workspace_id: UUID, dataset_id: UUID, endpoint: str) -> None:
-        self.workspace_id = workspace_id
-        self.dataset_id = dataset_id
-        self.endpoint = endpoint
+class _TailCapture:
+    """Thread-safe rolling tail of eval output + the last LangSmith experiment URL."""
 
-    @classmethod
-    async def load(cls, path: Path) -> DatasetSource:
-        raw = yaml.safe_load(await asyncio.to_thread(path.read_text, encoding="utf-8"))
-        keys = {"langsmith_env", "langsmith_tenant", "langsmith_dataset"}
-        if not isinstance(raw, dict) or set(raw) != keys:
-            raise ValueError(
-                "Expected langsmith_env, langsmith_tenant, and langsmith_dataset in the dataset config"
-            )
-        env = raw["langsmith_env"]
-        if not isinstance(env, str) or env not in _LANGSMITH_ENDPOINTS:
-            raise ValueError("langsmith_env must be prod or dev")
-        ids: list[UUID] = []
-        for key in ("langsmith_tenant", "langsmith_dataset"):
-            value = raw[key]
-            if not isinstance(value, str):
-                raise ValueError(f"{key} must be a UUID")
-            try:
-                ids.append(UUID(value))
-            except ValueError:
-                raise ValueError(f"{key} must be a UUID") from None
-        workspace_id, dataset_id = ids
-        return cls(workspace_id, dataset_id, _LANGSMITH_ENDPOINTS[env])
+    def __init__(self) -> None:
+        self._buf = ""
+        self._url: str | None = None
+        self._lock = threading.Lock()
 
-    async def client(self) -> Client:
-        key = os.environ.get("REVIEWER_EVAL_LANGSMITH_API_KEY", "").strip()
-        if not key:
-            raise ValueError("Set REVIEWER_EVAL_LANGSMITH_API_KEY for the dataset workspace")
-        return Client(api_url=self.endpoint, api_key=key, workspace_id=str(self.workspace_id))
+    def append(self, text: str) -> None:
+        if not text:
+            return
+        with self._lock:
+            self._buf = (self._buf + text)[-LOG_TAIL_CHARS:]
+            found = EXPERIMENT_URL_RE.findall(self._buf)
+            if found:
+                self._url = found[-1]
+
+    def tail(self) -> str | None:
+        with self._lock:
+            return self._buf or None
+
+    def url(self) -> str | None:
+        with self._lock:
+            return self._url
 
 
-async def cleanup_threads(thread_ids: Iterable[str]) -> None:
+class _BufferingHandler(logging.Handler):
+    """Mirror log records into a ``_TailCapture`` so the reporter can publish them."""
+
+    def __init__(self, capture: _TailCapture) -> None:
+        super().__init__()
+        self._capture = capture
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self._capture.append(self.format(record) + "\n")
+        except Exception:
+            pass
+
+
+class _TeeStream:
+    """Write to the original stream and mirror into the capture (for ``print``ed output)."""
+
+    def __init__(self, original: Any, capture: _TailCapture) -> None:
+        self._original = original
+        self._capture = capture
+
+    def write(self, text: str) -> int:
+        self._capture.append(text)
+        return self._original.write(text)
+
+    def flush(self) -> None:
+        self._original.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._original, name)
+
+
+def _resolve_total(dataset_name: str, data: str | list[Example]) -> int | None:
+    if isinstance(data, list):
+        return len(data)
+    try:
+        return Client().read_dataset(dataset_name=dataset_name).example_count
+    except Exception:
+        logger.warning("Could not resolve dataset example count for progress", exc_info=True)
+        return None
+
+
+async def _cleanup_threads(thread_ids: Iterable[str]) -> None:
     """Delete LangGraph threads created during the eval.
 
     Underlying sandboxes are reclaimed by the provider's TTL — this only
@@ -259,8 +301,7 @@ async def _record_costs(experiment: str, reviewer_project: str | None) -> None:
         )
 
 
-async def main(diagnostics: EvalDiagnostics | None = None) -> None:
-    diagnostics = diagnostics or EvalDiagnostics()
+async def main() -> None:
     logging.basicConfig(
         level=os.environ.get("REVIEWER_EVAL_LOG_LEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -269,23 +310,7 @@ async def main(diagnostics: EvalDiagnostics | None = None) -> None:
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=None, help="Run only the first N examples.")
-    ap.add_argument(
-        "--harbor-jobs-dir",
-        type=Path,
-        help="Save Harbor trial artifacts here (default: a temporary directory).",
-    )
-    dataset_options = ap.add_mutually_exclusive_group()
-    dataset_options.add_argument("--dataset-name", dest="dataset_name")
-    dataset_options.add_argument(
-        "--dataset-config", type=Path, help="Read a workspace-scoped LangSmith dataset from YAML."
-    )
-    ap.add_argument(
-        "--team-agent", help="Replay this shadow reviewer instead of the general reviewer."
-    )
-    ap.add_argument("--definition-repo", help="Repository containing the team reviewer definition.")
-    ap.add_argument(
-        "--definition-sha", help="Exact commit containing the team reviewer definition."
-    )
+    ap.add_argument("--dataset-name", dest="dataset_name")
     ap.add_argument("--experiment-prefix", dest="experiment_prefix")
     ap.add_argument("--max-concurrency", dest="max_concurrency", type=int)
     ap.add_argument("--langgraph-url", dest="langgraph_url")
@@ -301,33 +326,16 @@ async def main(diagnostics: EvalDiagnostics | None = None) -> None:
     ap.add_argument("--reasoning-effort", dest="reasoning_effort")
     ap.add_argument("--score-mode", dest="score_mode", choices=sorted(_VALID_SCORE_MODES))
     ap.add_argument(
+        "--severity-threshold",
+        dest="severity_threshold",
+        choices=sorted(_VALID_SEVERITIES),
+    )
+    ap.add_argument(
         "--no-cleanup",
         action="store_true",
         help="Skip deleting LangGraph threads after the experiment finishes.",
     )
     args = ap.parse_args()
-    diagnostics.stage = Stage.DATASET_CONFIG
-    try:
-        dataset_source = (
-            await DatasetSource.load(args.dataset_config) if args.dataset_config else None
-        )
-        dataset_client = await dataset_source.client() if dataset_source else None
-    except (OSError, ValueError, yaml.YAMLError) as exc:
-        if diagnostics.path is not None:
-            raise
-        ap.error(str(exc))
-    diagnostics.stage = Stage.SETUP
-    if args.limit is not None and args.limit < 1:
-        ap.error("--limit must be positive")
-    if args.team_agent:
-        if not args.definition_repo or not args.definition_sha:
-            ap.error("Team replay requires --definition-repo and --definition-sha")
-        if args.model_id or args.reasoning_effort or args.assistant_id or args.score_mode:
-            ap.error(
-                "Team replay uses the pinned team model and findings, not general reviewer overrides"
-            )
-    elif args.definition_repo or args.definition_sha:
-        ap.error("Definition options require --team-agent")
     config = _resolve_config(_config_from_args(args))
     # The eval process retargets LANGSMITH_PROJECT at the eval project; the local
     # server loads the same .env, so the original value is where its traces go.
@@ -341,93 +349,85 @@ async def main(diagnostics: EvalDiagnostics | None = None) -> None:
     max_concurrency = config["max_concurrency"]
     logger.info(
         "Starting reviewer eval: dataset=%s experiment_prefix=%s max_concurrency=%s "
-        "model=%s effort=%s score_mode=%s project=%s "
+        "model=%s effort=%s score_mode=%s severity_threshold=%s project=%s "
         "assistant_id=%s langgraph_url=%s limit=%s",
-        dataset_source.dataset_id if dataset_source else dataset_name,
+        dataset_name,
         experiment_prefix,
         max_concurrency,
         config["model_id"],
         config["reasoning_effort"],
         config["score_mode"],
+        config["severity_threshold"],
         config["langsmith_project"],
         config["assistant_id"],
         config["langgraph_url"] or "(default)",
         args.limit,
     )
 
-    diagnostics.stage = Stage.EXAMPLES
-    if dataset_source and dataset_client:
-        data = list(
-            dataset_client.list_examples(dataset_id=dataset_source.dataset_id, limit=args.limit)
-        )
+    data: str | list[Example]
+    if args.limit:
+        client = Client()
+        data = list(client.list_examples(dataset_name=dataset_name, limit=args.limit))
     else:
-        data = list(Client().list_examples(dataset_name=dataset_name, limit=args.limit))
-    if not data:
-        raise ValueError("No examples found in the selected reviewer dataset")
-    team_metadata: dict[str, Any] = {}
-    async with AsyncExitStack() as stack:
-        if args.team_agent:
-            diagnostics.stage = Stage.DEFINITION
-            from evals.reviewer.team_replay import TeamReplay
-            from openswe.github.http import GitHubClient
+        data = dataset_name
 
-            token = os.environ.get("REVIEWER_EVAL_GITHUB_TOKEN", "").strip()
-            if not token:
-                ap.error(
-                    "Set REVIEWER_EVAL_GITHUB_TOKEN to a read-only GitHub token for team replay"
-                )
-            github = await stack.enter_async_context(GitHubClient.connect(token=token))
-            team = await TeamReplay.load(
-                github, args.team_agent, args.definition_repo, args.definition_sha, max_concurrency
-            )
-            diagnostics.stage = Stage.TEAM_REPLAY
-            await team.run(data)
-            for failure, count in Counter(team.errors.values()).items():
-                diagnostics.write(f"{failure.describe()} trials={count}")
-            batch = team
-            team_metadata = team.metadata
-        else:
-            diagnostics.stage = Stage.HARBOR
-            from evals.reviewer.harbor_batch import HarborBatch
-
-            batch = HarborBatch(
-                args.harbor_jobs_dir or Path(mkdtemp(prefix="robin-reviewer-eval-")),
-                concurrency=max_concurrency,
-                cleanup=not args.no_cleanup,
-            )
-            await batch.run(data)
-    metadata = {
-        **team_metadata,
-        "reviewer_selected_prs": len(data),
-        "reviewer_errored_prs": len(batch.errors),
-        "reviewer_unpublished_prs": sum(
-            not output["publish_completed"] for output in batch.outputs.values()
-        ),
-    }
-    diagnostics.write(f"selected_prs={len(data)} errored_prs={len(batch.errors)}")
-    diagnostics.stage = Stage.EXPERIMENT
-    results = await aevaluate(
-        batch.replay,
-        data=data,
-        client=dataset_client,
-        evaluators=[judge_match],
-        summary_evaluators=[aggregate_pr],
-        experiment_prefix=experiment_prefix,
-        metadata=metadata,
-        max_concurrency=max_concurrency,
-        num_repetitions=1,
-    )
-    if dataset_source:
-        logger.info("Skipping cost collection for an explicitly scoped dataset workspace")
-    elif not args.team_agent:
-        diagnostics.stage = Stage.COSTS
-        await _record_costs(results.experiment_name, reviewer_project)
-    if batch.errors:
-        raise PartialBenchmarkError(
-            f"{len(batch.errors)} reviewer trials errored; partial experiment: {results.experiment_name}"
+    reporter: StoreReporter | None = None
+    heartbeat: asyncio.Task[None] | None = None
+    log_handler: logging.Handler | None = None
+    original_stdout = sys.stdout
+    if is_enabled():
+        capture = _TailCapture()
+        log_handler = _BufferingHandler(capture)
+        log_handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
         )
+        logging.getLogger().addHandler(log_handler)
+        sys.stdout = _TeeStream(original_stdout, capture)
+        reporter = StoreReporter(
+            config=dict(config),
+            limit=args.limit,
+            total=_resolve_total(dataset_name, data),
+            created_by=None,
+            completed_getter=get_completed_count,
+            tail_getter=capture.tail,
+            experiment_url_getter=capture.url,
+        )
+        await reporter.start()
+        heartbeat = reporter.run_heartbeat()
+
+    eval_error: BaseException | None = None
+    try:
+        results = await aevaluate(
+            review_pr,
+            data=data,
+            evaluators=[judge_match],
+            summary_evaluators=[aggregate_pr],
+            experiment_prefix=experiment_prefix,
+            max_concurrency=max_concurrency,
+            num_repetitions=1,
+        )
+        await _record_costs(results.experiment_name, reviewer_project)
+    except BaseException as exc:
+        eval_error = exc
+        raise
+    finally:
+        if reporter is not None:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await heartbeat
+            status = "failed" if eval_error is not None else "completed"
+            error = None if eval_error is None else f"{type(eval_error).__name__}: {eval_error}"
+            await reporter.finish(status=status, error=error)
+        if log_handler is not None:
+            logging.getLogger().removeHandler(log_handler)
+        sys.stdout = original_stdout
+        if not args.no_cleanup:
+            thread_ids = drain_thread_ids()
+            if thread_ids:
+                logger.info("Cleaning up %d LangGraph threads", len(thread_ids))
+                await _cleanup_threads(thread_ids)
 
 
 if __name__ == "__main__":
-    path = os.environ.pop("REVIEWER_EVAL_DIAGNOSTICS_FILE", None)
-    asyncio.run(EvalDiagnostics(Path(path) if path else None).run(main))
+    asyncio.run(main())

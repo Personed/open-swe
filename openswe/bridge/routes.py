@@ -1,4 +1,4 @@
-"""The desktop's side of the bridge: open, heartbeat, long-poll, reply, close.
+"""The CLI's side of the bridge: open, heartbeat, long-poll, reply, close.
 
 Every route is scoped to the caller's ``Principal.sender_id`` (a person, an API
 key or a CI workflow) and answers 404 for a bridge the caller does not own, so
@@ -21,40 +21,29 @@ from openswe.bridge.constants import (
     DEFAULT_CLAIM_LIMIT,
     DEFAULT_POLL_WAIT_SECONDS,
     HEARTBEAT_INTERVAL_SECONDS,
-    LOCAL_ACCESS_CLIENT,
-    LOCAL_ACCESS_ROOT,
     MAX_CLAIM_LIMIT,
     MAX_POLL_WAIT_SECONDS,
+    BridgeClient,
 )
 from openswe.bridge.protocol import JsonObject
 from openswe.bridge.store import BridgeInUseError, BridgeStore, ClaimedRequest
+from openswe.database import postgres
 from openswe.threads.principals import PrincipalDep
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["sandbox-bridge"])
 
-# A desktop runs a few actions at once; a list this long is not one it could hold.
+# A CLI runs a few commands at once; a list this long is not one it could hold.
 MAX_HELD_REQUESTS = 1024
-MAC_THREADS_RETIRED = (
-    "This Mac threads and the CLI's local sandbox are no longer supported. "
-    "Start a new cloud thread instead."
-)
 
 
 class BridgeOpenBody(BaseModel):
-    """A desktop opening its approved-actions bridge, the only kind there is."""
-
-    # Optional, so a client opening any other kind is told why it cannot.
-    client: str | None = None
-    root_path: str | None = None
+    client: BridgeClient = "cli"
+    root_path: str
     hostname: str
     label: str | None = None
     bridge_id: str | None = None
-
-    @property
-    def local_access(self) -> bool:
-        return self.client == LOCAL_ACCESS_CLIENT and self.root_path == LOCAL_ACCESS_ROOT
 
 
 class BridgeOpenResponse(BaseModel):
@@ -64,7 +53,7 @@ class BridgeOpenResponse(BaseModel):
 
 
 class BridgeClaimBody(BaseModel):
-    """One long poll: how long to wait, how many to take, and what the desktop is already running."""
+    """One long poll: how long to wait, how many to take, and what the CLI is already running."""
 
     wait: int = Field(DEFAULT_POLL_WAIT_SECONDS, ge=0, le=MAX_POLL_WAIT_SECONDS)
     limit: int = Field(DEFAULT_CLAIM_LIMIT, ge=1, le=MAX_CLAIM_LIMIT)
@@ -76,7 +65,7 @@ class BridgeRequestsResponse(BaseModel):
 
 
 class BridgeReplyBody(BaseModel):
-    """The desktop's answer: a result, or the reason it could not produce one."""
+    """The CLI's answer: a result, or the reason it could not produce one."""
 
     result: JsonObject | None = None
     error: str | None = None
@@ -86,6 +75,11 @@ class BridgeReplyBody(BaseModel):
         if (self.result is None) == (self.error is None):
             raise ValueError("send exactly one of result or error")
         return self
+
+
+def _require_postgres() -> None:
+    if not postgres.configured():
+        raise HTTPException(503, "sandbox bridges require PostgreSQL")
 
 
 async def _touch(bridge_id: str, owner_id: str) -> None:
@@ -104,17 +98,18 @@ async def api_open_bridge(
     body: BridgeOpenBody,
     principal: PrincipalDep,
 ) -> BridgeOpenResponse:
-    if not body.local_access:
-        raise HTTPException(410, MAC_THREADS_RETIRED)
+    _require_postgres()
     try:
         bridge = await BridgeStore.register(
             owner_id=principal.sender_id,
+            client=body.client,
             hostname=body.hostname,
+            root_path=body.root_path,
             label=body.label,
             bridge_id=body.bridge_id,
         )
     except BridgeInUseError as exc:
-        raise HTTPException(409, "sandbox bridge is in use by another process") from exc
+        raise HTTPException(409, "sandbox bridge is in use by another CLI process") from exc
     if bridge is None:
         raise HTTPException(404, "sandbox bridge not found")
     logger.info(
@@ -122,6 +117,7 @@ async def api_open_bridge(
         extra={
             "bridge_id": bridge.bridge_id,
             "bridge_owner": bridge.owner_id,
+            "bridge_client": bridge.client,
             "bridge_reopened": body.bridge_id is not None,
         },
     )
@@ -137,6 +133,7 @@ async def api_bridge_heartbeat(
     bridge_id: str,
     principal: PrincipalDep,
 ) -> Response:
+    _require_postgres()
     await _touch(bridge_id, principal.sender_id)
     return Response(status_code=204)
 
@@ -147,6 +144,7 @@ async def api_claim_bridge_requests(
     body: BridgeClaimBody,
     principal: PrincipalDep,
 ) -> BridgeRequestsResponse:
+    _require_postgres()
     await _touch(bridge_id, principal.sender_id)
     await BridgeStore.release_unheld(bridge_id, held=body.held)
     wait, limit = body.wait, body.limit
@@ -176,6 +174,7 @@ async def api_answer_bridge_request(
     body: BridgeReplyBody,
     principal: PrincipalDep,
 ) -> Response:
+    _require_postgres()
     await _touch(bridge_id, principal.sender_id)
     outcome = await BridgeStore.complete(
         bridge_id, request_id, result=body.result, error=body.error
@@ -193,6 +192,7 @@ async def api_close_bridge(
     bridge_id: str,
     principal: PrincipalDep,
 ) -> Response:
+    _require_postgres()
     if not await BridgeStore.close(bridge_id, owner_id=principal.sender_id):
         raise HTTPException(404, "sandbox bridge not found")
     logger.info("Closed a sandbox bridge", extra={"bridge_id": bridge_id})

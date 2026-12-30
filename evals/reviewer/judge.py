@@ -22,7 +22,9 @@ from uuid import UUID
 
 from langchain_core.language_models import BaseChatModel
 from langsmith.schemas import Example, Run
-from runtime_api.models import gateway_overrides, make_model
+
+from openswe.utils.gateway import gateway_overrides
+from openswe.utils.model import make_model
 
 JUDGE_MODEL = "anthropic:claude-opus-4-5"
 
@@ -108,7 +110,9 @@ def _get_judge() -> BaseChatModel:
                 "The judge calls Anthropic through the LangSmith gateway; set "
                 "LANGSMITH_GATEWAY_API_KEY or LANGSMITH_API_KEY."
             )
-        _judge = make_model(JUDGE_MODEL, temperature=0.0, max_tokens=512, max_retries=3)
+        _judge = make_model(
+            JUDGE_MODEL, use_gateway=True, temperature=0.0, max_tokens=512, max_retries=3
+        )
     return _judge
 
 
@@ -295,8 +299,6 @@ def _is_medium_plus(comment: ReviewComment) -> bool:
 
 def judge_match(run: Run, example: Example) -> dict[str, Any]:
     """Judge every pair, then choose the strongest maximum-cardinality matching."""
-    if run.error:
-        return {"results": []}
     raw_candidates = _coerce_comments((run.outputs or {}).get("comments"))
     candidates, duplicate_count = _dedupe_candidates(raw_candidates)
     goldens = _coerce_comments((example.outputs or {}).get("golden_comments"))

@@ -1,37 +1,6 @@
 from openswe.run_config import RunConfig
 
 
-def test_unlinked_github_cannot_enable_github_credentials():
-    cfg = RunConfig.parse(
-        {
-            "github_linked": False,
-            "github_login": "admin",
-            "github_user_id": 123,
-            "repo": {"owner": "private", "name": "repo"},
-        }
-    )
-    assert cfg.github_login is None
-    assert cfg.github_user_id is None
-    assert cfg.repo is None
-    assert cfg.repo_explicitly_none is True
-    assert cfg.dump()["auth_provider"] == "langsmith"
-    assert RunConfig.parse(cfg.dump()).github_linked is False
-
-
-def test_legacy_langsmith_auth_provider_means_unlinked():
-    raw = {"auth_provider": "langsmith", "github_login": "admin"}
-    assert RunConfig.unlinked(raw)
-    cfg = RunConfig.parse(raw)
-    assert cfg.github_linked is False
-    assert cfg.github_login is None
-    assert cfg.dump()["auth_provider"] == "langsmith"
-
-
-def test_github_login_is_preserved():
-    cfg = RunConfig.parse({"github_login": "octocat"})
-    assert cfg.github_login == "octocat"
-
-
 def test_parse_drops_only_the_malformed_field():
     cfg = RunConfig.parse({"thread_id": "t1", "pr_number": {"not": "an int"}})
     assert cfg.thread_id == "t1"
@@ -49,10 +18,14 @@ def test_bools_are_not_accepted_as_integers():
     cfg = RunConfig.parse(
         {
             "pr_number": True,
+            "chat_pr_number": False,
+            "review_style_prs_sampled": True,
             "thread_id": "t1",
         }
     )
     assert cfg.pr_number is None
+    assert cfg.chat_pr_number is None
+    assert cfg.review_style_prs_sampled is None
     assert cfg.thread_id == "t1"
 
 

@@ -12,11 +12,9 @@ The reviewer needs three things from a PR diff:
    (``last_reviewed_sha..new_head_sha``).
 """
 
-import functools
 import hashlib
 import logging
 import re
-import shlex
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -44,31 +42,6 @@ class MaterializedReviewDiff:
     head_ref: str
     merge_base: bool
     cached: bool
-
-    @staticmethod
-    async def shares_merge_base(
-        sandbox_backend: SandboxBackendProtocol,
-        work_dir: str,
-        previous_ref: str,
-        head_ref: str,
-        base_ref: str,
-    ) -> bool:
-        """Return whether ``previous_ref`` and ``head_ref`` share the same merge-base with ``base_ref``."""
-        q_dir = shlex.quote(work_dir)
-        q_prev = shlex.quote(previous_ref)
-        q_head = shlex.quote(head_ref)
-        q_base = shlex.quote(base_ref)
-        cmd = (
-            f"cd {q_dir} && ("
-            f"git cat-file -e {q_prev}^{{commit}} 2>/dev/null"
-            f" || git fetch --quiet --no-tags origin {q_prev}"
-            f") && old_mb=$(git merge-base --all {q_base} {q_prev})"
-            f" && new_mb=$(git merge-base --all {q_base} {q_head})"
-            f' && [ -n "$old_mb" ]'
-            f' && [ "$(printf \'%s\\n\' "$old_mb" | sort)" = "$(printf \'%s\\n\' "$new_mb" | sort)" ]'
-        )
-        result = await sandbox_backend.aexecute(cmd, timeout=60)
-        return getattr(result, "exit_code", None) == 0
 
 
 @dataclass(frozen=True)
@@ -160,8 +133,6 @@ def parse_unified_diff(diff_text: str) -> list[FileDiff]:
     return files
 
 
-# ponytail: holds the last four diffs' text, key by a digest if huge diffs make that matter.
-@functools.lru_cache(maxsize=4)
 def compute_diff_line_set(diff_text: str) -> dict[str, dict[str, set[int]]]:
     """Return ``{file: {"RIGHT": {new_lines}, "LEFT": {old_lines}}}`` for the
     lines covered by the diff.
@@ -171,10 +142,6 @@ def compute_diff_line_set(diff_text: str) -> dict[str, dict[str, set[int]]]:
     (``side = LEFT`` — deletions). ``add_finding`` and ``publish_review``
     validate a finding's ``(file, start_line..end_line, side)`` against the
     matching set so deleted-line bugs aren't wrongly rejected.
-
-    A review run restores these sets on every call it makes to the backend, so
-    each diff is parsed once and every caller shares the result: read it, never
-    change it.
     """
     out: dict[str, dict[str, set[int]]] = {}
     for file_diff in parse_unified_diff(diff_text):
@@ -286,7 +253,7 @@ async def fetch_pr_metadata(
     token: str,
     timeout: float = 30.0,
 ) -> tuple[str, str] | None:
-    """Fetch the PR's title and body from GitHub's GraphQL API.
+    """Fetch the PR's title and body from the GitHub REST API.
 
     Returns ``(title, body)`` or ``None`` if the request fails. Always
     fetched fresh per run (never cached) so an edited title/description is
@@ -295,15 +262,23 @@ async def fetch_pr_metadata(
     """
     import httpx2
 
-    from openswe.github.http import GitHubClient
-    from openswe.github.pull_request_status import PullRequestClient
+    from openswe.github.http import github_client, github_request
 
+    url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}"
     try:
-        async with GitHubClient.connect(token=token, timeout=timeout) as github:
-            return await PullRequestClient(github.repo(owner, repo), pr_number).title_and_body()
-    except httpx2.HTTPError, ValueError:
+        async with github_client(token=token) as client:
+            response = await github_request(client, "GET", url, timeout=timeout)
+            response.raise_for_status()
+            payload = response.json()
+    except httpx2.HTTPError:
         logger.exception("Failed to fetch PR metadata for %s/%s#%s", owner, repo, pr_number)
         return None
+    except ValueError:
+        logger.exception("Failed to parse PR metadata for %s/%s#%s", owner, repo, pr_number)
+        return None
+    title = payload.get("title")
+    body = payload.get("body")
+    return (title if isinstance(title, str) else "", body if isinstance(body, str) else "")
 
 
 def review_diff_range(
@@ -314,11 +289,10 @@ def review_diff_range(
     re_review: bool = False,
 ) -> tuple[str, str, bool]:
     """Resolve the trusted commit range for the current review invocation."""
-    incremental = bool(re_review and last_reviewed_sha)
-    base_ref = last_reviewed_sha if incremental else base_sha
+    base_ref = last_reviewed_sha if re_review and last_reviewed_sha else base_sha
     if not _GIT_SHA_RE.fullmatch(base_ref) or not _GIT_SHA_RE.fullmatch(head_sha):
         raise ValueError("review diff requires valid Git commit SHAs")
-    return base_ref.lower(), head_sha.lower(), not incremental
+    return base_ref.lower(), head_sha.lower(), not re_review
 
 
 def review_diff_path(work_dir: str, base_ref: str, head_ref: str, merge_base: bool) -> str:
@@ -336,26 +310,8 @@ async def materialize_review_diff(
     head_ref: str,
     merge_base: bool,
     diff_text: str | None = None,
-    fallback_base_ref: str | None = None,
 ) -> MaterializedReviewDiff:
     """Idempotently write a review diff to the sandbox."""
-    if (
-        diff_text is None
-        and not merge_base
-        and fallback_base_ref
-        and not await MaterializedReviewDiff.shares_merge_base(
-            sandbox_backend, work_dir, base_ref, head_ref, fallback_base_ref
-        )
-    ):
-        logger.info("Incremental review base diverged or unavailable; using full diff")
-        return await materialize_review_diff(
-            sandbox_backend,
-            work_dir=work_dir,
-            base_ref=fallback_base_ref.lower(),
-            head_ref=head_ref,
-            merge_base=True,
-        )
-
     path = review_diff_path(work_dir, base_ref, head_ref, merge_base)
     if diff_text is None:
         responses = await sandbox_backend.adownload_files([path])
@@ -370,21 +326,13 @@ async def materialize_review_diff(
                 merge_base=merge_base,
                 cached=True,
             )
-        try:
-            diff_text = await compute_diff_in_sandbox(
-                sandbox_backend, work_dir, base_ref, head_ref, merge_base=merge_base
-            )
-        except RuntimeError:
-            if merge_base or not fallback_base_ref:
-                raise
-            logger.warning("Incremental review diff unavailable; using full diff", exc_info=True)
-            return await materialize_review_diff(
-                sandbox_backend,
-                work_dir=work_dir,
-                base_ref=fallback_base_ref.lower(),
-                head_ref=head_ref,
-                merge_base=True,
-            )
+        diff_text = await compute_diff_in_sandbox(
+            sandbox_backend,
+            work_dir,
+            base_ref,
+            head_ref,
+            merge_base=merge_base,
+        )
 
     responses = await sandbox_backend.aupload_files([(path, diff_text.encode())])
     response = responses[0] if responses else None

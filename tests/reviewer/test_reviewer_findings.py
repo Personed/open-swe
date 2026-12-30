@@ -4,7 +4,6 @@ import asyncio
 import logging
 from typing import Any
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
 
 import pytest
 
@@ -23,9 +22,7 @@ from openswe.review.findings import (
     review_id_for_finding,
     surface_state_of,
     thread_ids_for_finding,
-    update_finding_fields,
 )
-from openswe.thread_ids import mda_successor_thread_id
 
 
 def _f(**overrides: Any) -> Finding:
@@ -64,13 +61,12 @@ def _not_found(method: str = "GET") -> Exception:
 
 def test_filter_findings_for_publish_orders_by_rank_before_severity() -> None:
     findings = [
-        _f(id="f_low", severity="low", file="d.py"),
         _f(id="f_unranked", severity="critical", file="a.py"),
         _f(id="f_second", severity="critical", file="b.py", rank=2),
         _f(id="f_first", severity="medium", file="c.py", rank=1),
     ]
-    surfaced = filter_findings_for_publish(findings)
-    assert [f["id"] for f in surfaced] == ["f_first", "f_second", "f_unranked", "f_low"]
+    surfaced = filter_findings_for_publish(findings, severity_threshold="medium")
+    assert [f["id"] for f in surfaced] == ["f_first", "f_second", "f_unranked"]
 
 
 @pytest.mark.usefixtures("registry_db")
@@ -175,139 +171,6 @@ async def test_concurrent_append_finding_preserves_distinct_findings() -> None:
 
 
 @pytest.mark.usefixtures("registry_db")
-async def test_finding_events_capture_changes_without_duplicate_or_noop_events() -> None:
-    from sqlalchemy import text
-
-    from openswe.database import connection
-
-    with patch("openswe.review.findings.get_client", return_value=_metadata_client()):
-        await append_finding("tid", _f(id="f_a"))
-        await append_finding("tid", _f(id="f_duplicate"))
-        await update_finding_fields("tid", "f_a", {"status": "resolved"})
-        await update_finding_fields("tid", "f_a", {"status": "resolved"})
-
-    async with connection() as conn:
-        rows = (
-            (
-                await conn.execute(
-                    text(
-                        "SELECT event_type, payload, pull_request_id FROM event_log "
-                        "WHERE source = 'reviewer' ORDER BY received_at"
-                    )
-                )
-            )
-            .mappings()
-            .all()
-        )
-    assert [row["event_type"] for row in rows] == ["finding.created", "finding.updated"]
-    assert rows[0]["payload"]["finding"]["description"] == "boom"
-    assert rows[1]["payload"]["finding"]["status"] == "resolved"
-    assert rows[1]["payload"]["changed_fields"] == ["status"]
-    assert all(row["pull_request_id"] is not None for row in rows)
-
-
-@pytest.mark.usefixtures("registry_db")
-async def test_append_finding_refreshes_last_confirmed_sha_for_unpublished_duplicate() -> None:
-    with patch("openswe.review.findings.get_client", return_value=_metadata_client()):
-        first = await append_finding(
-            "tid",
-            _f(id="f_a", first_seen_sha="sha_1", last_confirmed_sha="sha_1", suggestion="fix v1"),
-        )
-        second = await append_finding(
-            "tid",
-            _f(id="f_b", first_seen_sha="sha_2", last_confirmed_sha="sha_2", suggestion="fix v2"),
-        )
-        third = await append_finding(
-            "tid",
-            _f(id="f_c", first_seen_sha="sha_3", last_confirmed_sha="sha_3", suggestion=None),
-        )
-
-    assert first["created"] is True
-    assert second["created"] is False
-    assert second["finding"]["id"] == "f_a"
-    assert second["finding"]["first_seen_sha"] == "sha_1"
-    assert second["finding"]["last_confirmed_sha"] == "sha_2"
-    assert second["finding"]["suggestion"] == "fix v2"
-    assert third["finding"]["last_confirmed_sha"] == "sha_3"
-    assert third["finding"]["suggestion"] is None
-
-
-@pytest.mark.usefixtures("registry_db")
-@pytest.mark.parametrize("status", ["success", "error", "timeout", "interrupted"])
-@pytest.mark.parametrize(("carried", "closed"), [(False, False), (True, False), (False, True)])
-async def test_review_run_events_are_linked_and_deduplicated(
-    monkeypatch: pytest.MonkeyPatch, status: str, carried: bool, closed: bool
-) -> None:
-    from runtime_api.loop import RunStarted
-    from sqlalchemy import text
-
-    from openswe.agent_api.reviewer import ReviewerKind
-    from openswe.agent_api.tokens import RunSettings
-    from openswe.database import connection
-    from openswe.plugins.manifest import ReviewStep
-    from openswe.review.events import ReviewEvents
-    from openswe.review_apps.apps import ReviewApp, ReviewApps
-    from openswe.review_apps.outcomes import ReviewOutcomes
-    from openswe.threads import index
-
-    with patch("openswe.review.findings.get_client", return_value=_metadata_client()):
-        await append_finding("tid", _f(id="f_a"))
-    await index.create(
-        "tid",
-        runtime="mda",
-        metadata={"kind": "reviewer", "pr": {"owner": "acme", "name": "app", "number": 1}},
-    )
-    parts = ReviewerKind()
-    app = ReviewApp(uuid4(), uuid4(), "design-qa", "Design QA", ReviewStep(instructions="Capture."))
-    monkeypatch.setattr(ReviewApps, "of", AsyncMock(return_value=ReviewApps((app,), "acme/app", 1)))
-    monkeypatch.setattr(ReviewOutcomes, "closed", AsyncMock(return_value=closed))
-    queued = AsyncMock(side_effect=ValueError("The pull request closed during the write"))
-    monkeypatch.setattr(ReviewOutcomes, "queued", queued)
-    for _ in range(2):
-        await parts.started(
-            {
-                "configurable": {
-                    "thread_id": "tid",
-                    "run_id": "delivery-run" if carried else "run-1",
-                    "invocation_id": "invocation-1",
-                    "repo": {"owner": "acme", "name": "app"},
-                    "pr_number": 1,
-                    "head_sha": "a" * 40,
-                }
-            },
-            RunSettings(),
-            RunStarted(run_id="run-1", invocation_id="invocation-1"),
-            carried=carried,
-        )
-        await ReviewEvents.completed("tid", "run-1", status)
-    async with connection() as conn:
-        rows = (
-            (
-                await conn.execute(
-                    text(
-                        "SELECT event_type, payload, pull_request_id FROM event_log "
-                        "WHERE source = 'reviewer' AND event_type LIKE 'run.%' ORDER BY received_at"
-                    )
-                )
-            )
-            .mappings()
-            .all()
-        )
-    terminal = (
-        "run.completed"
-        if status == "success"
-        else "run.canceled"
-        if status == "interrupted"
-        else "run.failed"
-    )
-    assert [row["event_type"] for row in rows] == ["run.started", terminal]
-    assert all(row["payload"]["run_id"] == "run-1" for row in rows)
-    assert all(row["pull_request_id"] is not None for row in rows)
-    if closed:
-        queued.assert_not_awaited()
-
-
-@pytest.mark.usefixtures("registry_db")
 async def test_concurrent_identical_findings_are_idempotent() -> None:
     with patch("openswe.review.findings.get_client", return_value=_metadata_client()):
         first, second = await asyncio.gather(
@@ -319,32 +182,6 @@ async def test_concurrent_identical_findings_are_idempotent() -> None:
     assert sum(result["created"] for result in (first, second)) == 1
     assert first["finding"]["id"] == second["finding"]["id"]
     assert len(persisted) == 1
-
-
-@pytest.mark.usefixtures("registry_db")
-@pytest.mark.parametrize("generations", [1, 2])
-async def test_a_successor_reviewer_thread_takes_over_its_predecessors_findings(
-    generations: int,
-) -> None:
-    successor = "tid"
-    for _ in range(generations):
-        successor = mda_successor_thread_id(successor)
-    with (
-        patch("openswe.review.findings.get_client", return_value=_metadata_client()),
-        patch(
-            "openswe.review.findings.thread_index.current_thread_id",
-            new=AsyncMock(return_value=successor),
-        ),
-    ):
-        await append_finding("tid", _f(id="f_a"))
-        carried = await list_findings(successor)
-        await append_finding(successor, _f(id="f_b", description="b"))
-        persisted = await list_findings(successor)
-        with pytest.raises(RuntimeError, match="another reviewer thread"):
-            await append_finding("other", _f(id="f_c"))
-
-    assert [f["id"] for f in carried] == ["f_a"]
-    assert [f["id"] for f in persisted] == ["f_a", "f_b"]
 
 
 @pytest.mark.usefixtures("registry_db")

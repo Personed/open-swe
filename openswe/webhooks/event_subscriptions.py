@@ -1,12 +1,10 @@
-"""Authorized agent threads listening for event log rows."""
+"""Agent threads listening for event log rows in their workspace."""
 
 import logging
-from collections.abc import Collection
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Self
 from uuid import UUID, uuid7
 
-from fastapi import HTTPException
 from langgraph_sdk.errors import NotFoundError
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 from sqlalchemy import (
@@ -25,26 +23,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from openswe.config import ENV
-from openswe.credential_scope import GitHubCredentialScope
-from openswe.dashboard.repo_access import (
-    require_repo_access_for_system,
-    require_repo_access_for_user,
-)
 from openswe.database import postgres
 from openswe.database.orm import NOW, Base
 from openswe.github.comments import fence_github_comment_body
 from openswe.github.org_membership import INTERNAL_BOT_LOGINS, OPEN_SWE_GITHUB_LOGINS
 from openswe.github.pull_requests import PullRequest
 from openswe.github.repositories import Repository
-from openswe.input_messages import Fields
-from openswe.jobs import queue
 from openswe.prompts import prompt
-from openswe.run_config import RunConfig
-from openswe.webhooks.event_log import ADMIN_ONLY_SOURCES, LoggedEvent, WebhookSource
-from openswe.webhooks.event_matches import EventAudience, EventMatch, MultitaskStrategy
+from openswe.webhooks.event_log import LoggedEvent, WebhookSource
+from openswe.webhooks.event_matches import EventMatch, MultitaskStrategy
 
 logger = logging.getLogger(__name__)
 
+_TRUSTED_GITHUB_BOTS = frozenset(login.lower() for login in INTERNAL_BOT_LOGINS)
 # CI results describe a commit, so they matter even when Open SWE pushed it.
 _CI_EVENT_TYPES = frozenset({"check_run", "check_suite", "workflow_run"})
 _MAX_BODY_CHARS = 8_000
@@ -159,10 +150,16 @@ class EventSummary(BaseModel):
     @property
     def details(self) -> str:
         """Every field the sender controls, for fencing as one block."""
-        fields = Fields(
-            {"On": self.target, "From": self.sender, "Status": self.status, "Link": self.link}
-        ).text()
-        lines = [fields] if fields else []
+        lines = [
+            f"{label}: {value}"
+            for label, value in (
+                ("On", self.target),
+                ("From", self.sender),
+                ("Status", self.status),
+                ("Link", self.link),
+            )
+            if value
+        ]
         if self.body:
             lines.extend(("", self.body[:_MAX_BODY_CHARS]))
         return "\n".join(lines)
@@ -176,17 +173,6 @@ class EventSummary(BaseModel):
             return cls._slack(event, _SlackDelivery.model_validate(payload))
         if event.source == "deployment":
             return cls._deployment(event, payload)
-        if event.source in ("human_review", "reviewer"):
-            link = payload.get("pull_request_url")
-            return cls(
-                source=event.source,
-                event_type=event.event_type,
-                target=link if isinstance(link, str) else "",
-                status=event.event_type,
-                trusted=True,
-            )
-        if event.source == "robin":
-            return cls._robin(event)
         return cls._linear(event, _LinearDelivery.model_validate(payload))
 
     @classmethod
@@ -213,7 +199,7 @@ class EventSummary(BaseModel):
             link=link,
             status=status,
             body=body or "",
-            trusted=event.user_id is not None or sender in INTERNAL_BOT_LOGINS,
+            trusted=event.user_id is not None or sender in _TRUSTED_GITHUB_BOTS,
             from_open_swe=(
                 sender in OPEN_SWE_GITHUB_LOGINS
                 or (commented is not None and commented.authored_by_app(ENV.GITHUB_APP_ID.get()))
@@ -268,15 +254,6 @@ class EventSummary(BaseModel):
         )
 
     @classmethod
-    def _robin(cls, event: LoggedEvent) -> Self:
-        return cls(
-            source="robin",
-            event_type=event.event_type,
-            status=event.event_type.partition(".")[2],
-            trusted=True,
-        )
-
-    @classmethod
     def _linear(cls, event: LoggedEvent, delivery: _LinearDelivery) -> Self:
         data = delivery.data or _LinearData()
         return cls(
@@ -295,6 +272,7 @@ class EventSubscription(Base):
     __tablename__ = "event_subscription"
 
     thread_id: Mapped[str]
+    workspace_id: Mapped[UUID]
     multitask_strategy: Mapped[MultitaskStrategy] = mapped_column(Text)
     run_config: Mapped[dict[str, JsonValue]] = mapped_column(JSONB)
     expires_at: Mapped[datetime]
@@ -318,7 +296,7 @@ class EventSubscription(Base):
     def target(self) -> str:
         if self.pull_request:
             return self.pull_request.url
-        return self.repository.full_name if self.repository else "Robin events"
+        return self.repository.full_name if self.repository else "workspace"
 
     async def create(self) -> Self:
         cls = type(self)
@@ -326,51 +304,7 @@ class EventSubscription(Base):
             await session.execute(delete(cls).where(cls._expired()))
             session.add(self)
             await session.flush()
-            created = await session.get_one(cls, self.id, populate_existing=True)
-        await cls._changed(self.thread_id)
-        return created
-
-    async def schedule_timeout(self, timeout_seconds: int) -> datetime:
-        due_at = datetime.now(UTC) + timedelta(seconds=timeout_seconds)
-        await queue.schedule(
-            "event_subscription_timeout",
-            {
-                "thread_id": self.thread_id,
-                "subscription_id": str(self.id),
-                "run_config": self.run_config,
-                "content": prompt(
-                    "runs/event-subscription-timeout",
-                    subscription_id=str(self.id),
-                    target=self.target,
-                    instructions=self.instructions,
-                ),
-            },
-            due_at=due_at,
-            key=f"event_subscription_timeout:{self.id}",
-            metadata={"thread_id": self.thread_id},
-        )
-        return due_at
-
-    @classmethod
-    async def wake_on_timeout(cls, job: queue.Job) -> None:
-        thread_id = str(job.payload["thread_id"])
-        config = job.payload["run_config"]
-        if not isinstance(config, dict):
-            raise ValueError("Event subscription timeout has no run config")
-        match = EventMatch(
-            thread_id=thread_id,
-            subscription_id=UUID(str(job.payload["subscription_id"])),
-            source="subscription_timeout",
-            delivery_id=f"event_subscription_timeout:{job.id}",
-            content=str(job.payload["content"]),
-            run_config=config,
-        )
-        async with postgres.session() as session:
-            await match.record(session)
-        try:
-            await EventMatch.deliver(thread_id, "enqueue")
-        except NotFoundError:
-            await cls.forget(thread_id)
+            return await session.get_one(cls, self.id, populate_existing=True)
 
     @classmethod
     async def for_thread(cls, thread_id: str) -> list[Self]:
@@ -384,35 +318,24 @@ class EventSubscription(Base):
             return list(rows.unique())
 
     @classmethod
-    async def cancel(
-        cls, thread_id: str, subscription_id: UUID, *, cancel_timeout: bool = False
-    ) -> bool:
+    async def cancel(cls, thread_id: str, subscription_id: UUID) -> bool:
         async with postgres.session() as session:
             deleted = await session.scalar(
                 delete(cls)
                 .where(cls.thread_id == thread_id, cls.id == subscription_id)
                 .returning(cls.id)
             )
-        if deleted is not None:
-            if cancel_timeout:
-                await queue.cancel_key(f"event_subscription_timeout:{subscription_id}")
-            await cls._changed(thread_id)
-        return deleted is not None
-
-    @staticmethod
-    async def _changed(thread_id: str) -> None:
-        """Refresh what the dashboard shows the thread listening for: its background work."""
-        from openswe.ui_invalidations.topics import Topic
-
-        await Topic.THREAD_BACKGROUND_WORK.invalidate(key=thread_id)
+            return deleted is not None
 
     @classmethod
     def _expired(cls) -> ColumnElement[bool]:
         return cls.expires_at <= func.clock_timestamp()
 
     @classmethod
-    async def deliver(cls, event: LoggedEvent) -> bool:
-        """Wake listeners; False means matching failed and the event should be retried."""
+    async def deliver(cls, event: LoggedEvent) -> None:
+        """Wake every thread listening for ``event``. Never raises."""
+        if event.workspace_id is None:
+            return
         try:
             summary = EventSummary.of(event)
         except ValidationError:
@@ -421,9 +344,9 @@ class EventSubscription(Base):
                 extra={"webhook_source": event.source, "event_delivery_id": event.delivery_id},
                 exc_info=True,
             )
-            return True
+            return
         if summary.from_open_swe:
-            return True
+            return
         try:
             subscriptions = await cls._matching(event, summary)
         except Exception:  # noqa: BLE001
@@ -432,14 +355,11 @@ class EventSubscription(Base):
                 extra={"event_delivery_id": event.delivery_id},
                 exc_info=True,
             )
-            return False
-        complete = True
+            return
         strategies: dict[str, MultitaskStrategy] = {}
-        # Per thread, the requester scopes whose events asked to stop its current work.
-        interrupting: dict[str, set[UUID | None]] = {}
         for subscription in subscriptions:
             try:
-                if not await subscription.sees(event, summary):
+                if not await subscription.sees(summary):
                     continue
                 if not await subscription.match(event, summary):
                     continue
@@ -452,32 +372,19 @@ class EventSubscription(Base):
                     },
                     exc_info=True,
                 )
-                complete = False
                 continue
             if strategies.get(subscription.thread_id) != "interrupt":
                 strategies[subscription.thread_id] = subscription.multitask_strategy
-            if subscription.multitask_strategy == "interrupt":
-                interrupting.setdefault(subscription.thread_id, set()).add(
-                    RunConfig.from_config(
-                        {"configurable": subscription.run_config}
-                    ).background_requester_id
-                )
         for thread_id, strategy in strategies.items():
-            await cls.deliver_to(thread_id, strategy, interrupting=interrupting.get(thread_id, ()))
-
-        return complete
+            await cls.deliver_to(thread_id, strategy)
 
     @classmethod
-    async def deliver_to(
-        cls,
-        thread_id: str,
-        strategy: MultitaskStrategy,
-        *,
-        interrupting: Collection[UUID | None] = (),
-    ) -> None:
+    async def deliver_to(cls, thread_id: str, strategy: MultitaskStrategy) -> None:
         """Start a run for what ``thread_id`` is owed, when one is needed. Never raises."""
+        if not postgres.configured():
+            return
         try:
-            await EventMatch.deliver(thread_id, strategy, interrupting=interrupting)
+            await EventMatch.deliver(thread_id, strategy)
         except NotFoundError:
             logger.info("Event subscription thread is gone", extra={"agent_thread_id": thread_id})
             await cls.forget(thread_id)
@@ -513,13 +420,9 @@ class EventSubscription(Base):
         async with postgres.session() as session:
             rows = await session.scalars(
                 select(cls).where(
-                    cls.created_at <= event.received_at,
+                    cls.workspace_id == event.workspace_id,
                     ~cls._expired(),
-                    cls.sources.contains([event.source])
-                    if event.source in ADMIN_ONLY_SOURCES
-                    else or_(
-                        func.cardinality(cls.sources) == 0, cls.sources.contains([event.source])
-                    ),
+                    or_(func.cardinality(cls.sources) == 0, cls.sources.contains([event.source])),
                     or_(cls.repository_id.is_(None), cls.repository_id == event.repository_id),
                     or_(
                         cls.pull_request_id.is_(None),
@@ -535,73 +438,13 @@ class EventSubscription(Base):
             )
             return list(rows.unique())
 
-    @staticmethod
-    async def require_access(cfg: RunConfig, repository: str | None) -> None:
-        from openswe.threads.store import THREADS
-        from openswe.threads.summary import repo_config_from_metadata
-        from openswe.tools.access import resolve_access
-
-        thread = await THREADS.get(cfg.thread_id) if cfg.thread_id else None
-        if thread is None:
-            raise HTTPException(403, "The listening thread no longer exists")
-        access = await resolve_access(cfg)
-        if repository is None:
-            if not access.admin_thread:
-                raise HTTPException(
-                    403, "Only admin threads can listen across repositories and services"
-                )
-            return
-        scope = await GitHubCredentialScope.for_thread({"configurable": cfg.dump()})
-        if scope.login is not None:
-            await require_repo_access_for_user(scope.login, repository)
-            return
-        saved_repo = repo_config_from_metadata(thread.metadata)
-        current = f"{saved_repo.get('owner', '')}/{saved_repo.get('name', '')}"
-        if not access.admin_thread and current.lower() != repository.lower():
-            raise HTTPException(
-                403, "Listen in a private thread you own or the repository's thread"
-            )
-        await require_repo_access_for_system(repository)
-
-    async def sees(self, event: LoggedEvent, summary: EventSummary) -> bool:
-        """Recheck the thread, repository and restricted audience before delivery."""
-        from openswe.tools.access import resolve_access
-
-        cfg = RunConfig.from_config({"configurable": self.run_config})
-        if cfg.thread_id != self.thread_id:
-            return False
-        if self.repository_id is not None and self.repository_id != event.repository_id:
-            return False
-        repository = (
-            self.repository.full_name
-            if self.repository
-            else self.pull_request.repo_full_name
-            if self.pull_request
-            else None
-        )
-        try:
-            if not await EventAudience(
-                repository=repository,
-                visibility=event.visibility,
-                visible_to_user_id=event.visible_to_user_id,
-            ).allows(cfg):
-                return False
-        except (HTTPException, PermissionError, RuntimeError) as exc:
-            if isinstance(exc, HTTPException) and (
-                exc.status_code == 429 or exc.status_code >= 500
-            ):
-                raise
-            logger.info(
-                "Event subscription access refused", extra={"event_subscription_id": str(self.id)}
-            )
-            return False
-        if summary.source in ADMIN_ONLY_SOURCES and not (await resolve_access(cfg)).admin_thread:
-            return False
+    async def sees(self, summary: EventSummary) -> bool:
+        """Only joined non-DM Slack channels reach subscriptions."""
         if summary.source != "slack":
             return True
         from openswe.slack.channels import SlackChannel
 
-        channel = await SlackChannel.load(summary.slack_channel_id, use_cache=False)
+        channel = await SlackChannel.load(summary.slack_channel_id)
         return channel is not None and channel.details.publishes_events
 
     async def match(self, event: LoggedEvent, summary: EventSummary) -> bool:
@@ -627,21 +470,7 @@ class EventSubscription(Base):
             source=event.source,
             delivery_id=event.delivery_id,
             content=content,
-            run_config={
-                **self.run_config,
-                "_event_audience": EventAudience(
-                    repository=self.repository.full_name
-                    if self.repository
-                    else self.pull_request.repo_full_name
-                    if self.pull_request
-                    else None,
-                    visibility=event.visibility,
-                    visible_to_user_id=event.visible_to_user_id,
-                    slack_channel_id=summary.slack_channel_id
-                    if summary.source == "slack"
-                    else None,
-                ).model_dump(mode="json"),
-            },
+            run_config=self.run_config,
         )
         try:
             async with postgres.session() as session:
@@ -654,14 +483,11 @@ class EventSubscription(Base):
         pull_request_closed = event.event_type == "pull_request.closed"
         if self.one_shot or (self.pull_request_id is not None and pull_request_closed):
             await self.delete()
-        else:
-            await self._changed(self.thread_id)
         return True
 
     async def delete(self) -> None:
         async with postgres.session() as session:
             await session.execute(delete(type(self)).where(type(self).id == self.id))
-        await self._changed(self.thread_id)
 
     async def _claim(self, session: AsyncSession) -> bool:
         """Count a trigger; a one-shot that already fired, or a cancelled one, claims nothing."""

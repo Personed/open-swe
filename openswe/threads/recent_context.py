@@ -9,26 +9,28 @@ shared conversation, and it is background data — never instructions.
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Literal
+
+from langgraph_sdk.client import LangGraphClient
 
 from openswe.github.comments import sanitize_github_comment_body
 from openswe.prompts import prompt
 from openswe.source_context import SourceContext
-from openswe.threads.identity import ThreadIdentity
-from openswe.threads.index import IndexedThread, ThreadSearch
-from openswe.threads.store import THREADS
 from openswe.threads.summary import (
     _is_automation_thread,
-    _is_thread_resolved,
     _metadata_repo,
+    _thread_id,
+    _thread_metadata,
     thread_is_owner,
     thread_is_private,
     thread_is_unlisted,
     thread_source,
+    thread_updated_ms,
 )
-from openswe.utils.json_types import JsonObject
+from openswe.utils.json_types import ThreadLike
+from openswe.utils.thread_participants import participant_search_filters
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +54,7 @@ class RecentThreadContext:
         title: str,
         repo: str | None,
         source: str,
-        resolved: bool,
+        resolved: bool | None,
         updated_at_ms: int | None,
     ) -> None:
         self.thread_id = thread_id
@@ -76,6 +78,11 @@ def _clean_title(raw: object, repo: str | None, source: str) -> str:
             return f"{repo} ({source})"[:RECENT_CONTEXT_TITLE_MAX_CHARS]
         return _UNTITLED
     return collapsed[:RECENT_CONTEXT_TITLE_MAX_CHARS]
+
+
+def _thread_resolved(metadata: Mapping[str, object]) -> bool | None:
+    value = metadata.get("resolved")
+    return value if isinstance(value, bool) else None
 
 
 def _eligible_for_private_or_dm(metadata: Mapping[str, object], login: str | None) -> bool:
@@ -118,7 +125,7 @@ class RecentContextSelector:
 
     def __init__(
         self,
-        search: Callable[[ThreadSearch], Awaitable[list[IndexedThread]]],
+        client: LangGraphClient,
         *,
         audience: RecentContextAudience,
         login: str | None,
@@ -128,7 +135,7 @@ class RecentContextSelector:
         slack_channel_id: str | None = None,
         scan_cap: int = RECENT_CONTEXT_SCAN_CAP,
     ) -> None:
-        self._search = search
+        self._client = client
         self._audience = audience
         self._login = login
         self._email = email
@@ -152,58 +159,41 @@ class RecentContextSelector:
         return await self._collect(self._private_eligible)
 
     async def _collect(self, eligible: EligibilityPredicate) -> list[RecentThreadContext]:
+        selected: dict[str, RecentThreadContext] = {}
         login = self._login
         if not login:
             return []
-        metadata_filters = await ThreadIdentity(login).participant_search_filters(self._email)
+        metadata_filters = participant_search_filters(login, self._email)
         filter_cap = max(self._scan_cap // len(metadata_filters), RECENT_CONTEXT_THREAD_COUNT)
-        # Each identity filter is an independent search; run them together so the
-        # lookup costs one round trip per page rather than one per filter.
-        per_filter = await asyncio.gather(
-            *(
-                self._scan(metadata_filter, filter_cap, eligible)
-                for metadata_filter in metadata_filters
-            )
-        )
-        selected: dict[str, RecentThreadContext] = {}
-        for contexts in per_filter:
-            for context in contexts:
-                selected.setdefault(context.thread_id, context)
-        return self._ordered(selected)
-
-    async def _scan(
-        self,
-        metadata_filter: JsonObject,
-        filter_cap: int,
-        eligible: EligibilityPredicate,
-    ) -> list[RecentThreadContext]:
-        """Eligible threads matching one identity filter, newest first, up to its cap."""
-        contexts: list[RecentThreadContext] = []
-        offset = 0
-        while offset < filter_cap:
-            page_size = min(50, filter_cap - offset)
-            threads = await self._search(
-                ThreadSearch(
+        for metadata_filter in metadata_filters:
+            offset = 0
+            while offset < filter_cap:
+                page_size = min(50, filter_cap - offset)
+                batch = await self._client.threads.search(
                     metadata=metadata_filter,
                     limit=page_size,
                     offset=offset,
                     sort_by="updated_at",
+                    sort_order="desc",
+                    select=["thread_id", "status", "metadata", "created_at", "updated_at"],
                 )
-            )
-            for thread in threads:
-                context = self._context_for(thread, eligible)
-                if context is not None:
-                    contexts.append(context)
-            if len(threads) < page_size:
-                break
-            offset += page_size
-        return contexts
+                threads = [thread for thread in batch or [] if isinstance(thread, Mapping)]
+                if not threads:
+                    break
+                for thread in threads:
+                    context = self._context_for(thread, eligible)
+                    if context is not None:
+                        selected.setdefault(context.thread_id, context)
+                if len(threads) < page_size:
+                    break
+                offset += page_size
+        return self._ordered(selected)
 
     def _context_for(
-        self, thread: IndexedThread, eligible: EligibilityPredicate
+        self, thread: ThreadLike, eligible: EligibilityPredicate
     ) -> RecentThreadContext | None:
-        metadata = thread.metadata
-        thread_id = thread.thread_id
+        metadata = _thread_metadata(thread)
+        thread_id = _thread_id(thread)
         if (
             not thread_id
             or thread_id == self._exclude_thread_id
@@ -212,18 +202,13 @@ class RecentContextSelector:
         ):
             return None
         _, _, full_name = _metadata_repo(metadata)
-        activity_ms = metadata.get("updated_at_ms")
-        updated_at = (
-            int(activity_ms)
-            if isinstance(activity_ms, (int, float))
-            else int(thread.updated_at.timestamp() * 1000)
-        )
+        updated_at = thread_updated_ms(thread)
         return RecentThreadContext(
             thread_id=thread_id,
             title=_clean_title(metadata.get("title"), full_name or None, thread_source(metadata)),
             repo=full_name or None,
             source=thread_source(metadata),
-            resolved=_is_thread_resolved(metadata),
+            resolved=_thread_resolved(metadata),
             updated_at_ms=updated_at,
         )
 
@@ -247,22 +232,22 @@ class RecentContextSelector:
         )[:RECENT_CONTEXT_THREAD_COUNT]
 
 
-def _format_day(updated_at_ms: int | None) -> str:
-    # A day, not a minute: the block is re-sent whenever its text changes.
+def _format_ts(updated_at_ms: int | None) -> str:
     if not updated_at_ms:
         return "unknown"
-    return datetime.fromtimestamp(updated_at_ms / 1000, tz=UTC).strftime("%Y-%m-%d")
+    moment = datetime.fromtimestamp(updated_at_ms / 1000, tz=UTC)
+    return moment.strftime("%Y-%m-%d %H:%M UTC")
 
 
 def _render_entries(entries: list[RecentThreadContext]) -> str:
     lines: list[str] = []
     for index, entry in enumerate(entries, 1):
-        state = "resolved" if entry.resolved else "unresolved"
+        state = {True: "resolved", False: "unresolved", None: "unknown"}[entry.resolved]
         body = "\n".join(
             [
                 f"{index}. Topic: {entry.title}",
                 f"   Repo: {entry.repo or 'unknown'} · Source: {entry.source}",
-                f"   State: {state} · Last active: {_format_day(entry.updated_at_ms)}",
+                f"   State: {state} · Last activity: {_format_ts(entry.updated_at_ms)}",
                 f"   Thread: {entry.thread_id}",
             ]
         )
@@ -295,14 +280,19 @@ async def recent_thread_context_section(
     exclude_thread_id: str | None = None,
     slack_team_id: str | None = None,
     slack_channel_id: str | None = None,
+    client: LangGraphClient | None = None,
 ) -> str:
     """The prompt section for this sender, or "" when ineligible or unavailable."""
     if not login:
         return ""
+    if client is None:
+        from openswe.utils.thread_ops import langgraph_client
+
+        client = langgraph_client()
     started = time.monotonic()
     try:
         selector = RecentContextSelector(
-            THREADS.search,
+            client,
             audience=audience,
             login=login,
             email=email,

@@ -1,14 +1,17 @@
-"""Profile lookup + override helpers for starting an agent run (``openswe.server``)."""
+"""Profile lookup + override helpers consumed by ``openswe.server.get_agent``."""
 
 import logging
 from typing import Any
 
-from openswe.dashboard.options import SUPPORTED_MODEL_IDS
+from openswe.dashboard.options import (
+    NON_DEFAULT_MODEL_IDS,
+    SUPPORTED_MODEL_IDS,
+    model_supports_effort,
+    provider_fallback_pair,
+)
 from openswe.dashboard.profiles import PROFILES
-from openswe.dashboard.settings import get_settings
-from openswe.run_config import RunConfig
+from openswe.dashboard.workspace_settings import get_workspace_settings
 from openswe.users import User
-from openswe.users.repository_defaults import RepositoryDefaults
 
 logger = logging.getLogger(__name__)
 
@@ -16,13 +19,6 @@ logger = logging.getLogger(__name__)
 async def resolve_github_login(config: dict[str, Any]) -> str | None:
     """Best-effort resolution of the triggering user's GitHub login from config."""
     configurable = (config or {}).get("configurable") or {}
-
-    if RunConfig.unlinked(configurable):
-        user_id = configurable.get("user_id")
-        if isinstance(user_id, str):
-            canonical_id = User.key_id(f"user:{user_id}")
-            return f"user:{canonical_id}" if canonical_id is not None else None
-        return None
 
     login = configurable.get("github_login")
     if isinstance(login, str) and login.strip():
@@ -34,15 +30,28 @@ async def resolve_github_login(config: dict[str, Any]) -> str | None:
 
 
 async def get_profile_default_repo(login: str | None) -> dict[str, str] | None:
-    """Return the user's global repository default."""
-    profile = await load_profile(login) if login else None
-    return RepositoryDefaults.model_validate(profile or {}).repo_config()
+    """Return ``{"owner", "name"}`` for the user's profile default_repo, if set."""
+    if not login:
+        return None
+    profile = await load_profile(login)
+    if not profile:
+        return None
+    default_repo = profile.get("default_repo")
+    if not isinstance(default_repo, str):
+        return None
+    parts = default_repo.strip().split("/", 1)
+    if len(parts) != 2:
+        return None
+    owner, name = parts[0].strip(), parts[1].strip()
+    if not owner or not name:
+        return None
+    return {"owner": owner, "name": name}
 
 
 async def load_profile(login: str) -> dict[str, Any] | None:
     """The user's profile record, or ``None`` when it is missing or unreadable.
 
-    Fail-soft on purpose: every caller — the agent run's catalog in ``openswe.server``,
+    Fail-soft on purpose: every caller — ``openswe.server.get_agent``,
     :func:`get_profile_default_repo`, :func:`resolve_agent_model_id` — is on the
     path that starts an agent run, and a store blip must cost the run its
     per-user overrides, not the run itself. Dashboard reads that should surface
@@ -61,12 +70,79 @@ def profile_draft_prs(profile: dict[str, Any] | None) -> bool:
     return value if isinstance(value, bool) else True
 
 
+def profile_model_routing_enabled(profile: dict[str, Any] | None) -> bool | None:
+    """The user's adaptive model routing preference, or ``None`` to inherit the org default."""
+    value = profile.get("model_routing_enabled") if isinstance(profile, dict) else None
+    return value if isinstance(value, bool) else None
+
+
+def _normalize_profile_model_pair(
+    profile: dict[str, Any],
+    *,
+    model_key: str,
+    effort_key: str,
+) -> tuple[str | None, str | None]:
+    model_id = profile.get(model_key)
+    effort = profile.get(effort_key)
+    if (
+        isinstance(model_id, str)
+        and model_id in SUPPORTED_MODEL_IDS
+        and model_id not in NON_DEFAULT_MODEL_IDS
+        and isinstance(effort, str)
+        and model_supports_effort(model_id, effort)
+    ):
+        return model_id, effort
+    # A stored selection whose exact id dropped out of the supported set (e.g. an
+    # Opus minor-version bump) stays on its provider rather than being discarded
+    # and silently deferring to the workspace default. An absent/unknown-provider
+    # selection still returns (None, None) so the workspace default applies.
+    if isinstance(model_id, str):
+        provider_pair = provider_fallback_pair(model_id, effort)
+        if provider_pair is not None:
+            return provider_pair
+    return None, None
+
+
+def normalize_profile_overrides(profile: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return ``(model_id, reasoning_effort)`` if both are valid, else ``(None, None)``."""
+    return _normalize_profile_model_pair(
+        profile,
+        model_key="default_model",
+        effort_key="reasoning_effort",
+    )
+
+
+def normalize_profile_subagent_overrides(
+    profile: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    """Return the profile's subagent model pair if valid, else ``(None, None)``."""
+    return _normalize_profile_model_pair(
+        profile,
+        model_key="default_subagent_model",
+        effort_key="subagent_reasoning_effort",
+    )
+
+
 async def resolve_agent_model_id(
     github_login: str | None,
     per_thread_model_id: str | None = None,
+    workspace: str | None = None,
 ) -> str:
-    """Resolve the model from the thread override, then global defaults."""
-    model_id, _effort = (await get_settings()).default_model("agent")
+    """Resolve the agent model ID using the same precedence as ``get_agent``.
+
+    Order: per-thread override → profile override → the workspace's default.
+
+    ``workspace`` is the workspace the run will land in, whose default
+    applies; omitting it reads ``default``'s, which is only right for a run
+    that lands there.
+    """
+    model_id, _effort = (await get_workspace_settings(workspace)).default_model("agent")
+    if github_login:
+        profile = await load_profile(github_login)
+        if profile:
+            overridden_model, _ = normalize_profile_overrides(profile)
+            if overridden_model:
+                model_id = overridden_model
     if isinstance(per_thread_model_id, str) and per_thread_model_id in SUPPORTED_MODEL_IDS:
         model_id = per_thread_model_id
     return model_id

@@ -1,7 +1,6 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from deepagents.backends.protocol import ExecuteResponse
 
 from openswe.review.diff import MaterializedReviewDiff
 from openswe.tools.fetch_review_diff import fetch_review_diff
@@ -30,11 +29,7 @@ async def test_fetch_review_diff_returns_metadata_without_diff_body() -> None:
     with (
         patch("openswe.run_config.get_config", return_value=config),
         patch(
-            "openswe.tools.fetch_review_diff.get_cached_sandbox_backend",
-            return_value=MagicMock(
-                ready=AsyncMock(),
-                aexecute=AsyncMock(return_value=ExecuteResponse(output="", exit_code=0)),
-            ),
+            "openswe.tools.fetch_review_diff.get_cached_sandbox_backend", return_value=MagicMock()
         ),
         patch(
             "openswe.tools.fetch_review_diff.resolve_sandbox_work_dir",
@@ -90,11 +85,7 @@ async def test_fetch_review_diff_uses_incremental_range_for_re_review() -> None:
     with (
         patch("openswe.run_config.get_config", return_value=config),
         patch(
-            "openswe.tools.fetch_review_diff.get_cached_sandbox_backend",
-            return_value=MagicMock(
-                ready=AsyncMock(),
-                aexecute=AsyncMock(return_value=ExecuteResponse(output="", exit_code=0)),
-            ),
+            "openswe.tools.fetch_review_diff.get_cached_sandbox_backend", return_value=MagicMock()
         ),
         patch(
             "openswe.tools.fetch_review_diff.resolve_sandbox_work_dir",
@@ -116,5 +107,4 @@ async def test_fetch_review_diff_uses_incremental_range_for_re_review() -> None:
         "base_ref": "b" * 40,
         "head_ref": "c" * 40,
         "merge_base": False,
-        "fallback_base_ref": "a" * 40,
     }

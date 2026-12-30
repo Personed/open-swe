@@ -3,8 +3,11 @@ import json
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from openswe.claude_code.transcript import ClaudeTranscript, prompt_text
-from openswe.threads.session_messages import MISSING_TOOL_RESULT, TranscriptError
+from openswe.claude_code.transcript import (
+    MISSING_TOOL_RESULT,
+    ClaudeTranscript,
+    TranscriptError,
+)
 
 
 def _jsonl(*records: dict[str, object]) -> str:
@@ -58,23 +61,6 @@ def test_rewound_branch_is_dropped_and_parallel_results_are_kept() -> None:
     assert isinstance(calls, AIMessage)
     assert [call["id"] for call in calls.tool_calls] == ["c1", "c2"]
     assert [message.content for message in session.messages[2:]] == ["one", "two", "done"]
-
-
-@pytest.mark.parametrize(
-    ("raw", "shown"),
-    [
-        ("<system-reminder>\nworktree\n</system-reminder>\n\nfix it", "fix it"),
-        ("<task-notification>\n<task-id>b1</task-id>\n</task-notification>", ""),
-        ('<agent-message from="a1">\nreport\n</agent-message>', ""),
-        (
-            "<command-message>model</command-message>\n<command-name>/model</command-name>\n"
-            "<command-args>opus</command-args>",
-            "/model opus",
-        ),
-    ],
-)
-def test_prompt_text_hides_what_claude_code_added(raw: str, shown: str) -> None:
-    assert prompt_text(raw) == shown
 
 
 def test_prompt_queued_mid_turn_waits_for_open_tool_calls_and_dangling_calls_get_a_result() -> None:
@@ -145,54 +131,3 @@ def test_chain_runs_through_records_that_carry_no_message() -> None:
 def test_input_with_no_transcript_records_is_rejected() -> None:
     with pytest.raises(TranscriptError):
         ClaudeTranscript.parse("{not json\nplain text\n")
-
-
-def test_title_skips_continuation_summaries_and_bare_commands() -> None:
-    clear = (
-        "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n"
-        "<command-args></command-args>"
-    )
-    session = ClaudeTranscript.parse(
-        _jsonl(
-            {
-                **_user("u1", None, "This session is being continued from a previous conversation"),
-                "isCompactSummary": True,
-            },
-            _user("u2", "u1", "This session is being continued from a previous conversation."),
-            _user("u3", "u2", clear),
-            _user("u4", "u3", "fix the flaky login test"),
-        )
-    )
-
-    assert session.title == "fix the flaky login test"
-    assert len(session.messages) == 4
-
-
-def test_title_falls_back_to_a_bare_command_when_nothing_else_was_typed() -> None:
-    session = ClaudeTranscript.parse(
-        _jsonl(
-            _user("u1", None, "<command-name>/review</command-name>\n<command-args></command-args>")
-        )
-    )
-
-    assert session.title == "/review"
-
-
-def test_title_keeps_an_opening_path_that_is_not_a_command() -> None:
-    session = ClaudeTranscript.parse(
-        _jsonl(_user("u1", None, "/workspace/src/auth.py"), _user("u2", "u1", "now its tests"))
-    )
-
-    assert session.title == "/workspace/src/auth.py"
-
-
-def test_title_keeps_an_opening_command_with_arguments() -> None:
-    model = (
-        "<command-name>/model</command-name>\n<command-message>model</command-message>\n"
-        "<command-args>opus</command-args>"
-    )
-    session = ClaudeTranscript.parse(
-        _jsonl(_user("u1", None, model), _user("u2", "u1", "Check the login tests"))
-    )
-
-    assert session.title == "/model opus"

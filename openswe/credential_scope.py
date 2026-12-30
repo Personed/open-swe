@@ -1,58 +1,130 @@
-"""Resolve personal integration access and PR authorship within saved thread scope.
-
-The rules live on ``RunAuth`` (``openswe.run_auth``); these names keep their callers.
-"""
+"""Resolve personal integration access and PR authorship within saved thread scope."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
-from openswe.routing.store import INTEGRATIONS as INTEGRATIONS
-from openswe.run_auth import RunAuth
+import langgraph_sdk
+
 from openswe.run_config import RunConfig
+from openswe.utils.json_types import thread_metadata
+from openswe.utils.thread_participants import PARTICIPANT_LOGINS_KEY, participant_logins
+
+
+class PrAuthorNotAParticipant(RuntimeError):
+    """A requested PR author has not posted in this thread."""
+
+    def __init__(self, login: str, participants: list[str]) -> None:
+        self.login = login
+        self.participants = participants
+        super().__init__(
+            f"{login} has not participated in this thread; "
+            f"its participants are {', '.join(participants) or 'none'}"
+        )
 
 
 async def _thread_scope(
     config: Mapping[str, Any] | None = None, *, thread_id: str | None = None
 ) -> tuple[RunConfig, dict[str, Any]]:
     cfg = RunConfig.from_config(config) if config is not None else RunConfig.from_runtime()
-    return cfg, await RunAuth.of(cfg, thread_id=thread_id).thread_scope()
+    thread_id = thread_id or cfg.thread_id
+    if not thread_id:
+        raise RuntimeError("Cannot resolve credential scope without a thread_id")
+    thread = await langgraph_sdk.get_client().threads.get(thread_id)
+    metadata = thread_metadata(thread)
+    visibility = metadata.get("visibility", "public")
+    if visibility not in ("public", "private"):
+        raise RuntimeError("Cannot resolve credentials for an unknown thread visibility")
+    owner_type = metadata.get("owner_type")
+    if owner_type not in (None, "user", "system"):
+        raise RuntimeError("Cannot resolve credentials for an unknown thread owner type")
+    if owner_type == "system" and visibility != "public":
+        raise RuntimeError("System threads cannot use private credentials")
+    return cfg, metadata
+
+
+def _requested_participant(requested: str | None, metadata: Mapping[str, Any]) -> str | None:
+    if not isinstance(requested, str) or not requested.strip():
+        return None
+    login = requested.strip()
+    participants = participant_logins(metadata.get(PARTICIPANT_LOGINS_KEY))
+    if login.lower() not in participants:
+        raise PrAuthorNotAParticipant(login, participants)
+    return login
 
 
 def private_owner_login(cfg: RunConfig, metadata: Mapping[str, Any]) -> str | None:
     """The run's actor when this is a private thread they own, else None."""
-    return RunAuth.of(cfg).private_owner(metadata)
+    if metadata.get("visibility", "public") == "public":
+        return None
+    owner = metadata.get("owner_login")
+    login = (cfg.github_login or "").strip()
+    if not isinstance(owner, str) or not login or owner.strip().lower() != login.lower():
+        return None
+    return login
+
+
+def _private_owner_login(cfg: RunConfig, metadata: Mapping[str, Any]) -> str:
+    owner = metadata.get("owner_login")
+    if not isinstance(owner, str) or not owner.strip():
+        raise RuntimeError("Private thread has no credential owner")
+    login = private_owner_login(cfg, metadata)
+    if login is None:
+        raise RuntimeError("Personal credentials require the private thread owner to start the run")
+    return login
 
 
 async def private_credential_login(
     config: Mapping[str, Any] | None = None, *, thread_id: str | None = None
 ) -> str | None:
     """Personal integrations require the saved private owner to start the run."""
-    return await RunAuth.from_config(config, thread_id=thread_id).private_credential_login()
+    cfg, metadata = await _thread_scope(config, thread_id=thread_id)
+    if metadata.get("visibility", "public") == "public":
+        return None
+    return _private_owner_login(cfg, metadata)
 
 
-@dataclass(frozen=True)
-class GitHubCredentialScope:
-    """GitHub acts as the verified private owner, or as the GitHub App."""
+async def pr_author_login(requested: str | None = None) -> str | None:
+    """The account a PR is opened as: a named participant, or the run requester.
 
-    login: str | None
-
-    @property
-    def kind(self) -> Literal["personal", "system"]:
-        return "personal" if self.login is not None else "system"
-
-    @classmethod
-    async def is_public_listening_channel(cls, config: Mapping[str, Any] | None = None) -> bool:
-        _, metadata = await _thread_scope(config)
-        return await RunAuth.is_public_listening_channel(metadata)
-
-    @classmethod
-    async def for_thread(
-        cls, config: Mapping[str, object] | None = None, *, thread_id: str | None = None
-    ) -> GitHubCredentialScope:
-        return cls(await private_credential_login(config, thread_id=thread_id))
-
-
-async def pr_author_login(*, for_creation: bool = False) -> str | None:
-    """Resolve the authorized author for this pull request."""
-    return await RunAuth.from_config().pr_author_login(for_creation=for_creation)
+    In a shared, user-owned thread any login that has posted in it is honored,
+    whoever or whatever started the run. Private threads stay pinned to their
+    owner and system threads to the App, so neither can borrow an account.
+    """
+    cfg, metadata = await _thread_scope()
+    owner = metadata.get("owner_login")
+    has_owner = isinstance(owner, str) and bool(owner.strip())
+    shared_user_thread = (
+        metadata.get("visibility", "public") != "private"
+        and metadata.get("owner_type") != "system"
+        and (has_owner or metadata.get("owner_type") == "user")
+    )
+    if shared_user_thread and (participant := _requested_participant(requested, metadata)):
+        return participant
+    if (
+        cfg.background_task_completion
+        and metadata.get("owner_type") != "system"
+        and (
+            metadata.get("visibility") == "private"
+            or metadata.get("owner_type") == "user"
+            or has_owner
+        )
+    ):
+        raise RuntimeError(
+            "Background completion cannot identify the PR requester; pass `author` naming a "
+            "thread participant"
+        )
+    if metadata.get("visibility", "public") == "private":
+        return _private_owner_login(cfg, metadata)
+    if metadata.get("owner_type") == "system":
+        return None
+    if has_owner:
+        login = (cfg.github_login or "").strip()
+        if not login:
+            raise RuntimeError(
+                "User-owned thread requires an authenticated requester or a named participant "
+                "for PR creation"
+            )
+        return login
+    if metadata.get("owner_type") == "user":
+        raise RuntimeError("User-owned thread has no GitHub owner for PR creation")
+    return None

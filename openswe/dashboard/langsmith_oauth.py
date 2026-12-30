@@ -1,340 +1,327 @@
-"""A person's LangSmith access, for any feature that calls LangSmith as them.
+"""A person's own LangSmith connection (Sign in with LangSmith), for any feature that
+calls LangSmith as them. ``langsmith_access_token`` is the entry point for callers.
 
-LangSmith is the only sign-in, so its login grant (``openswe.dashboard.langsmith_login``)
-is the credential; ``langsmith_access_token`` is the entry point for callers.
+LangSmith is an OAuth 2.1 authorization server. Open SWE uses a confidential client,
+with PKCE, registered in the LangSmith organization (self-registered clients can only reach
+LangSmith's MCP resource, not its API), keeps each person's tokens encrypted in the
+``user_oauth_credential`` table and refreshes them on demand.
 """
 
-import asyncio
 import logging
-from typing import TYPE_CHECKING, Final, Self
-from uuid import UUID
+import secrets
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode, urlparse
 
-from fastapi import HTTPException
-from runtime_api.agent_access_tokens import (
-    ActingFor,
-    AgentAccessToken,
-    AgentAccessTokenRefused,
-    AgentAuthUnavailable,
-    NotAMember,
-)
-from runtime_api.loop import GatewayCredential, GatewayPerson
-from runtime_api.models import gateway_api_key
+import httpx2
 
-from openswe.agent_api.connections import SENDER_USER_KEY
 from openswe.config import ENV
-from openswe.dashboard.login_lost import login_lost
-from openswe.trace_metadata import MODEL_KEY_FIELD, ROBIN_MODEL_KEY
-from openswe.users.models import User
-
-if TYPE_CHECKING:
-    from langchain_core.runnables import RunnableConfig
-    from runtime_api.gateway_auth import GatewayBearer
-
+from openswe.dashboard.oauth import pkce_s256_challenge
+from openswe.dashboard.oauth_credentials import (
+    OAuthProvider,
+    delete_credential,
+    load_credential,
+    save_credential,
+)
+from openswe.dashboard.oauth_refresh import refresh_guard
+from openswe.database import postgres
+from openswe.encryption import decrypt_token, encrypt_token
+from openswe.store import now_iso
+from openswe.users.records import UnknownUser, UserRecords
 
 logger = logging.getLogger(__name__)
 
-#: Run metadata naming the Robin user a run's spend is billed to (``trace_metadata``).
-BILLED_USER_KEY: Final = "billed_robin_user_id"
-
-#: Waits before asking LangSmith again after a temporary failure to read a login's token.
-OAUTH_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0)
+LANGSMITH_KEY: OAuthProvider = "langsmith"
+LANGSMITH_STATE_COOKIE_NAME = "osw_langsmith_oauth_state"
+LANGSMITH_OAUTH_FLOWS = UserRecords("langsmith_oauth_flow")
+_METADATA_PATH = "/.well-known/oauth-authorization-server"
+_HTTP_TIMEOUT = httpx2.Timeout(15.0, connect=5.0)
+_EXPIRY_SKEW = timedelta(minutes=2)
 
 
 class LangSmithOAuthError(Exception):
-    def __init__(self, status_code: int, detail: str) -> None:
+    def __init__(self, status_code: int, detail: str, *, error_code: str | None = None) -> None:
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+        self.error_code = error_code
 
 
 def langsmith_issuer() -> str:
     return ENV.LANGSMITH_CONNECTION_URL.get().rstrip("/")
 
 
+def _same_origin(url: str) -> str:
+    issuer = urlparse(langsmith_issuer())
+    parsed = urlparse(url)
+    if (parsed.scheme, parsed.netloc) != (issuer.scheme, issuer.netloc):
+        raise LangSmithOAuthError(502, "LangSmith OAuth metadata points at another origin")
+    return url
+
+
+def _error(response: httpx2.Response, fallback: str) -> LangSmithOAuthError:
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and isinstance(data.get("error"), str):
+        description = data.get("error_description")
+        detail = description if isinstance(description, str) else data["error"]
+        return LangSmithOAuthError(
+            response.status_code, f"{fallback}: {detail}", error_code=data["error"]
+        )
+    return LangSmithOAuthError(response.status_code, fallback)
+
+
+async def _post(
+    url: str,
+    *,
+    fallback: str,
+    json: dict[str, object] | None = None,
+    data: dict[str, str] | None = None,
+) -> dict[str, object]:
+    try:
+        async with httpx2.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
+            response = await client.post(
+                url, headers={"Accept": "application/json"}, json=json, data=data
+            )
+    except httpx2.RequestError as exc:
+        raise LangSmithOAuthError(503, f"{fallback}: network error") from exc
+    if not response.is_success:
+        raise _error(response, fallback)
+    data = response.json()
+    if not isinstance(data, dict):
+        raise LangSmithOAuthError(502, f"{fallback}: invalid response")
+    return data
+
+
+async def _metadata() -> dict[str, str]:
+    try:
+        async with httpx2.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
+            response = await client.get(langsmith_issuer() + _METADATA_PATH)
+    except httpx2.RequestError as exc:
+        raise LangSmithOAuthError(503, "LangSmith OAuth discovery failed") from exc
+    if not response.is_success:
+        raise _error(response, "LangSmith OAuth discovery failed")
+    data = response.json()
+    endpoints: dict[str, str] = {}
+    for key in ("authorization_endpoint", "token_endpoint"):
+        value = data.get(key) if isinstance(data, dict) else None
+        if not isinstance(value, str) or not value:
+            raise LangSmithOAuthError(502, f"LangSmith OAuth discovery missing {key}")
+        endpoints[key] = _same_origin(value)
+    return endpoints
+
+
 def langsmith_oauth_configured() -> bool:
-    """Whether the LangSmith OAuth client credentials are set."""
-    return ENV.LANGSMITH_OAUTH_CLIENT_ID.is_set() and ENV.LANGSMITH_OAUTH_CLIENT_SECRET.is_set()
+    """Credentials live in PostgreSQL, so the connection needs it alongside the client."""
+    return (
+        ENV.LANGSMITH_OAUTH_CLIENT_ID.is_set()
+        and ENV.LANGSMITH_OAUTH_CLIENT_SECRET.is_set()
+        and postgres.configured()
+    )
+
+
+def _client_id() -> str:
+    """An org-registered client: LangSmith limits self-registered (DCR) ones to its MCP resource."""
+    client_id = ENV.LANGSMITH_OAUTH_CLIENT_ID.optional()
+    if not client_id or not langsmith_oauth_configured():
+        raise LangSmithOAuthError(503, "Sign in with LangSmith is not configured")
+    return client_id
+
+
+def _client_secret() -> str:
+    """Confidential client: a leaked code or refresh token is useless without this secret."""
+    secret = ENV.LANGSMITH_OAUTH_CLIENT_SECRET.optional()
+    if not secret:
+        raise LangSmithOAuthError(503, "Sign in with LangSmith is not configured")
+    return secret
+
+
+async def start_langsmith_oauth(
+    login: str, nonce_hash: str, *, redirect_uri: str, state: str
+) -> str:
+    """Store a pending flow and return LangSmith's authorize URL."""
+    endpoints = await _metadata()
+    client_id = _client_id()
+    verifier = secrets.token_urlsafe(32)
+    await LANGSMITH_OAUTH_FLOWS.put(
+        login,
+        {
+            "encrypted_code_verifier": encrypt_token(verifier),
+            "client_id": client_id,
+            "token_endpoint": endpoints["token_endpoint"],
+            "redirect_uri": redirect_uri,
+            "created_at": now_iso(),
+        },
+        nonce_hash,
+    )
+    params = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "state": state,
+        "code_challenge": pkce_s256_challenge(verifier),
+        "code_challenge_method": "S256",
+        "scope": "openid email offline_access",
+        "resource": langsmith_issuer(),
+    }
+    return f"{endpoints['authorization_endpoint']}?{urlencode(params)}"
+
+
+def _expires_at(data: dict[str, object]) -> datetime | None:
+    seconds = data.get("expires_in")
+    if not isinstance(seconds, int | float) or seconds <= 0:
+        return None
+    return datetime.now(UTC) + timedelta(seconds=int(seconds))
+
+
+async def _email(access_token: str) -> str | None:
+    """The connected account's email, for display; a failed lookup does not block connecting."""
+    try:
+        async with httpx2.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
+            response = await client.get(
+                langsmith_issuer() + "/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+        data = response.json() if response.is_success else None
+    except httpx2.RequestError, ValueError:
+        logger.warning("LangSmith userinfo lookup failed", exc_info=True)
+        return None
+    email = data.get("email") if isinstance(data, dict) else None
+    return email if isinstance(email, str) else None
+
+
+async def _save_tokens(
+    login: str,
+    data: dict[str, object],
+    *,
+    client_id: str,
+    token_endpoint: str,
+    new_grant: bool = False,
+) -> None:
+    access_token = data.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        raise LangSmithOAuthError(502, "LangSmith OAuth returned no access token")
+    refresh_token = data.get("refresh_token")
+    previous = None if new_grant else await load_credential(LANGSMITH_KEY, login)
+    # A new sign-in may be a different LangSmith account; a refresh keeps the same one.
+    email = (previous.account_email if previous else None) or await _email(access_token)
+    try:
+        await save_credential(
+            LANGSMITH_KEY,
+            login,
+            encrypted_access_token=encrypt_token(access_token),
+            encrypted_refresh_token=(
+                encrypt_token(refresh_token)
+                if isinstance(refresh_token, str) and refresh_token
+                else previous.encrypted_refresh_token
+                if previous
+                else None
+            ),
+            access_token_expires_at=_expires_at(data),
+            client_id=client_id,
+            token_endpoint=token_endpoint,
+            account_email=email,
+        )
+    except UnknownUser:
+        raise LangSmithOAuthError(400, "Sign in to Open SWE again, then reconnect") from None
+
+
+async def complete_langsmith_oauth(login: str, nonce_hash: str, code: str) -> None:
+    flow = await LANGSMITH_OAUTH_FLOWS.pop(login, nonce_hash)
+    if not isinstance(flow, dict):
+        raise LangSmithOAuthError(400, "oauth flow expired — please retry")
+    verifier = decrypt_token(flow.get("encrypted_code_verifier", ""))
+    if not verifier:
+        raise LangSmithOAuthError(400, "stored LangSmith OAuth flow is incomplete")
+    token_endpoint = _same_origin(str(flow["token_endpoint"]))
+    data = await _post(
+        token_endpoint,
+        fallback="LangSmith OAuth token exchange failed",
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": flow["client_id"],
+            "client_secret": _client_secret(),
+            "redirect_uri": flow["redirect_uri"],
+            "code_verifier": verifier,
+            "resource": langsmith_issuer(),
+        },
+    )
+    await _save_tokens(
+        login,
+        data,
+        client_id=str(flow["client_id"]),
+        token_endpoint=token_endpoint,
+        new_grant=True,
+    )
+
+
+async def langsmith_status(login: str) -> dict[str, object]:
+    available = langsmith_oauth_configured()
+    credential = await load_credential(LANGSMITH_KEY, login) if available else None
+    return {
+        "available": available,
+        "connected": credential is not None,
+        "email": credential.account_email if credential else None,
+        "updated_at": (
+            credential.updated_at.isoformat() if credential and credential.updated_at else None
+        ),
+    }
+
+
+async def disconnect_langsmith(login: str) -> None:
+    await delete_credential(LANGSMITH_KEY, login)
+
+
+def _expired(expires_at: datetime | None) -> bool:
+    return expires_at is not None and datetime.now(UTC) + _EXPIRY_SKEW >= expires_at
 
 
 async def langsmith_access_token(login: str) -> str | None:
-    """The person's current LangSmith login token, refreshed when near expiry.
-
-    ``None`` when they must sign in with LangSmith again; a temporary failure raises
-    :class:`LangSmithOAuthError`.
-    """
+    """The user's current LangSmith access token, refreshed when near expiry; None if unlinked."""
     if not langsmith_oauth_configured():
         return None
-    from openswe.dashboard.langsmith_login import LangSmithLogin
-
-    try:
-        return await LangSmithLogin().access_token(login)
-    except HTTPException as exc:
-        if exc.status_code in {401, 403}:
+    credential = await load_credential(LANGSMITH_KEY, login)
+    if credential is None:
+        return None
+    if not _expired(credential.access_token_expires_at):
+        return decrypt_token(credential.encrypted_access_token) or None
+    async with refresh_guard(LANGSMITH_KEY, login):
+        credential = await load_credential(LANGSMITH_KEY, login)
+        if credential is None:
             return None
-        raise LangSmithOAuthError(exc.status_code, str(exc.detail)) from exc
-
-
-class LangSmithSignInRequired(RuntimeError):
-    """A run would call models as a person whose LangSmith login can no longer be used."""
-
-
-class LangSmithModelAccess:
-    """Whose LangSmith credential a run's model calls carry through the LLM gateway.
-
-    A run a person started with their own message (``SENDER_USER_KEY``: from the
-    dashboard, or as a channel's verified sender) calls models as them, on their LangSmith
-    login, so the usage lands on the workspace they signed in to and under its spend
-    limits; once that login is gone, it asks them to sign in again.
-
-    A run billed to a person it didn't hear from (``billed_robin_user_id`` with the
-    ``user`` bucket: their automation, a wakeup or worker of work they started) calls
-    models on their login too, so its spend lands on the same budget the trace already
-    charges it to. A login that has lapsed doesn't fall back to
-    the deployment's key: the run stops and asks that person to sign in again. The backend
-    works the billed person out for every run and never takes it from a caller
-    (``TURN_ATTRIBUTION_FIELDS``), and the run's token signs it.
-
-    LangSmith failing to hand over a login's token stops the run too, after a couple of
-    tries, rather than spending the deployment's key in that person's place.
-
-    With ``ROBIN_AGENT_ACCESS_TOKENS`` on, the run names the person instead of carrying
-    their login: the runtime mints an agent access token naming their LangSmith user in
-    Robin's workspace with its own key, through the automation that started the run when
-    one did. The backend first mints one itself, so a person Agent Auth won't name (no
-    longer a member) is told before any call, as for a lapsed login.
-
-    Pull request reviews and walkthroughs are billed to the PR author for attribution but
-    count as shared spend (``MODEL_KEY_FIELD``), so they use the deployment's own key even
-    when the author requested one themselves, as does any other run (a system thread, a channel's own run, a billed person who never
-    signed in with LangSmith).
-    """
-
-    SIGN_IN_AGAIN = (
-        "Robin calls models as you, through your LangSmith login, and that login has "
-        "expired or was revoked. Sign in to Robin again, then retry."
-    )
-
-    BILLED_SIGN_IN_AGAIN = (
-        "Robin bills this run to {person}'s LangSmith login, and that login has expired or "
-        "was revoked. They need to sign in to Robin again, then retry."
-    )
-
-    LANGSMITH_UNREACHABLE = (
-        "Robin couldn't get {person} LangSmith login from LangSmith just now, so it "
-        "stopped rather than call models on another account. Retry in a few minutes."
-    )
-
-    NOT_A_MEMBER = (
-        "Robin calls models as {person} LangSmith account, which is no longer a member of "
-        "Robin's LangSmith workspace. Ask a workspace admin to add it back, then retry."
-    )
-
-    NOT_AVAILABLE = (
-        "LangSmith won't let Robin call models as {person} LangSmith account right now, so "
-        "it stopped rather than call models on another account. Ask whoever runs Robin to "
-        "check its LangSmith workspace setup."
-    )
-
-    def __init__(
-        self, user_id: UUID | None, *, sent: bool = True, cron_id: str | None = None
-    ) -> None:
-        self.user_id = user_id
-        # Whether the person sent the run's message, so it's theirs to sign in again.
-        self.sent = sent
-        # The automation that started a run nobody sent, named in its agent access token.
-        self.cron_id = cron_id
-
-    @classmethod
-    def for_run(cls, config: RunnableConfig) -> Self:
-        from openswe.dashboard.agent_access_tokens import PERSON_TOKENS
-
-        metadata = config.get("metadata") or {}
-        if not langsmith_oauth_configured() and not PERSON_TOKENS.enabled():
-            return cls(None)
-        if metadata.get(MODEL_KEY_FIELD) == ROBIN_MODEL_KEY:
-            return cls(None)
-        sender = metadata.get(SENDER_USER_KEY)
-        if isinstance(sender, str) and sender:
-            return cls(User.key_id(f"user:{sender}"))
-        billed = metadata.get(BILLED_USER_KEY)
-        if metadata.get("billing_bucket") == "user" and isinstance(billed, str) and billed:
-            return cls(User.key_id(f"user:{billed}"), sent=False, cron_id=cls._automation(config))
-        return cls(None)
-
-    @staticmethod
-    def _automation(config: RunnableConfig) -> str | None:
-        """The automation that started the run, as Agent Auth takes a cron's ID (a UUID)."""
-        configurable = config.get("configurable") or {}
-        metadata = config.get("metadata") or {}
-        schedule = configurable.get("schedule_id") or metadata.get("schedule_id")
-        if not isinstance(schedule, str):
+        if not _expired(credential.access_token_expires_at):
+            return decrypt_token(credential.encrypted_access_token) or None
+        refresh_token = decrypt_token(credential.encrypted_refresh_token or "")
+        if not refresh_token:
+            await delete_credential(LANGSMITH_KEY, login)
+            logger.info("LangSmith token expired without a refresh token", extra={"login": login})
             return None
+        token_endpoint = _same_origin(credential.token_endpoint)
         try:
-            return str(UUID(schedule))
-        except ValueError:
+            data = await _post(
+                token_endpoint,
+                fallback="LangSmith OAuth token refresh failed",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": credential.client_id,
+                    "client_secret": _client_secret(),
+                    "resource": langsmith_issuer(),
+                },
+            )
+        except LangSmithOAuthError as exc:
+            if exc.error_code != "invalid_grant":
+                raise
+            # The connect callback does not take the guard; keep a grant it wrote meanwhile.
+            latest = await load_credential(LANGSMITH_KEY, login)
+            if latest and latest.encrypted_refresh_token != credential.encrypted_refresh_token:
+                return decrypt_token(latest.encrypted_access_token) or None
+            await delete_credential(LANGSMITH_KEY, login)
+            logger.info("LangSmith grant revoked; user must reconnect", extra={"login": login})
             return None
-
-    async def credential(self) -> GatewayCredential:
-        """What the run authenticates to the gateway with."""
-        from openswe.dashboard.agent_access_tokens import PERSON_TOKENS
-
-        if self.user_id is None:
-            return GatewayCredential()
-        if PERSON_TOKENS.enabled():
-            return await self._naming()
-        try:
-            token = await self._access_token()
-        except LangSmithOAuthError:
-            logger.warning(
-                "LangSmith could not hand over a run's login token",
-                extra={"robin_user_id": str(self.user_id)},
-                exc_info=True,
-            )
-            person = "your" if self.sent else f"{await self._name()}'s"
-            return GatewayCredential(unavailable=self.LANGSMITH_UNREACHABLE.format(person=person))
-        if token is not None:
-            return GatewayCredential(token=token)
-        if self.sent:
-            return GatewayCredential(unavailable=self.SIGN_IN_AGAIN)
-        person = await self._person()
-        if person is not None and not any(i.provider == "langsmith" for i in person.identities):
-            # Never signed in with LangSmith, like a pull request author who isn't a Robin
-            # user: there is no login of theirs to bill.
-            logger.info(
-                "A run's billed person never signed in with LangSmith",
-                extra={"billed_robin_user_id": str(self.user_id)},
-            )
-            return GatewayCredential()
-        logger.warning(
-            "A run's billed person has no usable LangSmith login",
-            extra={"billed_robin_user_id": str(self.user_id)},
+        await _save_tokens(
+            login, data, client_id=credential.client_id, token_endpoint=token_endpoint
         )
-        # Their review or automation stops where they won't see it; tell them directly.
-        await login_lost(self.user_id)
-        return GatewayCredential(
-            unavailable=self.BILLED_SIGN_IN_AGAIN.format(person=self._named_person(person))
-        )
-
-    async def _naming(self) -> GatewayCredential:
-        """The person the runtime names in its own token, once Agent Auth has minted one
-        naming them here: the same membership check the runtime's mint makes."""
-        from openswe.dashboard.agent_access_tokens import PERSON_TOKENS
-
-        assert self.user_id is not None
-        log = {"robin_user_id": str(self.user_id)}
-        person = None
-        try:
-            person = await User.get(self.user_id)
-            if person is None:
-                logger.warning("Could not find a run's billed person", extra=log)
-                return GatewayCredential(
-                    unavailable=self.LANGSMITH_UNREACHABLE.format(person=self._whose(None))
-                )
-            acting_for = await PERSON_TOKENS.acting_for(person, cron_id=self.cron_id)
-            if acting_for is None:
-                if self.sent:
-                    return GatewayCredential(unavailable=self.SIGN_IN_AGAIN)
-                logger.info("A run's billed person never signed in with LangSmith", extra=log)
-                return GatewayCredential()
-            await self._agent_access_token(acting_for)
-        except NotAMember:
-            logger.info("A run's person is not a member of Robin's workspace", extra=log)
-            return GatewayCredential(
-                unavailable=self.NOT_A_MEMBER.format(person=self._whose(person))
-            )
-        except AgentAccessTokenRefused as exc:
-            logger.error(
-                "Agent Auth refused to name a run's person",
-                extra={**log, "ls_error": exc.ls_error, "status_code": exc.status},
-            )
-            return GatewayCredential(
-                unavailable=self.NOT_AVAILABLE.format(person=self._whose(person))
-            )
-        except AgentAuthUnavailable as exc:
-            logger.warning(
-                "Agent Auth could not name a run's person",
-                extra={**log, "reason": exc.reason, "status_code": exc.status},
-            )
-            return GatewayCredential(
-                unavailable=self.LANGSMITH_UNREACHABLE.format(person=self._whose(person))
-            )
-        except Exception:
-            logger.exception("Could not resolve a run's personal gateway credential", extra=log)
-            return GatewayCredential(
-                unavailable=self.LANGSMITH_UNREACHABLE.format(person=self._whose(person))
-            )
-        return GatewayCredential(
-            person=GatewayPerson(
-                ls_user_id=acting_for.ls_user_id,
-                workspace_id=acting_for.workspace_id,
-                cron_id=acting_for.cron_id,
-            )
-        )
-
-    @staticmethod
-    async def _agent_access_token(acting_for: ActingFor) -> str:
-        """A gateway token naming ``acting_for``, minted with this deployment's key, asked
-        again after a temporary failure."""
-        from openswe.dashboard.agent_access_tokens import PERSON_TOKENS
-
-        for delay in (*OAUTH_RETRY_DELAYS, None):
-            try:
-                return await PERSON_TOKENS.client().token(
-                    PERSON_TOKENS.gateway_audience(), acting_for
-                )
-            except AgentAuthUnavailable:
-                if delay is None:
-                    raise
-                await asyncio.sleep(delay)
-        raise AssertionError("unreachable")
-
-    def _whose(self, person: User | None) -> str:
-        return "your" if self.sent else f"{self._named_person(person)}'s"
-
-    async def _access_token(self) -> str | None:
-        for delay in (*OAUTH_RETRY_DELAYS, None):
-            try:
-                return await langsmith_access_token(f"user:{self.user_id}")
-            except LangSmithOAuthError:
-                if delay is None:
-                    raise
-                await asyncio.sleep(delay)
-        raise AssertionError("unreachable")
-
-    async def _person(self) -> User | None:
-        assert self.user_id is not None
-        try:
-            return await User.get(self.user_id)
-        except Exception:
-            logger.warning("Could not read a run's billed person", exc_info=True)
-            return None
-
-    @staticmethod
-    def _named_person(person: User | None) -> str:
-        name = (person.github_login or person.email) if person is not None else None
-        return name or "the person it's billed to"
-
-    async def _name(self) -> str:
-        return self._named_person(await self._person())
-
-    async def token(self) -> str | AgentAccessToken:
-        """The credential for one gateway request the backend itself makes for the run."""
-        if ENV.LANGSMITH_LANGGRAPH_API_VARIANT.get() == "local_dev":
-            if key := ENV.LANGSMITH_GATEWAY_API_KEY.optional():
-                return key
-        credential = await self.credential()
-        if credential.unavailable is not None:
-            raise LangSmithSignInRequired(credential.unavailable)
-        if credential.person is not None:
-            return AgentAccessToken(await self._agent_access_token(credential.person.acting_for()))
-        if credential.token is not None:
-            return credential.token
-        key = gateway_api_key()
-        if key is None:
-            raise RuntimeError("No LANGSMITH_GATEWAY_API_KEY or LANGSMITH_API_KEY is set")
-        return key
-
-    def bearer(self) -> GatewayBearer:
-        from runtime_api.gateway_auth import GatewayBearer
-
-        return GatewayBearer(self.token)
+        return str(data["access_token"])

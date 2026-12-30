@@ -7,13 +7,7 @@ import pytest
 from sqlalchemy import text
 
 from openswe.analytics import directory, emitter, identity, ingestion
-from openswe.analytics.events import (
-    EntryPoint,
-    EventName,
-    RunCanceledPayload,
-    RunFailedPayload,
-)
-from openswe.routing.channel_rules import KICKOFF_SOURCE
+from openswe.analytics.events import EventName, RunCanceledPayload, RunFailedPayload
 from tests.analytics.helpers import DAY, event
 
 
@@ -133,24 +127,15 @@ async def test_findings_keep_first_milestones_and_latest_observation(analytics_d
 @pytest.mark.parametrize(
     ("name", "payload"),
     [
-        (
-            EventName.RUN_FAILED,
-            RunFailedPayload(failure_class="error", total_tokens=9, cache_read_tokens=4),
-        ),
-        (
-            EventName.RUN_CANCELED,
-            RunCanceledPayload(cancellation_source="user", total_tokens=9, cache_read_tokens=4),
-        ),
+        (EventName.RUN_FAILED, RunFailedPayload(failure_class="error", total_tokens=9)),
+        (EventName.RUN_CANCELED, RunCanceledPayload(cancellation_source="user", total_tokens=9)),
     ],
 )
 async def test_unsuccessful_invocations_preserve_token_accounting(analytics_db, name, payload):
     workspace, transaction = analytics_db
     await ingestion.ingest(event(workspace, name, payload, run_id=uuid4()))
     async with transaction() as conn:
-        run = (await conn.execute(text("SELECT * FROM run_projection"))).mappings().one()
-        assert run["total_tokens"] == 9
-        assert run["cache_read_tokens"] == 4
-        assert run["cache_creation_tokens"] is None
+        assert await conn.scalar(text("SELECT total_tokens FROM run_projection")) == 9
 
 
 async def test_observation_lifecycle_counts_state_changes_and_survives_retention(analytics_db):
@@ -260,23 +245,3 @@ async def test_reused_login_never_merges_durable_identities(analytics_db):
         assert rows[owner]["github_login"] is None
         assert rows[owner]["identity_kind"] == "immutable"
         assert rows[successor]["identity_kind"] == "immutable"
-
-
-@pytest.mark.parametrize(
-    ("source", "expected"),
-    [
-        ("github", EntryPoint.GITHUB),
-        ("github_push", EntryPoint.GITHUB),
-        ("GitHub_Review_Reply", EntryPoint.GITHUB),
-        ("web", EntryPoint.DASHBOARD),
-        ("incidents_agent", EntryPoint.SLACK),
-        ("review_chat", EntryPoint.UNKNOWN),
-        (None, EntryPoint.UNKNOWN),
-    ],
-)
-def test_entry_point_maps_run_sources(source, expected):
-    assert emitter.entry_point(source) == expected
-
-
-def test_incident_kickoff_source_has_an_entry_point():
-    assert emitter.entry_point(KICKOFF_SOURCE) == EntryPoint.SLACK

@@ -14,14 +14,7 @@ import httpx2
 import pytest
 from fastapi import HTTPException
 
-from openswe.github.http import GitHubClient
-from openswe.github.pull_request_diff import (
-    build_compare_diff_files,
-    build_pr_diff_files,
-    fetch_file_versions,
-    pull_request_patches,
-    resolve_merge_base,
-)
+from openswe.github.pull_request_diff import build_pr_diff_files, fetch_file_versions
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
 
@@ -121,7 +114,7 @@ async def test_before_is_the_merge_base_so_the_diff_matches_git(
     github = _GitBackedGitHub(repo, base_tip, head)
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(github)) as client:
-        diff = await build_pr_diff_files(GitHubClient(client).repo("acme", "app").pull_request(7))
+        diff = await build_pr_diff_files(client, "acme/app", 7)
 
     [file] = diff["files"]
     assert diff["base_sha"] == merge_base
@@ -134,37 +127,13 @@ async def test_before_is_the_merge_base_so_the_diff_matches_git(
     )
 
 
-async def test_patches_name_the_base_tip_and_contents_read_its_merge_base(
-    forked_repo: tuple[Path, str, str, str],
-) -> None:
-    repo, merge_base, base_tip, head = forked_repo
-    github = _GitBackedGitHub(repo, base_tip, head)
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(github)) as client:
-        repository = GitHubClient(client).repo("acme", "app")
-        diff = await pull_request_patches(repository.pull_request(7))
-        contents = await fetch_file_versions(
-            repository,
-            "config.py",
-            "config.py",
-            await resolve_merge_base(repository, diff["base_sha"], diff["head_sha"]),
-            diff["head_sha"],
-        )
-
-    assert diff["base_sha"] == base_tip
-    assert contents["originalContent"] == _git(repo, "show", f"{merge_base}:config.py")
-
-
-async def test_every_page_of_a_large_pr_is_loaded_even_past_a_stale_count() -> None:
-    names = [f"src/file_{index:03}.py" for index in range(250)]
+async def test_every_page_of_a_large_pr_is_loaded() -> None:
+    names = [f"src/file_{index:03}.py" for index in range(150)]
 
     def github(request: httpx2.Request) -> httpx2.Response:
         path = request.url.path
         if path.endswith("/pulls/7"):
-            return httpx2.Response(
-                200,
-                json={"base": {"sha": "b" * 40}, "head": {"sha": "a" * 40}, "changed_files": 150},
-            )
+            return httpx2.Response(200, json={"base": {"sha": "b"}, "head": {"sha": "h"}})
         if path.endswith("/pulls/7/files"):
             page = int(request.url.params.get("page", "1"))
             size = int(request.url.params["per_page"])
@@ -175,46 +144,16 @@ async def test_every_page_of_a_large_pr_is_loaded_even_past_a_stale_count() -> N
                     {"filename": name, "status": "added", "additions": 1, "deletions": 0}
                     for name in batch
                 ],
-                headers={"Link": f'<https://api.github.com{path}?page={page + 1}>; rel="next"'}
-                if page * size < len(names)
-                else {},
             )
         if "/compare/" in path:
-            return httpx2.Response(200, json={"merge_base_commit": {"sha": "b" * 40}})
+            return httpx2.Response(200, json={"merge_base_commit": {"sha": "b"}})
         return httpx2.Response(200, content=b"x = 1\n")
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(github)) as client:
-        diff = await build_pr_diff_files(GitHubClient(client).repo("acme", "app").pull_request(7))
+        diff = await build_pr_diff_files(client, "acme/app", 7)
 
     assert [file["path"] for file in diff["files"]] == names
     assert diff["truncated"] is False
-
-
-@pytest.mark.parametrize("file_count,truncated", [(299, False), (300, True)])
-async def test_compare_at_github_file_cap_is_potentially_truncated(
-    file_count: int, truncated: bool
-) -> None:
-    def github(request: httpx2.Request) -> httpx2.Response:
-        if "/compare/" in request.url.path:
-            return httpx2.Response(
-                200,
-                json={
-                    "merge_base_commit": {"sha": "b" * 40},
-                    "files": [
-                        {"filename": f"src/file_{index}.py", "status": "added", "additions": 1}
-                        for index in range(file_count)
-                    ],
-                },
-            )
-        return httpx2.Response(200, content=b"x = 1\n")
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(github)) as client:
-        diff = await build_compare_diff_files(
-            GitHubClient(client).repo("acme", "app"), "main", "feature"
-        )
-
-    assert len(diff["files"]) == file_count
-    assert diff["truncated"] is truncated
 
 
 @pytest.mark.asyncio
@@ -226,9 +165,7 @@ async def test_hydration_rejects_traversal_before_network(malicious: str) -> Non
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         for path, original in [(malicious, "safe.py"), ("safe.py", malicious)]:
             with pytest.raises(HTTPException) as exc:
-                await fetch_file_versions(
-                    GitHubClient(client).repo("acme", "app"), path, original, "a" * 40, "b" * 40
-                )
+                await fetch_file_versions(client, "acme/app", path, original, "a" * 40, "b" * 40)
             assert exc.value.status_code == 400
 
 
@@ -237,10 +174,10 @@ async def test_hydration_reads_snapshot_and_keeps_unavailable_blob_null() -> Non
     def handler(request: httpx2.Request) -> httpx2.Response:
         ref = request.url.params["ref"]
         assert ref in ("a" * 40, "b" * 40)
-        return httpx2.Response(200, text="before") if ref == "a" * 40 else httpx2.Response(500)
+        return httpx2.Response(200, text="before") if ref == "a" * 40 else httpx2.Response(503)
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         contents = await fetch_file_versions(
-            GitHubClient(client).repo("acme", "app"), "safe.py", "safe.py", "a" * 40, "b" * 40
+            client, "acme/app", "safe.py", "safe.py", "a" * 40, "b" * 40
         )
     assert contents == {"originalContent": "before", "modifiedContent": None}

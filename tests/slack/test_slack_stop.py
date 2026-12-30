@@ -1,19 +1,21 @@
 import builtins
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 
-from openswe.slack import client as slack_client
-from openswe.slack import http as slack_http
 from openswe.slack import stop as slack_stop
-from openswe.slack import thinking
-from openswe.slack import webhook as slack_service
-from openswe.slack.records import bind_slack_thread_id
-from openswe.threads import handlers
-from openswe.users.models import User, UserIdentity
+from openswe.slack.stop import process_slack_stop_reaction
 
-pytestmark = pytest.mark.usefixtures("registry_db")
+
+class FakeStore:
+    def __init__(self) -> None:
+        self.items: dict[tuple[tuple[str, ...], str], dict[str, Any]] = {}
+
+    async def get_item(self, namespace: tuple[str, ...], key: str) -> dict[str, Any] | None:
+        return self.items.get((namespace, key))
+
+    async def put_item(self, namespace: tuple[str, ...], key: str, value: dict[str, Any]) -> None:
+        self.items[(namespace, key)] = {"value": value}
 
 
 class FakeThreads:
@@ -34,13 +36,13 @@ class FakeThreads:
 
 class FakeRuns:
     def __init__(self) -> None:
-        self.by_status: dict[str, list[dict[str, object]]] = {"pending": [], "running": []}
+        self.by_status: dict[str, list[dict[str, str]]] = {"pending": [], "running": []}
         self.cancelled: list[dict[str, Any]] = []
         self.fail_cancel = False
 
     async def list(
         self, thread_id: str, *, status: str, limit: int, offset: int
-    ) -> list[dict[str, object]]:
+    ) -> list[dict[str, str]]:
         del thread_id
         return self.by_status[status][offset : offset + limit]
 
@@ -54,14 +56,27 @@ class FakeRuns:
 
 class FakeClient:
     def __init__(self) -> None:
+        self.store = FakeStore()
         self.threads = FakeThreads()
         self.runs = FakeRuns()
         self.cleared_queues: list[str] = []
+        self.fail_clear = False
 
 
-async def _add_thread(client: FakeClient, thread_ts: str = "1.000") -> str:
+def _event(message_ts: str, *, user_id: str = "UOTHER") -> dict[str, Any]:
+    return {
+        "type": "reaction_added",
+        "reaction": "x",
+        "user": user_id,
+        "item": {"type": "message", "channel": "C123", "ts": message_ts},
+    }
+
+
+def _add_thread(client: FakeClient, thread_ts: str = "1.000") -> str:
     thread_id = f"thread-{thread_ts}"
-    await bind_slack_thread_id("C123", thread_ts, thread_id)
+    client.store.items[(("slack_thread_map", "C123"), thread_ts)] = {
+        "value": {"thread_id": thread_id, "channel_id": "C123", "thread_ts": thread_ts}
+    }
     client.threads.values[thread_id] = {
         "thread_id": thread_id,
         "metadata": {
@@ -83,122 +98,155 @@ async def _add_thread(client: FakeClient, thread_ts: str = "1.000") -> str:
     return thread_id
 
 
-def _patch_handler(monkeypatch: pytest.MonkeyPatch, client: FakeClient) -> None:
-    monkeypatch.setattr(slack_stop, "get_client", lambda: client)
-    monkeypatch.setattr(slack_stop, "claim_slack_event", AsyncMock(return_value=True))
+def _map_reply(client: FakeClient, message_ts: str, thread_ts: str = "1.000") -> None:
+    client.store.items[(("slack_run_map", "C123"), f"message:{message_ts}")] = {
+        "value": {"run_id": "run-old", "thread_ts": thread_ts}
+    }
 
 
-def _patch_native_stop(monkeypatch: pytest.MonkeyPatch, client: FakeClient) -> AsyncMock:
-    _patch_handler(monkeypatch, client)
-    user = User(identities=[UserIdentity(provider="github", external_id="123", login="owner")])
-    monkeypatch.setattr(User, "for_identity", AsyncMock(return_value=user))
-    monkeypatch.setattr(
-        slack_service.LangSmithLogin, "authorize_user", AsyncMock(return_value="ls_token")
-    )
-    monkeypatch.setattr(slack_service.common, "account_link_reason", AsyncMock(return_value=None))
-    monkeypatch.setattr(handlers, "langgraph_client", lambda: client)
-    monkeypatch.setattr(handlers, "_thread_summary", AsyncMock(return_value={}))
-    monkeypatch.setattr(slack_client, "post_slack_thread_reply", AsyncMock())
-    monkeypatch.setattr(slack_http.SlackClient, "bot", lambda: AsyncMock())
-    monkeypatch.setattr(slack_http, "slack_identity", AsyncMock(return_value={"team_id": "T123"}))
-    status = AsyncMock(return_value=True)
-    monkeypatch.setattr(thinking, "set_slack_thread_status", status)
-    return status
+def _patch_handler(
+    monkeypatch: pytest.MonkeyPatch, client: FakeClient
+) -> tuple[list[dict[str, Any]], list[str]]:
+    dispatched: list[dict[str, Any]] = []
+    claimed: list[str] = []
+
+    async def fake_claim(event_id: str) -> bool:
+        claimed.append(event_id)
+        return True
+
+    async def fake_dispatch(
+        thread_id: str,
+        content: str,
+        configurable: dict[str, Any],
+        *,
+        source: str,
+        thread_title: str | None,
+        metadata: dict[str, Any],
+        client: FakeClient,
+    ) -> dict[str, str]:
+        dispatched.append(
+            {
+                "thread_id": thread_id,
+                "content": content,
+                "configurable": configurable,
+                "source": source,
+                "metadata": metadata,
+                "client": client,
+            }
+        )
+        return {"run_id": "run-summary"}
+
+    class FakeQueuedMessage:
+        @staticmethod
+        async def clear(thread_id: str) -> None:
+            if client.fail_clear:
+                raise RuntimeError("database unavailable")
+            client.cleared_queues.append(thread_id)
+
+    monkeypatch.setattr(slack_stop, "get_client", lambda url: client)
+    monkeypatch.setattr(slack_stop, "QueuedMessage", FakeQueuedMessage)
+    monkeypatch.setattr(slack_stop, "claim_slack_event", fake_claim)
+    monkeypatch.setattr(slack_stop, "dispatch_agent_run", fake_dispatch)
+    return dispatched, claimed
 
 
-@pytest.mark.parametrize("has_follow_up", [False, True])
-async def test_native_stop_targets_ordinary_thread_preserves_queued_work_and_deduplicates(
-    monkeypatch: pytest.MonkeyPatch, has_follow_up: bool
+async def test_stop_reaction_on_mapped_reply_interrupts_all_runs_and_dispatches_agent_summary(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = FakeClient()
-    thread_id = await _add_thread(client)
-    channel_thread_id = await _add_thread(client, "0")
-    client.runs.by_status["running"] = [{"run_id": "running"}]
-    if has_follow_up:
-        client.runs.by_status["pending"] = [
-            {"run_id": "other-follow-up", "metadata": {"queued_by": "other"}}
-        ]
-    status = _patch_native_stop(monkeypatch, client)
-    monkeypatch.setattr(slack_stop, "claim_slack_event", AsyncMock(side_effect=[True, False]))
-    event: dict[str, object] = {"channel": "C123", "thread_ts": "1.000", "user": "UOWNER"}
+    thread_id = _add_thread(client)
+    _map_reply(client, "2.000")
+    client.runs.by_status["pending"] = [{"run_id": "run-pending"}]
+    client.runs.by_status["running"] = [{"run_id": "run-running"}]
+    dispatched, claimed = _patch_handler(monkeypatch, client)
 
-    await slack_stop.process_agent_session_stopped(event, "EvStop", "T123")
-    await slack_stop.process_agent_session_stopped(event, "EvStop", "T123")
+    await process_slack_stop_reaction(_event("2.000"), event_id="EvStop")
 
+    assert claimed == ["EvStop"]
     assert client.runs.cancelled == [
-        {"thread_id": thread_id, "run_ids": ["running"], "action": "interrupt"}
+        {
+            "thread_id": thread_id,
+            "run_ids": ["run-pending", "run-running"],
+            "action": "interrupt",
+        }
     ]
-    assert client.cleared_queues == []
-    assert "latest_run_status" not in client.threads.values[channel_thread_id]["metadata"]
-    status.assert_awaited_once_with("C123", "1.000", "")
-    slack_client.post_slack_thread_reply.assert_not_awaited()
+    assert client.cleared_queues == [thread_id]
+    assert client.threads.updates[0][1]["latest_run_status"] == "interrupted"
+    assert len(dispatched) == 1
+    assert dispatched[0]["thread_id"] == thread_id
+    assert dispatched[0]["source"] == "slack"
+    assert dispatched[0]["configurable"]["github_login"] == "owner"
+    assert dispatched[0]["configurable"]["stop_summary"] is True
+    assert dispatched[0]["configurable"]["slack_thread"]["triggering_user_id"] == "UOWNER"
+    thread_mapping = client.store.items[(("slack_run_map", "C123"), "thread:1.000")]
+    assert thread_mapping["value"]["run_id"] == "run-summary"
 
 
-async def test_native_stop_reports_cancellation_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_stop_reaction_ignores_mismatched_thread_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     client = FakeClient()
-    thread_id = await _add_thread(client)
-    client.runs.by_status["running"] = [{"run_id": "running"}]
+    thread_id = _add_thread(client)
+    client.threads.values[thread_id]["metadata"]["source_context"]["slack_thread"]["channel_id"] = (
+        "COTHER"
+    )
+    _map_reply(client, "2.000")
+    dispatched, claimed = _patch_handler(monkeypatch, client)
+
+    await process_slack_stop_reaction(_event("2.000"), event_id="EvMismatch")
+
+    assert dispatched == []
+    assert claimed == []
+
+
+async def test_duplicate_stop_reaction_has_no_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FakeClient()
+    _add_thread(client)
+    _map_reply(client, "2.000")
+    dispatched, _ = _patch_handler(monkeypatch, client)
+
+    async def duplicate_claim(event_id: str) -> bool:
+        assert event_id == "EvDuplicate"
+        return False
+
+    monkeypatch.setattr(slack_stop, "claim_slack_event", duplicate_claim)
+
+    await process_slack_stop_reaction(_event("2.000"), event_id="EvDuplicate")
+
+    assert dispatched == []
+    assert client.runs.cancelled == []
+    assert client.cleared_queues == []
+
+
+async def test_failed_cancellation_does_not_dispatch_success_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FakeClient()
+    _add_thread(client)
+    _map_reply(client, "2.000")
+    client.runs.by_status["running"] = [{"run_id": "run-running"}]
     client.runs.fail_cancel = True
-    status = _patch_native_stop(monkeypatch, client)
+    dispatched, _ = _patch_handler(monkeypatch, client)
 
-    await slack_stop.process_agent_session_stopped(
-        {"channel": "C123", "thread_ts": "1.000", "user": "UOWNER"}, "EvStop", "T123"
-    )
+    await process_slack_stop_reaction(_event("2.000"), event_id="EvFailure")
 
+    assert dispatched == []
+    assert client.cleared_queues == []
     assert client.threads.updates == []
-    status.assert_not_awaited()
-    slack_client.post_slack_thread_reply.assert_awaited_once_with(
-        "C123",
-        "1.000",
-        "I couldn't stop this thread. Please try Stop again.",
-        agent_thread_id=thread_id,
-    )
 
 
-@pytest.mark.parametrize("rejection", ["workspace", "moved", "unlinked", "private"])
-async def test_native_stop_rejects_wrong_location_or_unauthorized_user(
-    monkeypatch: pytest.MonkeyPatch, rejection: str
+async def test_failed_queue_cleanup_does_not_dispatch_summary(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = FakeClient()
-    thread_id = await _add_thread(client)
-    metadata = client.threads.values[thread_id]["metadata"]
-    slack_thread = metadata["source_context"]["slack_thread"]
-    slack_thread["team_id"] = "T123"
-    client.runs.by_status["running"] = [{"run_id": "running"}]
-    status = _patch_native_stop(monkeypatch, client)
-    if rejection == "workspace":
-        slack_thread["team_id"] = "TOTHER"
-    elif rejection == "moved":
-        slack_thread["thread_ts"] = "2.000"
-    elif rejection == "unlinked":
-        monkeypatch.setattr(User, "for_identity", AsyncMock(return_value=None))
-    else:
-        metadata.update(visibility="private", owner_login="someone-else")
+    _add_thread(client)
+    _map_reply(client, "2.000")
+    client.fail_clear = True
+    dispatched, _ = _patch_handler(monkeypatch, client)
 
-    await slack_stop.process_agent_session_stopped(
-        {"channel": "C123", "thread_ts": "1.000", "user": "UOWNER"}, "EvStop", "T123"
-    )
+    await process_slack_stop_reaction(_event("2.000"), event_id="EvStoreFailure")
 
-    assert client.runs.cancelled == []
+    assert dispatched == []
     assert client.threads.updates == []
-    assert client.cleared_queues == []
-    status.assert_not_awaited()
-    slack_client.post_slack_thread_reply.assert_not_awaited()
-
-
-@pytest.mark.parametrize("thread_ts", ["0", None])
-async def test_native_stop_without_an_ordinary_thread_is_ignored(
-    monkeypatch: pytest.MonkeyPatch, thread_ts: str | None
-) -> None:
-    client = FakeClient()
-    await _add_thread(client, "0")
-    client.runs.by_status["running"] = [{"run_id": "running"}]
-    _patch_handler(monkeypatch, client)
-    event: dict[str, object] = {"channel": "C123"}
-    if thread_ts is not None:
-        event["thread_ts"] = thread_ts
-
-    await slack_stop.process_agent_session_stopped(event, "EvStop")
-
-    assert client.runs.cancelled == []
-    assert client.cleared_queues == []

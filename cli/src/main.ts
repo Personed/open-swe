@@ -1,91 +1,80 @@
+import { basename } from "node:path"
 import { parseArgs } from "node:util"
 import { randomUUID } from "node:crypto"
 
 import pkg from "../package.json"
-import { AcpRelay } from "./acp.ts"
-import {
-  ApiClient,
-  ApiError,
-  normalizeBackend,
-  type TaskActivity,
-} from "./api.ts"
+import { ApiClient, ApiError, normalizeBackend } from "./api.ts"
+import { Bridge } from "open-swe-bridge-client"
+import { toolCommand } from "./commands.ts"
 import {
   forgetSession,
+  readBridgeMemory,
   readBackend,
   readConfig,
+  rememberThreadBridge,
   storeSession,
 } from "./config.ts"
-import { SessionCredential } from "./credentials.ts"
-import { originRepo, repoFullName } from "./git.ts"
+import { isGitRepository, originRepo, repoFullName } from "./git.ts"
 import { composePrompt, readPipedStdin } from "./input.ts"
 import { errorMessage, type JsonObject } from "./json.ts"
 import { login } from "./login.ts"
-import { followTask, type RunStatus, type TaskOutcome } from "./follow.ts"
+import { serveMcp } from "./mcp.ts"
+import {
+  followRun,
+  RESULT_TOOL,
+  type CliResult,
+  type RunOutcome,
+} from "./stream.ts"
 
-const USAGE = `robin — start a cloud Robin agent and wait for it
+const USAGE = `oswe — run a cloud Open SWE agent against this directory
 
 Usage:
-  robin login [--backend <url>]      Sign in; --backend also repoints the desktop app
-  robin logout                       Forget the session for the current backend
-  robin auth status                  Show which credential is in use and check it
-  robin run [options] [prompt...]    Start a cloud thread and wait for it to finish
-  robin acp                          Serve Robin to an Agent Client Protocol client on stdio
-  robin --help | --version
+  oswe login [--backend <url>]      Sign in; --backend also repoints the desktop app
+  oswe logout                       Forget the session for the current backend
+  oswe auth status                  Show which credential is in use and check it
+  oswe run [options] [prompt...]    Start an agent bridged to this directory
+  oswe mcp                          Serve an MCP server on stdio
+  oswe tools                        List all tool subcommands and JSON schemas
+  oswe tool NAME [--json <object>] Call any MCP tool (JSON stdin also accepted)
+  oswe tool NAME --help            Show a tool's description and input schema
+  oswe --help | --version
 
 Run options:
-  --thread <id>      Continue an existing thread
-  --model <id>       Agent model id (requires --effort)
-  --effort <name>    Reasoning effort for --model
-  --sandbox <id>     Attach an existing LangSmith sandbox (new thread only)
-  --work-dir <path>  Working directory inside --sandbox
-  --metadata <k=v>   Tag the run's traces with k=v (repeatable)
+  --thread <id>    Continue an existing thread
+  --model <id>     Agent model id (needs --effort to take effect)
+  --effort <name>  Reasoning effort for --model
+  --visibility <v> workspace (default) or private; API keys and CI always
+                   start system threads
 
-A new thread works on the GitHub repository this directory's origin names.
 Piped input is attached below the prompt, or is the prompt when none is given.
-Stdout carries only the thread's dashboard URL. The exit code is 0 when the
-agent's run completed, 1 when it failed or stopped to wait for an answer.
+Stdout carries only the result the agent reports. The exit code is the one it
+reports: 0 done or yes, 1 failed or no, 2 could not tell.
+
+The agent runs shell commands and reads and writes files in the current
+directory, on this machine, without a sandbox.
 `
+
+const EVENT_CHANNELS = ["lifecycle", "tools"] as const
+const EVENT_DEPTH = 5
 
 function out(text: string): void {
   process.stdout.write(`${text}\n`)
 }
 
-/** Stdout carries only the thread's URL, so everything else the CLI says goes here. */
+/** Stdout carries only the agent's result, so everything the CLI says goes here. */
 function note(text: string): void {
   process.stderr.write(`${text}\n`)
 }
 
 function fail(text: string): void {
-  process.stderr.write(`robin: ${text}\n`)
+  process.stderr.write(`oswe: ${text}\n`)
 }
 
-const INSTRUCTIONS_PREVIEW_CHARS = 72
-
-/** Notes each worker as it changes state, and how many the CLI is waiting for. */
-function workerProgress(): (activity: TaskActivity) => void {
-  const states = new Map<string, string>()
-  let waitingFor = 0
-  return (activity) => {
-    for (const worker of activity.workers) {
-      const previous = states.get(worker.worker_thread_id)
-      if (previous === worker.state) continue
-      states.set(worker.worker_thread_id, worker.state)
-      const reason = worker.error ?? worker.run_status
-      const outcome = !worker.active && reason ? ` (${reason})` : ""
-      const instructions = worker.instructions.split("\n")[0] ?? ""
-      const preview =
-        previous === undefined
-          ? ` — ${instructions.slice(0, INSTRUCTIONS_PREVIEW_CHARS)}`
-          : ""
-      note(
-        `Worker ${worker.state}${outcome}: ${worker.thread_url ?? worker.worker_thread_id}${preview}`
-      )
-    }
-    const active = activity.workers.filter((worker) => worker.active).length
-    if (active > 0 && active !== waitingFor)
-      note(`Waiting for ${active} worker${active === 1 ? "" : "s"} to report`)
-    waitingFor = active
-  }
+function printResult(result: CliResult): void {
+  const { stdout } = result
+  process.stdout.write(
+    stdout === "" || stdout.endsWith("\n") ? stdout : `${stdout}\n`
+  )
 }
 
 async function resolveBackend(explicit: string | undefined): Promise<string> {
@@ -119,7 +108,7 @@ async function authStatusCommand(): Promise<number> {
   const config = await readConfig()
   if (config === null) {
     out(`Backend: ${normalizeBackend(await readBackend())}`)
-    fail("not signed in — run `robin login`, or set OPEN_SWE_API_KEY")
+    fail("not signed in — run `oswe login`, or set OPEN_SWE_API_KEY")
     return 1
   }
   const { credential } = config
@@ -127,7 +116,7 @@ async function authStatusCommand(): Promise<number> {
   out(`Credential: ${credential.source}`)
   const api = new ApiClient(config.backend, credential)
   try {
-    if (!(credential instanceof SessionCredential)) {
+    if (credential.machine) {
       await api.verifyMachine()
       out("Accepted.")
     } else {
@@ -143,34 +132,19 @@ async function authStatusCommand(): Promise<number> {
   return 0
 }
 
+const VISIBILITIES = ["workspace", "private"] as const
+type Visibility = (typeof VISIBILITIES)[number]
+
+function isVisibility(value: string): value is Visibility {
+  return (VISIBILITIES as readonly string[]).includes(value)
+}
+
 interface RunOptions {
   thread: string | undefined
+  visibility: string | undefined
   model: string | undefined
   effort: string | undefined
-  sandbox: string | undefined
-  workDir: string | undefined
-  metadata: string[]
   prompt: string
-}
-
-/** `key=value` pairs, as `--metadata` takes them, or the first that isn't one. */
-export function parseMetadata(
-  pairs: readonly string[]
-): { metadata: JsonObject } | { malformed: string } {
-  const metadata: JsonObject = {}
-  for (const pair of pairs) {
-    const split = pair.indexOf("=")
-    const key = split > 0 ? pair.slice(0, split).trim() : ""
-    if (!key) return { malformed: pair }
-    metadata[key] = pair.slice(split + 1)
-  }
-  return { metadata }
-}
-
-const STATUS_EXIT: Record<RunStatus, number> = {
-  completed: 0,
-  failed: 1,
-  interrupted: 1,
 }
 
 async function runCommand(options: RunOptions): Promise<number> {
@@ -179,52 +153,124 @@ async function runCommand(options: RunOptions): Promise<number> {
     fail("a prompt is required, as arguments or on stdin")
     return 2
   }
-  if (
-    options.thread !== undefined &&
-    (options.sandbox !== undefined || options.workDir !== undefined)
-  ) {
-    fail("--sandbox and --work-dir can only be used when starting a new thread")
-    return 2
-  }
-  if (options.workDir !== undefined && options.sandbox === undefined) {
-    fail("--work-dir requires --sandbox")
-    return 2
-  }
-  const tags = parseMetadata(options.metadata)
-  if ("malformed" in tags) {
-    fail(`--metadata takes key=value, got ${JSON.stringify(tags.malformed)}`)
-    return 2
-  }
   const config = await readConfig()
   if (config === null) {
-    fail("not signed in — run `robin login`, or set OPEN_SWE_API_KEY")
+    fail("not signed in — run `oswe login`, or set OPEN_SWE_API_KEY")
     return 1
   }
   const { credential } = config
+  let visibility: Visibility = "workspace"
+  if (options.visibility !== undefined) {
+    if (!isVisibility(options.visibility)) {
+      fail("--visibility must be workspace or private")
+      return 2
+    }
+    if (credential.machine) {
+      fail("API keys and CI start system threads; --visibility does not apply")
+      return 2
+    }
+    visibility = options.visibility
+  }
+  const threadType = credential.machine ? "system" : visibility
+  const root = process.cwd()
   const api = new ApiClient(config.backend, credential)
+
+  if (!(await isGitRepository(root))) {
+    fail(
+      `${root} is not a git checkout — the agent will have no repository context`
+    )
+  }
+  note(
+    `! The remote agent will run commands and edit files in ${root} on this machine, unsandboxed.`
+  )
+
+  let bridgeId: string | null = null
+  if (options.thread !== undefined) {
+    const bound = (await readBridgeMemory())[options.thread]
+    if (bound === undefined) {
+      fail(`thread ${options.thread} was not started by oswe on this machine`)
+      return 1
+    }
+    if (bound.root !== root) {
+      fail(`thread ${options.thread} serves ${bound.root}; run oswe from there`)
+      return 1
+    }
+    bridgeId = bound.bridgeId
+  }
+
+  let bridge: Bridge
+  try {
+    bridge = await Bridge.open(api.bridges(), {
+      client: "cli",
+      rootPath: root,
+      label: basename(root),
+      bridgeId,
+      credentialRejected: credential.rejected,
+      log: (message) => process.stderr.write(`oswe: ${message}\n`),
+    })
+  } catch (cause) {
+    if (!(cause instanceof ApiError)) throw cause
+    if (cause.status === 401) fail(credential.rejected)
+    else if (cause.status === 404)
+      fail(`the bridge thread ${options.thread} was bound to no longer exists`)
+    else if (cause.status === 409)
+      fail(`another oswe process is serving thread ${options.thread}`)
+    else throw cause
+    return 1
+  }
+  note(
+    `Bridge ${bridge.session.bridgeId}${bridge.reopened ? " (reopened)" : ""} serving ${root}`
+  )
 
   const creating = options.thread === undefined
   const threadId = options.thread ?? randomUUID()
-  // Every machine run names its thread type, a resumed one included.
-  const configurable: JsonObject = {
-    thread_type: credential.machine ? "system" : "private",
-  }
-  // The repository is stamped on the thread when it is created; the server
-  // rejects it on any later run.
-  if (creating) {
-    if (options.sandbox !== undefined) {
-      configurable["sandbox_id"] = options.sandbox
-      configurable["repo_explicitly_none"] = true
-      if (options.workDir !== undefined)
-        configurable["work_dir"] = options.workDir
-    } else {
-      const repo = await originRepo(process.cwd())
-      if (repo !== null) configurable["repo"] = repoFullName(repo)
-      else {
-        configurable["repo_explicitly_none"] = true
-        note("No GitHub origin here; the thread starts without a repository.")
+  await rememberThreadBridge(threadId, {
+    bridgeId: bridge.session.bridgeId,
+    root,
+  })
+  note(`Thread ${api.dashboardUrl(`/agents/${encodeURIComponent(threadId)}`)}`)
+
+  let exitCode = 0
+  let closing = false
+  let interrupts = 0
+  let activeRun = false
+
+  const shutdown = async (): Promise<void> => {
+    if (closing) return
+    closing = true
+    if (activeRun) {
+      try {
+        await api.cancelThread(threadId)
+      } catch (cause) {
+        fail(`could not cancel the run: ${errorMessage(cause)}`)
       }
     }
+    await bridge.close()
+    process.exit(exitCode)
+  }
+
+  process.on("SIGINT", () => {
+    interrupts += 1
+    if (interrupts > 1) process.exit(130)
+    note("\nStopping — press Ctrl-C again to exit immediately.")
+    void shutdown()
+  })
+
+  bridge.start((error) => {
+    fail(errorMessage(error))
+    exitCode = 1
+    void shutdown()
+  })
+
+  const repo = await originRepo(root)
+  // Every machine run names its thread type, a resumed one included.
+  const configurable: JsonObject = { thread_type: threadType }
+  // The bridge, and the repo it belongs to, are stamped on the thread when it
+  // is created; the server rejects them on any later run.
+  if (creating) {
+    configurable["sandbox_bridge_id"] = bridge.session.bridgeId
+    if (repo !== null) configurable["repo"] = repoFullName(repo)
+    else configurable["repo_explicitly_none"] = true
   }
   if (options.model !== undefined) {
     configurable["agent_model_id"] = options.model
@@ -232,71 +278,62 @@ async function runCommand(options: RunOptions): Promise<number> {
       configurable["agent_effort"] = options.effort
   }
 
-  const threadUrl = api.dashboardUrl(`/agents/${encodeURIComponent(threadId)}`)
-  const thread = api.coordinator(threadId)
-
-  // 128 + SIGINT, as shells report an interrupted command, so `robin run … &&` stops.
-  const INTERRUPTED = 130
-  let interrupts = 0
-  let following = false
-
-  process.on("SIGINT", () => {
-    interrupts += 1
-    if (interrupts > 1 || !following) process.exit(INTERRUPTED)
-    note(
-      "\nStopping the run and its workers — press Ctrl-C again to exit immediately."
-    )
-    void thread
-      .stop()
-      .catch((cause: unknown) =>
-        fail(`could not cancel the run and its workers: ${errorMessage(cause)}`)
-      )
-      .finally(() => process.exit(INTERRUPTED))
-  })
-
-  let outcome: TaskOutcome
+  let outcome: RunOutcome | null = null
   try {
-    following = true
-    const runId = await api.startRun(
-      threadId,
-      configurable,
-      prompt,
-      tags.metadata
+    activeRun = true
+    const runId = await api.startRun(threadId, configurable, prompt)
+    outcome = await followRun(
+      () =>
+        api.openEventStream(threadId, {
+          channels: EVENT_CHANNELS,
+          namespaces: [[]],
+          depth: EVENT_DEPTH,
+          since: 0,
+        }),
+      runId,
+      {
+        onReconnect: (attempt, reason) =>
+          note(
+            `Event stream dropped (${reason}); reconnecting, attempt ${attempt}`
+          ),
+      }
     )
-    out(threadUrl)
-    outcome = await followTask(thread, runId, {
-      onRetry: (attempt, reason) =>
-        note(
-          `Lost the connection to the backend (${reason}); retrying, attempt ${attempt}`
-        ),
-      onActivity: workerProgress(),
-    })
   } catch (cause) {
     fail(
       cause instanceof ApiError && cause.status === 401
         ? credential.rejected
         : errorMessage(cause)
     )
-    return 1
+    exitCode = 1
   } finally {
-    following = false
+    activeRun = false
   }
 
-  if (interrupts > 0) return INTERRUPTED
-  const { status, modelFailure } = outcome
-  if (modelFailure !== null) fail(modelFailure)
-  if (status !== "completed") fail(`run ${status}; see ${threadUrl}`)
-  return STATUS_EXIT[status]
+  if (outcome?.status === "completed" && outcome.result) {
+    printResult(outcome.result)
+    exitCode = outcome.result.exitCode
+  } else if (outcome !== null) {
+    fail(
+      outcome.status === "completed"
+        ? `the agent finished without calling ${RESULT_TOOL}`
+        : `run ${outcome.status}${outcome.error ? `: ${outcome.error}` : ""}`
+    )
+    exitCode = 1
+  }
+
+  if (!closing) {
+    closing = true
+    await bridge.close()
+  }
+  return exitCode
 }
 
 const CLI_OPTIONS = {
   backend: { type: "string" },
   thread: { type: "string" },
+  visibility: { type: "string" },
   model: { type: "string" },
   effort: { type: "string" },
-  sandbox: { type: "string" },
-  "work-dir": { type: "string" },
-  metadata: { type: "string", multiple: true },
   help: { type: "boolean", short: "h" },
   version: { type: "boolean", short: "v" },
 } as const
@@ -310,6 +347,18 @@ function parseCli(argv: readonly string[]) {
 }
 
 export async function main(argv: readonly string[]): Promise<number> {
+  const first = argv[0]
+  if (first === "tool" || first === "tools") {
+    try {
+      return await toolCommand(
+        first === "tool" ? argv.slice(1) : argv,
+        pkg.version
+      )
+    } catch (cause) {
+      fail(errorMessage(cause))
+      return 1
+    }
+  }
   let parsed: ReturnType<typeof parseCli>
   try {
     parsed = parseCli(argv)
@@ -342,19 +391,17 @@ export async function main(argv: readonly string[]): Promise<number> {
     case "auth":
       if (positionals[1] === "status" && positionals.length === 2)
         return await authStatusCommand()
-      fail("usage: robin auth status")
+      fail("usage: oswe auth status")
       return 2
-    case "acp":
-      // Stdout carries only the protocol's messages.
-      return await new AcpRelay(readConfig, out, note).run(console)
+    case "mcp":
+      await serveMcp(pkg.version)
+      return 0
     case "run":
       return await runCommand({
         thread: values.thread,
+        visibility: values.visibility,
         model: values.model,
         effort: values.effort,
-        sandbox: values.sandbox,
-        workDir: values["work-dir"],
-        metadata: values.metadata ?? [],
         prompt: positionals.slice(1).join(" "),
       })
     default:

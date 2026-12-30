@@ -28,8 +28,8 @@ from uuid import UUID, uuid7
 
 from langgraph_sdk import get_client
 from langgraph_sdk.errors import NotFoundError as LangGraphSDKNotFoundError
-from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
-from sqlalchemy import BigInteger, ForeignKey, ForeignKeyConstraint, Select, func, select, update
+from pydantic import BaseModel, ValidationError
+from sqlalchemy import BigInteger, ForeignKey, ForeignKeyConstraint, Select, func, select
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column, relationship, selectinload
@@ -38,14 +38,10 @@ from openswe.database import postgres
 from openswe.database.orm import NOW, Base
 from openswe.github.pull_request_key import PullRequestKey
 from openswe.run_config import RunConfig
-from openswe.thread_ids import mda_successor_thread_id
-from openswe.threads import index as thread_index
-from openswe.threads.store import THREADS
 from openswe.ui_invalidations import Topic
 from openswe.users.models import UserIdentity
 
 logger = logging.getLogger(__name__)
-_METADATA = TypeAdapter(dict[str, JsonValue])
 
 
 class ReviewerThreadMissingError(RuntimeError):
@@ -56,14 +52,12 @@ class ReviewerThreadMissingError(RuntimeError):
     eval-mode, or never created), and blind retries burn the whole run.
     """
 
-    def __init__(self, thread_id: str, original: Exception | None = None) -> None:
-        detail = f": {original}" if original is not None else ""
-        super().__init__(f"Reviewer thread {thread_id!r} not found{detail}")
+    def __init__(self, thread_id: str, original: Exception) -> None:
+        super().__init__(f"Reviewer thread {thread_id!r} not found: {original}")
         self.thread_id = thread_id
 
 
 REVIEWER_THREAD_KIND = "reviewer"
-REVIEWER_SHADOW_THREAD_KIND = "reviewer-shadow"
 REVIEWER_EVAL_PUBLICATION_KEY = "reviewer_eval_publication"
 # Sidebar label for reviewer threads that have no PR identity yet. Real PR
 # titles land in ``pr`` metadata from the first webhook that reaches them.
@@ -115,7 +109,8 @@ SEVERITY_ORDER: dict[Severity, int] = {
     "critical": 3,
 }
 
-# Normalize contradictory legacy records by taking the furthest-along state.
+# Surface states only ever move forward, so normalization of a legacy record can
+# reconcile contradictory leftovers by taking the furthest-along state.
 SURFACE_STATE_ORDER: dict[SurfaceState, int] = {
     "not_surfaced": 0,
     "surfaced": 1,
@@ -123,8 +118,9 @@ SURFACE_STATE_ORDER: dict[SurfaceState, int] = {
     "resolved": 3,
 }
 
-# Severity and confidence are recorded on every finding for display and
-# analysis, but neither gates publication.
+# Confidence is recorded on every finding for post-hoc calibration analysis
+# but does not gate publication — the system prompt's defensibility bar is
+# the discipline.
 
 
 class Finding(TypedDict):
@@ -483,7 +479,7 @@ async def resolve_review_head_sha(thread_id: str, cfg: RunConfig) -> str:
     carries no head (first review, eval, tests).
     """
     config_head = cfg.head_sha or ""
-    if not thread_id or cfg.reviewer_event == "preview_ready":
+    if not thread_id:
         return config_head
     metadata = await get_thread_metadata(thread_id)
     meta_head = metadata.get("head_sha")
@@ -704,27 +700,11 @@ async def _ensure_finding_state(thread_id: str, metadata: Mapping[str, Any] | No
             .returning(FindingState.pull_request_id)
         )
         if created is None:
-            if (pull_request_id := await _stored_pull_request_id(session, thread_id)) is not None:
-                return pull_request_id
-            holder = await session.scalar(
-                select(FindingState.reviewer_thread_id).where(
-                    FindingState.pull_request_id == pull_request.id
-                )
-            )
-            # A successor carries on its predecessor's review, findings included.
-            if holder is None or (
-                mda_successor_thread_id(holder) != thread_id
-                and await thread_index.current_thread_id(holder) != thread_id
-            ):
+            if (pull_request_id := await _stored_pull_request_id(session, thread_id)) is None:
                 raise RuntimeError(
                     f"Pull request {pull_request.url} already stores findings from another reviewer thread"
                 )
-            await session.execute(
-                update(FindingState)
-                .where(FindingState.pull_request_id == pull_request.id)
-                .values(reviewer_thread_id=thread_id)
-            )
-            return pull_request.id
+            return pull_request_id
         rows = [
             FindingRow.of(pull_request.id, position, finding)
             for position, finding in enumerate(legacy)
@@ -757,7 +737,7 @@ async def _link_interaction_authors(session: AsyncSession, rows: list[FindingRow
         return
     matches = await session.execute(
         select(func.lower(UserIdentity.login), UserIdentity.user_id)
-        .where(UserIdentity.provider == "github", UserIdentity.login_in(logins))
+        .where(UserIdentity.provider == "github", func.lower(UserIdentity.login).in_(logins))
         .order_by(UserIdentity.last_seen_at)
     )
     user_ids = dict(matches.tuples().all())
@@ -793,29 +773,22 @@ def _rows_query(*pull_request_ids: UUID) -> Select[FindingRow]:
     )
 
 
-async def list_findings(thread_id: str, *, strict: bool = False) -> list[Finding]:
+async def list_findings(thread_id: str) -> list[Finding]:
     """Return all findings recorded for the reviewer thread.
 
     Raises :class:`ReviewerThreadMissingError` when a thread not yet copied to
-    PostgreSQL does not exist; other failures degrade to no findings unless ``strict``.
+    PostgreSQL does not exist; other failures degrade to no findings.
     """
-    # The shadow module imports this one.
-    from openswe.review.shadow import ReviewShadow
-
     with _RUN_SCOPED_FINDINGS_LOCK:
         if (scoped := _RUN_SCOPED_FINDINGS.get(thread_id)) is not None:
             return copy.deepcopy(scoped)
     try:
-        if (shadow_findings := await ReviewShadow.findings_of(thread_id)) is not None:
-            return shadow_findings
         pull_request_id = await _ensure_finding_state(thread_id)
         async with postgres.session() as session:
             return [row.to_finding() for row in await session.scalars(_rows_query(pull_request_id))]
     except ReviewerThreadMissingError:
         raise
     except Exception:  # noqa: BLE001
-        if strict:
-            raise
         logger.exception(
             "Failed to load reviewer findings", extra={"reviewer_thread_id": thread_id}
         )
@@ -962,19 +935,12 @@ async def mutate_findings(
     list in place and returns ``True`` when it changed something; we only write
     on change, so a no-op mutation never clobbers a concurrent update.
     """
-    from openswe.github.pull_requests import PullRequest
-    from openswe.review.events import ReviewEvents
-    from openswe.review.shadow import ReviewShadow
-
     with _RUN_SCOPED_FINDINGS_LOCK:
         if (scoped := _RUN_SCOPED_FINDINGS.get(thread_id)) is not None:
             mutator(scoped)
             return copy.deepcopy(scoped)
-    if (shadow_findings := await ReviewShadow.mutate_findings(thread_id, mutator)) is not None:
-        return shadow_findings
     pull_request_id = await _ensure_finding_state(thread_id)
     async with postgres.session() as session:
-        pull = await session.get(PullRequest, pull_request_id)
         await session.execute(
             select(FindingState)
             .where(FindingState.pull_request_id == pull_request_id)
@@ -1005,10 +971,6 @@ async def mutate_findings(
             await session.delete(removed)
         await _link_interaction_authors(session, written)
         await _invalidate_review_page(session, pull_request_id)
-    if pull is not None:
-        await ReviewEvents(
-            thread_id, PullRequestKey.of(pull.owner, pull.repo, pull.number)
-        ).finding_changes(before, changed)
     await _record_finding_telemetry(thread_id, changed)
     return findings
 
@@ -1044,30 +1006,8 @@ async def append_finding(thread_id: str, finding: Finding) -> AppendFindingResul
             if existing.get("status", "open") != "open":
                 continue
             if _current_fingerprint(existing) == fingerprint:
-                changed = False
-                unpublished = (
-                    not comment_ids_for_finding(existing)
-                    and review_id_for_finding(existing) is None
-                    and not is_surfaced(existing)
-                )
-                if unpublished:
-                    new_sha = finding.get("last_confirmed_sha")
-                    if new_sha and existing.get("last_confirmed_sha") != new_sha:
-                        existing["last_confirmed_sha"] = new_sha
-                        changed = True
-                    if existing.get("in_diff") != finding.get("in_diff"):
-                        existing["in_diff"] = finding["in_diff"]
-                        changed = True
-                    if finding.get("diff_hunk") and existing.get("diff_hunk") != finding.get(
-                        "diff_hunk"
-                    ):
-                        existing["diff_hunk"] = finding["diff_hunk"]
-                        changed = True
-                    if existing.get("suggestion") != finding.get("suggestion"):
-                        existing["suggestion"] = finding["suggestion"]
-                        changed = True
                 captured["finding"] = existing
-                return changed
+                return False
         findings.append(finding)
         captured["finding"] = finding
         return True
@@ -1133,38 +1073,52 @@ async def set_reviewer_thread_metadata(
     *,
     pr: ReviewerPRMeta | None = None,
     last_reviewed_sha: str | None = None,
-    last_reviewed_base_sha: str | None = None,
-    last_reviewed_run_id: str | None = None,
     head_sha: str | None = None,
     watch: bool | None = None,
     slack_thread: ReviewerSlackThread | None = None,
-    extra: Mapping[str, object] | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> None:
-    """Persist the supplied reviewer metadata, retaining fields omitted by the caller."""
-    metadata: dict[str, object] = {"kind": REVIEWER_THREAD_KIND}
+    """Persist reviewer-thread-level metadata.
+
+    Always sets ``kind=reviewer`` so the future UI can list reviewer threads by
+    filtering on metadata. Only includes the fields the caller passed in
+    (langgraph metadata updates merge rather than overwrite).
+
+    ``head_sha`` records the current PR head the dispatching webhook is acting
+    on. A push that lands mid-run is queued into the still-running run, whose
+    frozen config can't be updated; persisting the head here lets the reviewer
+    tools resolve the live head via ``resolve_review_head_sha``.
+    """
+    client = get_client()
+    metadata: dict[str, Any] = {"kind": REVIEWER_THREAD_KIND}
     if pr is not None:
-        metadata["pr"] = dict(pr)
+        metadata["pr"] = pr
     if last_reviewed_sha is not None:
         metadata["last_reviewed_sha"] = last_reviewed_sha
-    if last_reviewed_base_sha is not None:
-        metadata["last_reviewed_base_sha"] = last_reviewed_base_sha
-    if last_reviewed_run_id is not None:
-        metadata["last_reviewed_run_id"] = last_reviewed_run_id
     if head_sha is not None:
         metadata["head_sha"] = head_sha
     if watch is not None:
         metadata["watch"] = watch
     if slack_thread is not None:
-        metadata["slack_thread"] = dict(slack_thread)
+        metadata["slack_thread"] = slack_thread
     if extra:
         metadata.update(extra)
-    if await THREADS.update(thread_id, _METADATA.validate_python(metadata)) is None:
-        raise ReviewerThreadMissingError(thread_id)
+    try:
+        await client.threads.update(thread_id=thread_id, metadata=metadata)
+    except LangGraphSDKNotFoundError as exc:
+        raise ReviewerThreadMissingError(thread_id, exc) from exc
 
 
 def get_thread_last_reviewed_sha(metadata: dict[str, Any]) -> str | None:
     value = metadata.get("last_reviewed_sha")
     return value if isinstance(value, str) and value else None
+
+
+def get_thread_pr_meta(metadata: dict[str, Any]) -> ReviewerPRMeta | None:
+    pr = metadata.get("pr")
+    if not isinstance(pr, dict):
+        return None
+    return cast(ReviewerPRMeta, pr)
 
 
 def reviewer_thread_title(pr: ReviewerPRMeta) -> str:
@@ -1192,13 +1146,25 @@ def get_thread_slack_ref(metadata: dict[str, Any]) -> ReviewerSlackThread | None
     return cast(ReviewerSlackThread, slack_thread)
 
 
-def filter_findings_for_publish(findings: list[Finding]) -> list[Finding]:
-    """Return open findings ordered for GitHub publication.
+def filter_findings_for_publish(
+    findings: list[Finding],
+    *,
+    severity_threshold: Severity = "medium",
+) -> list[Finding]:
+    """Return findings to surface to GitHub.
 
-    Sorted by the reviewer's ``rank``; unranked findings follow by severity
-    descending, then file/start_line for stable ordering.
+    - status must be ``open``
+    - severity must be at or above ``severity_threshold``
+    - sorted by the reviewer's ``rank``; unranked findings follow by severity
+      descending, then file/start_line for stable ordering
     """
-    eligible = [finding for finding in findings if finding.get("status", "open") == "open"]
+    severity_rank = SEVERITY_ORDER[severity_threshold]
+    eligible = [
+        finding
+        for finding in findings
+        if finding.get("status", "open") == "open"
+        and SEVERITY_ORDER.get(finding.get("severity", "low"), 0) >= severity_rank
+    ]
     eligible.sort(
         key=lambda f: (
             f.get("rank") is None,

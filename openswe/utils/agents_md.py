@@ -4,17 +4,13 @@ Used by the reviewer to deterministically load repo conventions into context
 without the model having to clone the repo and read the file itself.
 """
 
-import json
+import asyncio
 import logging
 import posixpath
-import shlex
 from collections.abc import Iterable
+from urllib.parse import quote
 
 import httpx2
-from deepagents.backends.protocol import SandboxBackendProtocol
-from runtime_api.agent_docs import AGENT_DOC_FILENAMES
-
-from openswe.utils.http_pool import pooled_transport
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +18,11 @@ logger = logging.getLogger(__name__)
 # conventions doc; anything larger is probably accidental and would bloat
 # every reviewer prompt.
 _MAX_AGENTS_MD_BYTES = 64 * 1024
+
+# Filenames tried in order of preference. AGENTS.md is the cross-tool standard;
+# CLAUDE.md is the legacy Anthropic-specific filename still used by many repos.
+_AGENT_DOC_FILENAMES = ("AGENTS.md", "CLAUDE.md")
+_SCOPED_FETCH_CONCURRENCY = 8
 
 
 def applicable_agents_md_paths(changed_files: Iterable[str]) -> list[str]:
@@ -52,11 +53,11 @@ async def fetch_agents_md(
 ) -> str | None:
     """Fetch ``AGENTS.md`` (or ``CLAUDE.md`` fallback) at ``ref`` from ``owner/repo``.
 
-    Returns the raw file contents of the first matching file, ``""`` if no file is
-    found or it exceeds the size cap, and ``None`` if a fetch fails. Only a 404
+    Returns the raw file contents of the first matching file, or ``None`` if no
+    file is found, a fetch fails, or the file exceeds the size cap. Only a 404
     (file absent) triggers fallback to the next filename; any other condition
-    (oversize, HTTP error, unexpected status) stops there so the reviewer does
-    not enforce stale rules from a secondary file.
+    (oversize, HTTP error, unexpected status) returns ``None`` immediately so
+    the reviewer does not enforce stale rules from a secondary file.
     """
     if not owner or not repo or not ref:
         return None
@@ -68,8 +69,8 @@ async def fetch_agents_md(
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
-    async with httpx2.AsyncClient(transport=pooled_transport(), timeout=timeout) as client:
-        for filename in AGENT_DOC_FILENAMES:
+    async with httpx2.AsyncClient(timeout=timeout) as client:
+        for filename in _AGENT_DOC_FILENAMES:
             url = f"https://api.github.com/repos/{owner}/{repo}/contents/{filename}"
             try:
                 response = await client.get(url, headers=headers, params={"ref": ref})
@@ -100,7 +101,7 @@ async def fetch_agents_md(
                     ref,
                     _MAX_AGENTS_MD_BYTES,
                 )
-                return ""
+                return None
 
             logger.info(
                 "Loaded %s (%d chars) from %s/%s@%s",
@@ -112,98 +113,83 @@ async def fetch_agents_md(
             )
             return content
 
-    return ""
-
-
-_READ_SCOPED_DOCS = """
-import json, subprocess, sys
-ref, paths, limit = json.loads(sys.argv[1])
-tree = subprocess.check_output(["git", "ls-tree", "-rz", ref], stderr=subprocess.PIPE)
-blobs = {}
-for entry in tree.split(b"\\0"):
-    if not entry:
-        continue
-    metadata, path = entry.split(b"\\t", 1)
-    mode, kind, oid = metadata.split()
-    if kind == b"blob" and mode != b"120000":
-        blobs[path.decode("utf-8")] = oid.decode("ascii")
-result = {}
-for path in paths:
-    if path not in blobs:
-        continue
-    content = subprocess.check_output(["git", "cat-file", "blob", blobs[path]], stderr=subprocess.PIPE)
-    result[path] = content.decode("utf-8") if len(content) <= limit else None
-print(json.dumps(result))
-"""
-
-
-# Keep each sandbox argv payload well under Linux's 128 KiB MAX_ARG_STRLEN.
-_MAX_SCOPED_PATHS_ARG_BYTES = 32 * 1024
+    return None
 
 
 async def fetch_scoped_agents_md(
-    sandbox_backend: SandboxBackendProtocol,
-    repo_dir: str,
+    owner: str,
+    repo: str,
     ref: str,
     changed_files: Iterable[str],
-) -> dict[str, str] | None:
-    """Read applicable scoped instructions from the clone's trusted base tree.
+    *,
+    token: str | None,
+    timeout: float = 10.0,
+) -> dict[str, str]:
+    """Fetch applicable directory-scoped ``AGENTS.md`` files at ``ref``.
 
-    ``None`` when they could not be read, which differs from none applying (``{}``).
+    Each candidate is an ancestor of at least one changed file. Missing,
+    oversized, or unavailable files are skipped independently so one bad path
+    does not hide valid instructions in another changed subtree.
     """
-    if not ref:
-        return None
-    directories = [posixpath.dirname(path) for path in applicable_agents_md_paths(changed_files)]
-    if not directories:
+    if not owner or not repo or not ref:
         return {}
-    paths = [posixpath.join(d, name) for d in directories for name in AGENT_DOC_FILENAMES]
-    batches: list[list[str]] = []
-    batch: list[str] = []
-    batch_bytes = 0
-    for path in paths:
-        item_bytes = len(shlex.quote(json.dumps(path)).encode("utf-8")) + 2
-        if batch and batch_bytes + item_bytes > _MAX_SCOPED_PATHS_ARG_BYTES:
-            batches.append(batch)
-            batch = []
-            batch_bytes = 0
-        batch.append(path)
-        batch_bytes += item_bytes
-    if batch:
-        batches.append(batch)
+    candidates = applicable_agents_md_paths(changed_files)
+    if not candidates:
+        return {}
 
-    files: dict[str, str | None] = {}
-    for batch_paths in batches:
-        args = json.dumps([ref, batch_paths, _MAX_AGENTS_MD_BYTES])
-        command = (
-            f"cd {shlex.quote(repo_dir)} && "
-            f"python3 -c {shlex.quote(_READ_SCOPED_DOCS)} {shlex.quote(args)}"
-        )
-        try:
-            response = await sandbox_backend.aexecute(command)
-            if response.exit_code != 0:
-                logger.warning(
-                    "Failed to read scoped agent docs",
-                    extra={"ref": ref, "output": response.output},
-                )
-                return None
-            parsed = json.loads(response.output)
-            if not isinstance(parsed, dict) or not all(
-                isinstance(path, str) and (content is None or isinstance(content, str))
-                for path, content in parsed.items()
-            ):
-                raise ValueError("Scoped agent docs output must map paths to text or null")
-            files.update(parsed)
-        except Exception:
-            logger.exception("Failed to load scoped agent docs", extra={"ref": ref})
+    headers = {
+        "Accept": "application/vnd.github.raw",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    semaphore = asyncio.Semaphore(_SCOPED_FETCH_CONCURRENCY)
+    async with httpx2.AsyncClient(timeout=timeout) as client:
+
+        async def _fetch(candidate: str) -> tuple[str, str] | None:
+            directory = posixpath.dirname(candidate)
+            for filename in _AGENT_DOC_FILENAMES:
+                path = posixpath.join(directory, filename)
+                url_path = quote(path, safe="/")
+                url = f"https://api.github.com/repos/{owner}/{repo}/contents/{url_path}"
+                try:
+                    async with semaphore:
+                        response = await client.get(url, headers=headers, params={"ref": ref})
+                except httpx2.HTTPError:
+                    logger.exception("Failed to fetch %s from %s/%s@%s", path, owner, repo, ref)
+                    return None
+                if response.status_code == 404:
+                    continue
+                if response.status_code != 200:
+                    logger.warning(
+                        "Unexpected status %s fetching %s from %s/%s@%s",
+                        response.status_code,
+                        path,
+                        owner,
+                        repo,
+                        ref,
+                    )
+                    return None
+                content = response.text
+                if len(content.encode("utf-8")) > _MAX_AGENTS_MD_BYTES:
+                    logger.info(
+                        "%s in %s/%s@%s exceeds %d bytes; skipping inline",
+                        path,
+                        owner,
+                        repo,
+                        ref,
+                        _MAX_AGENTS_MD_BYTES,
+                    )
+                    return None
+                return path, content
             return None
+
+        fetched = await asyncio.gather(*(_fetch(path) for path in candidates))
+
     result: dict[str, str] = {}
-    for directory in directories:
-        for name in AGENT_DOC_FILENAMES:
-            path = posixpath.join(directory, name)
-            if path not in files:
-                continue
-            content = files[path]
-            if content is not None:
-                result[path] = content
-            break
+    for item in fetched:
+        if item is not None:
+            path, content = item
+            result[path] = content
     return result

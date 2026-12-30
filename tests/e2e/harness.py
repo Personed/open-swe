@@ -12,19 +12,17 @@ and renders their state back as a user-facing UI.
 
 import hashlib
 import hmac
-import importlib.util
 import json
-import logging
 import os
 import sys
 import threading
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
+from html import escape
 from pathlib import Path
-from types import ModuleType
-from typing import Annotated, Any
-from urllib.parse import urlencode
+from typing import Any
+from urllib.parse import quote, urlencode
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -35,7 +33,6 @@ patches.apply()
 
 import fakes  # noqa: E402
 import httpx2  # noqa: E402
-from cryptography.fernet import Fernet  # noqa: E402
 from e2e_env import (  # noqa: E402
     BASE_BRANCH,
     BASE_URL,
@@ -52,14 +49,14 @@ from e2e_env import (  # noqa: E402
     TEST_USERS,
     UNLINKED_USER,
 )
-from fastapi import Body, HTTPException, Request  # noqa: E402
+from fastapi import HTTPException, Request  # noqa: E402
 from fastapi.responses import (  # noqa: E402
     FileResponse,
     HTMLResponse,
     JSONResponse,
+    RedirectResponse,
     Response,
 )
-from oauth_fakes import OAuthProviders  # noqa: E402
 
 # Slack-user directory the fake ``users.info`` resolves: the default sender used
 # by the automated tests plus the named manual-test users. ``U_CAROL`` is in
@@ -74,21 +71,15 @@ _SLACK_USERS: dict[str, dict[str, str]] = {
     },
 }
 
-_SLACK_USERS["W123BOB"] = _SLACK_USERS["U_BOB"]
-_SLACK_USERS["W123ALICE"] = _SLACK_USERS["U_ALICE"]
-
 from langgraph_sdk import get_client  # noqa: E402
-from langgraph_sdk.errors import ConflictError, NotFoundError  # noqa: E402
 
 from openswe.api.app import app  # noqa: E402
-from openswe.slack.records import lookup_slack_thread_id  # noqa: E402
-from openswe.threads.runtimes import MdaRun  # noqa: E402
+from openswe.dashboard.oauth import COOKIE_NAME, issue_session  # noqa: E402
+from openswe.slack.client import lookup_slack_thread_id  # noqa: E402
 from openswe.users import User  # noqa: E402
 from openswe.utils.dashboard_ui import keep_dashboard_ui_last  # noqa: E402
 
-logger = logging.getLogger(__name__)
-
-MDA_SERVICE_SECRET = os.environ["MDA_SERVICE_SECRET"]
+GITHUB_WEBHOOK_SECRET = os.environ["GITHUB_WEBHOOK_SECRET"]
 SLACK_SIGNING_SECRET = os.environ["SLACK_SIGNING_SECRET"]
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -115,50 +106,19 @@ if os.environ.get("E2E_EXIT_WHEN_ORPHANED"):
 
 
 # --- control + Slack compose (the test driver) -----------------------------
-# Where the inbox spec holds its run: the fake model waits on it, the spec releases it.
-INBOX_GATE = {"waiting": False, "released": False}
-
-
 @app.post("/control/reset")
 async def control_reset() -> JSONResponse:
-    await _github_changed()
     fakes.reset()
-    INBOX_GATE.update(waiting=False, released=False)
     CURRENT_THREAD["channel"] = DEMO_CHANNEL
     CURRENT_THREAD["thread_ts"] = None
     LAST_SLACK_EVENT["payload"] = None
     await _cancel_inflight_runs()
-    await _delete_real_sandboxes()
     await _reset_durable_pr_state()
     from langgraph_api.cache import cache_set
-    from sqlalchemy import delete
 
-    from openswe.database import postgres
-    from openswe.threads.pins import THREAD_PINS
-    from openswe.users.records import UserRecord
-
-    async with postgres.session() as session:
-        await session.execute(delete(UserRecord).where(UserRecord.kind == THREAD_PINS.kind))
     for owner, repo in ((OWNER, REPO), (SECOND_OWNER, SECOND_REPO)):
         await cache_set(f"__lg_swr__:repo-settings:{owner}/{repo}".lower(), None)
     return JSONResponse({"ok": True})
-
-
-async def _github_changed() -> None:
-    """Fire every fake pull request's topic, as GitHub's webhooks would on a real change.
-
-    The dashboard shares each pull request's status until its topics fire, and specs
-    change the fake GitHub directly (and reuse its numbers after a reset) without the
-    webhooks that would tell it.
-    """
-    from openswe.github.pull_request_key import PullRequestKey
-    from openswe.ui_invalidations.topics import Topic
-
-    for pull in fakes.PULLS:
-        await Topic.invalidate_pull_request(
-            PullRequestKey.of(pull["owner"], pull["repo"], pull["number"]),
-            *Topic.for_pull_request_event("pull_request"),
-        )
 
 
 async def _cancel_inflight_runs() -> None:
@@ -167,50 +127,35 @@ async def _cancel_inflight_runs() -> None:
     # Per run, not cancel_many(status=...): the inmem runtime never delivers a status-only interrupt to a running run.
     for thread in await client.threads.search(status="busy", limit=1000):
         thread_id = thread["thread_id"]
-        try:
-            for status in ("pending", "running"):
-                for run in await client.runs.list(thread_id, status=status, limit=100):
-                    # Not cancel(wait=True), which a sandbox deployment refuses: cancel, then
-                    # wait for the run to end.
-                    try:
-                        await client.runs.cancel(thread_id, run["run_id"])
-                    except ConflictError:
-                        logger.info(
-                            "Run ended before the reset cancelled it",
-                            extra={"run_id": run["run_id"]},
-                        )
-                    await client.runs.join(thread_id, run["run_id"])
-        except NotFoundError:
-            # Deleted since the search, so nothing of it is left running. Raising
-            # here aborted the reset before it cleared the durable PR state.
-            continue
+        for status in ("pending", "running"):
+            for run in await client.runs.list(thread_id, status=status, limit=100):
+                await client.runs.cancel(thread_id, run["run_id"], wait=True)
 
 
-async def _delete_real_sandboxes() -> None:
-    """Delete the LangSmith sandboxes earlier specs' threads worked in, so that each spec's
-    VMs are gone before the next spec's start: one per thread adds up over a run."""
-    import sandbox_service
+@app.post("/control/reset-default-workspace")
+async def control_reset_default_workspace() -> JSONResponse:
+    """Put back the seeded ``default`` workspace, which the app itself refuses to delete."""
+    from sqlalchemy import text
 
-    if not sandbox_service.REAL:
-        return
-    from langsmith.sandbox import ResourceNotFoundError
+    from openswe.dashboard.workspace_settings import delete_workspace_settings
+    from openswe.database import postgres
+    from openswe.workspaces import store
+    from openswe.workspaces.refresh import remove_refresh_cron
 
-    from openswe.sandboxes.providers.langsmith import get_async_sandbox_client
-
-    threads = await get_client(url=BASE_URL).threads.search(limit=1000)
-    names = {
-        name
-        for thread in threads
-        if isinstance(name := (thread.get("metadata") or {}).get("sandbox_id"), str) and name
-    }
-    async with get_async_sandbox_client() as client:
-        for name in sorted(names):
-            try:
-                await client.delete_sandbox(name)
-            except ResourceNotFoundError:
-                continue
-            except Exception:
-                logger.warning("Could not delete sandbox %s", name, exc_info=True)
+    record = await store.WORKSPACES.get(store.DEFAULT_WORKSPACE_SLUG)
+    if record is not None:
+        await remove_refresh_cron(record)
+        await store._delete_snapshot(record.snapshot_id)
+        await store.WORKSPACES.delete(store.DEFAULT_WORKSPACE_SLUG)
+    async with postgres.transaction() as connection:
+        await connection.execute(
+            text(
+                "INSERT INTO workspace (id, slug, name, created_by) "
+                "VALUES (gen_random_uuid(), 'default', 'Default', 'open-swe')"
+            )
+        )
+    await delete_workspace_settings(store.DEFAULT_WORKSPACE_SLUG)
+    return JSONResponse({"ok": True})
 
 
 async def _reset_durable_pr_state() -> None:
@@ -221,19 +166,21 @@ async def _reset_durable_pr_state() -> None:
     pull request: a baby-sit watch would report "already monitored from another
     agent thread", and a stale approval would block a fresh one.
 
-    ``repository`` stays because integration bindings reference it.
+    ``repository`` stays: ``workspace_repository`` references it, so truncating
+    it cascades away the workspace assignments every routable-repo check needs.
     """
     from openswe.baby_sit import WATCHES, stop_watch
 
-    for watch in await WATCHES.list_active():
-        await stop_watch(watch.key, thread_id=watch.thread_id)
+    for watch in await WATCHES.search_all():
+        await stop_watch(watch.key)
 
     from sqlalchemy import text
 
     from openswe.database import postgres
 
-    async with postgres.transaction() as connection:
-        await connection.execute(text("TRUNCATE human_review_request, pull_request CASCADE"))
+    if postgres.configured():
+        async with postgres.transaction() as connection:
+            await connection.execute(text("TRUNCATE human_review_request, pull_request CASCADE"))
 
 
 @app.post("/control/prepare-sandbox-repo")
@@ -249,15 +196,9 @@ async def control_state() -> JSONResponse:
     )
 
 
-@app.get("/control/plans")
-async def control_plans(thread_id: str) -> JSONResponse:
-    """Each time the backend planned the thread's runs, by the call that needed the plan."""
-    return JSONResponse([plan["call"] for plan in fakes.PLANS if plan["thread_id"] == thread_id])
-
-
 @app.get("/control/snapshots")
 async def control_snapshots() -> JSONResponse:
-    """Snapshot captures/deletes requested through the global image lifecycle."""
+    """Snapshot captures/deletes the workspace tools asked the platform for."""
     return JSONResponse({"captured": fakes.SNAPSHOTS, "deleted": fakes.DELETED_SNAPSHOTS})
 
 
@@ -266,16 +207,7 @@ async def control_last_system_prompt() -> JSONResponse:
     """The system prompt of the most recent model call (what the agent was told)."""
     from fake_llm import LAST_SYSTEM_PROMPT
 
-    return JSONResponse({"text": LAST_SYSTEM_PROMPT.text})
-
-
-@app.post("/control/last-system-prompt")
-async def control_record_system_prompt(request: Request) -> JSONResponse:
-    """Where the Managed Deep Agents server's fake model reports each system prompt."""
-    from fake_llm import LAST_SYSTEM_PROMPT
-
-    LAST_SYSTEM_PROMPT.text = (await request.json())["text"]
-    return JSONResponse({"ok": True})
+    return JSONResponse({"text": LAST_SYSTEM_PROMPT["text"]})
 
 
 @app.post("/control/repo-private")
@@ -283,7 +215,6 @@ async def control_repo_private(request: Request) -> JSONResponse:
     body = await request.json()
     value = bool(body.get("private", False))
     fakes.set_repo_private(value)
-    await _github_changed()
     return JSONResponse({"ok": True, "private": value})
 
 
@@ -296,7 +227,6 @@ async def control_pull_request_health(request: Request) -> JSONResponse:
     pull = fakes.update_pull_health(number, body)
     if pull is None:
         raise HTTPException(404, "Pull request not found")
-    await _github_changed()
     return JSONResponse({"ok": True, "pull_request": fakes.pull_health_json(pull)})
 
 
@@ -329,25 +259,7 @@ async def control_repo_merge_methods(request: Request) -> JSONResponse:
     flags = fakes.set_repo_merge_methods(
         owner, name, {flag: flag in enabled for flag in fakes.MERGE_METHOD_FLAGS}
     )
-    await _github_changed()
     return JSONResponse({"ok": True, "repo": f"{owner}/{name}", **flags})
-
-
-@app.post("/control/session-upload")
-async def control_reserve_session_upload(request: Request) -> JSONResponse:
-    """Reserve an upload thread as the remote MCP's ``upload_session`` tool does.
-
-    The E2E deployment mounts no remote MCP, so a spec reserves here and then
-    posts to the returned ``upload_url`` with ``upload_token`` as the agent's curl does."""
-    from openswe.threads.session_upload import SessionUploadHeader, reserve_session_upload
-
-    body = await request.json()
-    login = str(body.pop("login"))
-    email = body.pop("email", None)
-    reservation = await reserve_session_upload(
-        SessionUploadHeader.model_validate(body), login, email=email
-    )
-    return JSONResponse(reservation.model_dump())
 
 
 @app.post("/control/pull-request")
@@ -375,7 +287,6 @@ async def control_seed_pull_request(request: Request) -> JSONResponse:
         updated_at=body.get("updated_at") if isinstance(body.get("updated_at"), str) else None,
     )
     fakes.update_pull_health(pull["number"], body)
-    await _github_changed()
     return JSONResponse(
         {
             "ok": True,
@@ -398,43 +309,32 @@ def _seeded_pull(body: dict[str, Any]) -> dict[str, Any]:
 
 @app.post("/control/walkthrough")
 async def control_seed_walkthrough(request: Request) -> JSONResponse:
-    """Store a one-chunk plan for a fake pull request's current head, as a scout would."""
-    from openswe.github.pull_requests import PullRequest
-    from openswe.sandbox_scripts.walkthrough import parse_index
-    from openswe.walkthrough.diff import DiffIndex
-    from openswe.walkthrough.plan import Plan, PlanChunk
-    from openswe.walkthrough.record import Walkthrough
+    """Store a one-step walkthrough for a fake pull request's current head, as a scout would."""
+    from openswe.review.walkthrough import FileLines, StepDraft, Walkthrough
 
     body = await request.json()
     pull = _seeded_pull(body)
-    diff = "\n".join(
-        f"diff --git a/{file['filename']} b/{file['filename']}\n"
-        f"+++ b/{file['filename']}\n{file.get('patch') or ''}"
-        for file in pull["files"]
-    )
-    index = DiffIndex.model_validate({"files": parse_index(diff.splitlines())})
-    plan = Plan(
+    await Walkthrough.replace(
+        pull["owner"],
+        pull["repo"],
+        pull["number"],
         head_sha=pull["head_sha"],
-        chunks=[PlanChunk(title=str(body.get("title") or "Seeded chunk"), lines=index.lines)],
-    )
-    pull_request = await PullRequest(
-        owner=pull["owner"], repo=pull["repo"], number=pull["number"]
-    ).ensure()
-    await Walkthrough.dismiss(pull["owner"], pull["repo"], pull["number"])
-    await Walkthrough.install(
-        pull_request.id,
-        plan,
         merge_base_sha=fakes.base_sha(pull),
-        index=index,
-        replacing=None,
+        scout_thread_id="",
+        steps=[
+            StepDraft(
+                title=str(body.get("title") or "Seeded step"),
+                files=[FileLines(path=file["filename"]) for file in pull["files"]],
+            )
+        ],
+        human_input_summary=str(body.get("human_input") or ""),
     )
-    await Walkthrough.set_human_input(pull_request.id, str(body.get("human_input") or ""))
     return JSONResponse({"ok": True})
 
 
 @app.post("/control/github-event")
 async def control_github_event(request: Request) -> JSONResponse:
-    """Deliver a GitHub event as MDA's GitHub channel does, to the backend's channel API.
+    """Deliver a signed GitHub webhook to the real ``/webhooks/github`` route.
 
     The mirror of ``/mock/slack/action`` for the other side: CI and review
     events arrive asynchronously in production, and the only faithful way to
@@ -445,48 +345,23 @@ async def control_github_event(request: Request) -> JSONResponse:
     payload = body.get("payload")
     if not event or not isinstance(payload, dict):
         raise HTTPException(400, "An event name and payload object are required")
+    response = await _deliver_github_event(event, payload, str(body.get("delivery") or ""))
     return JSONResponse(
-        await _deliver_github_event(event, payload, str(body.get("delivery") or ""))
+        {"status_code": response.status_code, "body": response.json()},
+        status_code=response.status_code,
     )
 
 
 @app.get("/control/thread-idle")
 async def control_thread_idle(thread_id: str) -> JSONResponse:
-    """How many runs an agent thread has had, how many are queued, how many a live run
-    took (MDA's steering), and whether none is queued or running."""
+    """How many runs an agent thread has had and whether none is queued or running."""
     runs = await get_client(url=BASE_URL).runs.list(thread_id, limit=100)
     return JSONResponse(
         {
             "runs": len(runs),
-            "pending": sum(run["status"] == "pending" for run in runs),
-            "taken": sum(MdaRun.model_validate(run).taken for run in runs),
             "idle": all(run["status"] not in {"pending", "running"} for run in runs),
         }
     )
-
-
-@app.get("/control/inbox-gate")
-async def control_inbox_gate(waiting: bool = False) -> JSONResponse:
-    """Whether the held run may go on; the fake model asking with ``waiting`` marks it held."""
-    if waiting:
-        INBOX_GATE["waiting"] = True
-    return JSONResponse(INBOX_GATE)
-
-
-@app.post("/control/inbox-gate")
-async def control_release_inbox_gate() -> JSONResponse:
-    INBOX_GATE["released"] = True
-    return JSONResponse(INBOX_GATE)
-
-
-@app.post("/control/monitors/sync")
-async def control_sync_monitors(thread_id: str) -> JSONResponse:
-    """Read the thread's monitors now, as the per-minute poll does, and count the events it is owed."""
-    from openswe.monitors.delivery import poll_monitors
-    from openswe.webhooks.event_matches import EventMatch
-
-    await poll_monitors(thread_id)
-    return JSONResponse({"events": len(await EventMatch.owed(thread_id))})
 
 
 @app.post("/control/collaborator-permission")
@@ -502,9 +377,16 @@ async def control_collaborator_permission(request: Request) -> JSONResponse:
 
 @app.post("/control/team-settings")
 async def control_team_settings(request: Request) -> JSONResponse:
-    """Patch global settings without resetting unrelated defaults between specs."""
-    from openswe.dashboard.settings import (
-        SettingsUpdate,
+    """Patch workspace settings, then drop the factory's TTL cache so the next
+    run sees them instead of a stale snapshot.
+
+    A patch, not a replace: the settings record is one store item shared by
+    every spec and it outlives the dev server, so writing a bare update would
+    reset unrelated fields — the default agent model included, which the
+    dashboard's first-run onboarding reads — for every spec that follows.
+    """
+    from openswe.dashboard.workspace_settings import (
+        WorkspaceSettingsUpdate,
         get_instance_settings,
         upsert_instance_settings,
     )
@@ -514,10 +396,10 @@ async def control_team_settings(request: Request) -> JSONResponse:
     current = await get_instance_settings()
     patched = {
         key: body.get(key, current.get(key))
-        for key in SettingsUpdate.model_fields
+        for key in WorkspaceSettingsUpdate.model_fields
         if key in body or key in current
     }
-    settings = await upsert_instance_settings(SettingsUpdate.model_validate(patched))
+    settings = await upsert_instance_settings(WorkspaceSettingsUpdate.model_validate(patched))
     ttl_cache.clear()
     return JSONResponse({"ok": True, "settings": settings})
 
@@ -696,15 +578,9 @@ async def _seed_test_user_mappings() -> None:
             email=user["email"],
             display_name=user["name"],
         )
-        if not os.environ.get("E2E_OAUTH"):
-            signed_in = await oauth_providers.provision(signed_in, user["email"])
         await signed_in.link(
             "slack", user["slack_id"], login=user["login"], email=user["email"], team_id="T_E2E"
         )
-    for login, slack_id in (("bob", "W123BOB"), ("alice", "W123ALICE")):
-        person = await User.for_login("github", login)
-        if person is not None:
-            await person.link("slack", slack_id, login=login, team_id="T_E2E")
     _MAPPINGS_SEEDED = True
 
 
@@ -729,28 +605,21 @@ async def _deliver_slack_event(payload: dict[str, Any], retry_num: str = "") -> 
         return await client.post("/webhooks/slack", content=raw, headers=headers)
 
 
-def _github_channel() -> ModuleType:
-    """``tests/github_channel.py``: delivers as MDA's GitHub channel does."""
-    path = Path(__file__).parents[1] / "github_channel.py"
-    spec = importlib.util.spec_from_file_location("e2e_github_channel", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 async def _deliver_github_event(
     event: str, payload: dict[str, Any], delivery: str = ""
-) -> dict[str, Any]:
-    """Deliver a GitHub event as MDA's GitHub channel does, to the real channel API."""
-    delivered = await _github_channel().deliver_as_mda(
-        app, event, payload, secret=MDA_SERVICE_SECRET, delivery_id=delivery or None
-    )
-    return {
-        "work": list(delivered.work),
-        "issue_run": delivered.issue_run.model_dump(mode="json") if delivered.issue_run else None,
+) -> httpx2.Response:
+    """POST a signed GitHub webhook delivery to the real /webhooks/github route."""
+    raw = json.dumps(payload).encode()
+    signature = hmac.new(GITHUB_WEBHOOK_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+    headers = {
+        "Content-Type": "application/json",
+        "X-GitHub-Event": event,
+        "X-GitHub-Delivery": delivery or str(uuid.uuid7()),
+        "X-Hub-Signature-256": f"sha256={signature}",
     }
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://harness") as client:
+        return await client.post("/webhooks/github", content=raw, headers=headers)
 
 
 async def _deliver_slack_interaction(payload: dict[str, Any]) -> httpx2.Response:
@@ -771,11 +640,12 @@ async def _deliver_slack_interaction(payload: dict[str, Any]) -> httpx2.Response
 async def _slack_send_result(payload: dict[str, Any], resp: httpx2.Response) -> JSONResponse:
     event = payload["event"]
     channel = str(event["channel"])
-    thread_ts = str(event["thread_ts"])
-    thread_id = await lookup_slack_thread_id(channel, thread_ts)
+    thread_ts = "0" if channel in fakes.CODE_CHANNELS else str(event["thread_ts"])
+    client = get_client(url=os.environ["LANGGRAPH_URL"])
+    thread_id = await lookup_slack_thread_id(client, channel, thread_ts)
     if thread_id is None and channel.startswith("D"):
         # A concierge-mode DM is one conversation keyed on the fixed "0" timestamp.
-        concierge_thread_id = await lookup_slack_thread_id(channel, "0")
+        concierge_thread_id = await lookup_slack_thread_id(client, channel, "0")
         if concierge_thread_id is not None:
             thread_ts, thread_id = "0", concierge_thread_id
     return JSONResponse(
@@ -902,220 +772,122 @@ async def _signed_in(login: str, email: str) -> User:
     """The ``users`` row a real sign-in would give ``login``, created like the OAuth callback does."""
     await _seed_test_user_mappings()
     user = await User.for_login("github", login)
-    if user is None:
-        github_id = str(int(hashlib.sha256(login.encode()).hexdigest()[:8], 16))
-        user = await User.sign_in("github", github_id, login=login, email=email)
-    if not os.environ.get("E2E_OAUTH"):
-        user = await oauth_providers.provision(user, user.email or email)
-    return user
-
-
-@app.post("/control/notifications")
-async def control_notification(request: Request) -> JSONResponse:
-    from openswe.notifications.service import AppNotification
-
-    body = await request.json()
-    await _seed_test_user_mappings()
-    user = await User.for_login("github", body.get("recipient", "bob"))
-    if user is None:
-        raise HTTPException(404)
-    await AppNotification.send(
-        user,
-        key=body["key"],
-        title=body["title"],
-        body="Open the conversation.",
-        url=body.get("url", "/agents"),
-        fallback_text=body["title"],
-    )
-    return JSONResponse({"ok": True})
-
-
-@app.post("/control/notifications/fallback")
-async def control_notification_fallback() -> JSONResponse:
-    from uuid import UUID
-
-    from sqlalchemy import text
-
-    from openswe.database import postgres
-    from openswe.notifications.service import JOB_KIND, AppNotification
-
-    async with postgres.transaction() as conn:
-        due = (
-            await conn.execute(
-                text("DELETE FROM job WHERE kind = :kind RETURNING payload"), {"kind": JOB_KIND}
-            )
-        ).scalars()
-        payloads = list(due)
-    for payload in payloads:
-        await AppNotification.deliver_fallback(UUID(payload["recipient_id"]), payload["key"])
-    return JSONResponse({"ok": True})
+    if user is not None:
+        return user
+    github_id = str(int(hashlib.sha256(login.encode()).hexdigest()[:8], 16))
+    return await User.sign_in("github", github_id, login=login, email=email)
 
 
 @app.post("/control/login")
 async def control_login(request: Request) -> JSONResponse:
-    """Sign a test user in as the desktop app does: LangSmith tokens from its public
-    application, which the caller sends as a bearer, and no Robin session cookie."""
+    """Simulate a signed-in dashboard user by minting the real session cookie."""
     form = await request.json()
     login = str(form.get("login", "dev-user"))
     email = str(form.get("email", "dev@example.com"))
     user = await _signed_in(login, email)
-    grant = oauth_providers.grant(user.email or email)
-    return JSONResponse({"ok": True, "login": login, "email": email, **grant})
+    token = issue_session(login=login, email=email, avatar_url=None, user_id=str(user.id))
+    resp = JSONResponse({"ok": True, "login": login, "email": email})
+    resp.set_cookie(COOKIE_NAME, token, httponly=True, samesite="lax", secure=False, path="/")
+    return resp
 
 
-@app.post("/control/robin-session")
-async def control_robin_session(request: Request) -> JSONResponse:
-    """Mint the Robin session ``robin login`` would store for a test user, so a spec
-    can run the ``robin`` CLI as that person."""
-    from openswe.dashboard.oauth import issue_session
-
-    form = await request.json()
-    login = str(form.get("login", "dev-user"))
-    email = str(form.get("email", "dev@example.com"))
-    user = await _signed_in(login, email)
-    session = issue_session(login=login, email=email, avatar_url=None, user_id=str(user.id))
-    return JSONResponse({"session": session})
-
-
-@app.post("/control/langsmith")
-async def control_langsmith(request: Request) -> JSONResponse:
-    """Authenticate LangSmith credentials against another LangSmith, such as the one
-    smith-go's contract tests serve; an empty body restores the fake issuer."""
-    form = await request.json()
-    os.environ["LANGSMITH_ENDPOINT"] = str(form.get("endpoint") or oauth_providers.issuer)
-    os.environ["LANGSMITH_API_KEY"] = str(form.get("api_key") or "e2e-deployment-key")
-    return JSONResponse({"ok": True})
-
-
-@app.post("/control/capability-token")
-async def control_capability_token(request: Request) -> JSONResponse:
-    """Mint a file preview token or a terminal ticket with Robin's own signing, as a
-    signed-in dashboard would, for a thread that has no sandbox in this harness."""
-    import jwt
-
-    from openswe.dashboard.oauth import JWT_ALG, _secret, issue_terminal_ticket
-    from openswe.threads.file_preview import FilePreviewGrant, PreviewIdentity
-
-    body = await request.json()
-    thread_id = str(body["thread_id"])
-    login, email = TEST_USERS[0]["login"], TEST_USERS[0]["email"]
-    if body.get("kind") == "terminal":
-        token = issue_terminal_ticket(login=login, email=email, thread_id=thread_id)
-    else:
-        token = FilePreviewGrant(
-            identity=PreviewIdentity(sub=login, email=email),
-            thread_id=thread_id,
-            sandbox_id="contract-sandbox",
-            root="/workspace",
-            kind="file",
-            path="README.md",
-        ).issue()
-    if body.get("expired"):
-        claims = jwt.decode(token, options={"verify_signature": False})
-        claims["iat"] -= 2 * 60 * 60
-        claims["exp"] = claims["iat"] + 60
-        token = jwt.encode(claims, _secret(), algorithm=JWT_ALG)
-    return JSONResponse({"token": token})
-
-
-@app.post("/control/github-token-revoked")
-async def control_github_token_revoked(request: Request) -> JSONResponse:
-    """Make a login's GitHub token unavailable, so Robin asks that person to link GitHub again."""
-    body = await request.json()
-    patches.REVOKED_GITHUB_LOGINS.add(str(body["login"]))
-    return JSONResponse({"ok": True})
-
-
-@app.post("/control/link-github")
-async def control_link_github(request: Request) -> JSONResponse:
-    """Link a signed-in LangSmith person to a fake GitHub login, as the GitHub link flow would.
-
-    Each contract test signs in new LangSmith people, so the login's earlier LangSmith
-    links are dropped first: the newest link wins instead of Robin refusing it."""
-    from uuid import UUID
-
-    from sqlalchemy import delete, select
-
-    from openswe.database import postgres
-    from openswe.users.models import UserIdentity
-
-    body = await request.json()
-    login = str(body["login"])
-    if any(seeded["login"] == login for seeded in TEST_USERS):
-        raise HTTPException(
-            400, "Link a login that is not a seeded test user; it keeps its own sign-in"
+@app.get("/control/login")
+async def control_login_get(login: str = "", email: str = "", next_url: str = "") -> Response:
+    """Browser login. With no ``login``, render a dropdown of the test users;
+    with ``?login=<u>`` (email resolved from the registry, or pass ``&email=``),
+    mint the session cookie and redirect into the dashboard. Use a separate
+    browser/profile per user — each has its own cookie jar."""
+    # Land on the dashboard origin (DASHBOARD_BASE_URL — the Vite HMR server in
+    # dev:mock), not this harness, so the cookie + the hot-reloading UI line up.
+    ui = os.environ.get("DASHBOARD_BASE_URL", "").rstrip("/")
+    dest = next_url or (f"{ui}/agents" if ui else "/agents")
+    if not login:
+        options = "".join(f'<option value="{u["login"]}">{u["name"]}</option>' for u in TEST_USERS)
+        return HTMLResponse(
+            f"""<!doctype html><meta charset=utf-8><title>Mock login</title>
+            <body style="font-family:system-ui;max-width:420px;margin:3rem auto;padding:0 1rem">
+            <h1 style="font-size:1.1rem">Sign in (mock)</h1>
+            <form method=get action=/control/login>
+              <select name=login style="font:inherit;padding:0.4rem">{options}</select>
+              <button style="font:inherit;padding:0.45rem 0.9rem;cursor:pointer">Sign in</button>
+            </form>
+            <p style="color:#888;font-size:0.85rem">Tip: use a separate browser or profile per
+            user so their sessions don't overwrite each other.</p>
+            </body>"""
         )
-    user = await User.get(UUID(str(body["user_id"])))
-    if user is None:
-        raise HTTPException(404, "unknown Robin user")
-    github_id = str(fakes.github_user_id(login))
-    async with postgres.session() as session:
-        owner = await session.scalar(
-            select(UserIdentity.user_id).where(
-                UserIdentity.provider == "github", UserIdentity.external_id == github_id
-            )
-        )
-        if owner is not None and owner != user.id:
-            await session.execute(
-                delete(UserIdentity).where(
-                    UserIdentity.user_id == owner, UserIdentity.provider == "langsmith"
-                )
-            )
-    user = await user.join_github(github_id, login=login, email=f"{login}@example.com")
-    return JSONResponse({"ok": True, "user_id": str(user.id), "login": login})
-
-
-oauth_providers = OAuthProviders(BASE_URL)
-oauth_providers.install(app)
-os.environ["LANGSMITH_DESKTOP_OAUTH_CLIENT_ID"] = OAuthProviders.DESKTOP_CLIENT_ID
-if real_langsmith := os.environ.get("E2E_LANGSMITH_ISSUER"):
-    # A real LangSmith (smith-frontend/robin-e2e/langsmith/), where the job registered
-    # Robin's application and key: people sign in, and keep managed tools, there.
-    os.environ["LANGSMITH_CONNECTION_URL"] = real_langsmith
-    os.environ["LANGSMITH_OAUTH_CLIENT_ID"] = os.environ["E2E_LANGSMITH_OAUTH_CLIENT_ID"]
-    os.environ["LANGSMITH_OAUTH_CLIENT_SECRET"] = os.environ["E2E_LANGSMITH_OAUTH_CLIENT_SECRET"]
-    os.environ["LANGSMITH_ENDPOINT"] = os.environ["E2E_LANGSMITH_API_URL"]
-    os.environ["LANGSMITH_API_KEY"] = os.environ["E2E_LANGSMITH_API_KEY"]
-else:
-    os.environ["LANGSMITH_CONNECTION_URL"] = oauth_providers.issuer
-    os.environ["LANGSMITH_OAUTH_CLIENT_ID"] = "e2e-langsmith"
-    os.environ["LANGSMITH_OAUTH_CLIENT_SECRET"] = "e2e-langsmith-secret"
-    os.environ["LANGSMITH_ENDPOINT"] = oauth_providers.issuer
-    os.environ["LANGSMITH_API_KEY"] = "e2e-deployment-key"
-os.environ["TOKEN_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
-
-if os.environ.get("E2E_OAUTH"):
-    from openswe.dashboard import auth_routes, github_link
-
-    os.environ["GITHUB_APP_CLIENT_ID"] = "e2e-github"
-    auth_routes.GITHUB_AUTHORIZE_URL = BASE_URL + "/fake-gh/link/authorize"
-    github_link.exchange_code = oauth_providers.exchange_github
-    github_link.fetch_github_user = oauth_providers.github_user
-
-
-@app.post("/control/account-recovery-thread")
-async def control_account_recovery_thread() -> JSONResponse:
-    from openswe.threads import index
-
-    login = "account-recovery-" + uuid.uuid4().hex
-    email = login + "@example.com"
-    os.environ["ALLOWED_GITHUB_USERS"] += "," + login
+    if not email:
+        match = next((u for u in TEST_USERS if u["login"] == login), None)
+        email = match["email"] if match else f"{login}@example.com"
     user = await _signed_in(login, email)
-    thread = await index.create(
-        str(uuid.uuid4()),
-        runtime="mda",
-        metadata={
-            "title": "Account recovery history",
-            "owner_login": login,
-            "owner_user_id": str(user.id),
-            "visibility": "private",
-            "source": "dashboard",
-            "graph_id": "agent",
-        },
-    )
-    return JSONResponse(
-        {"thread_id": thread.thread_id, "login": login, "email": email, "user_id": str(user.id)}
-    )
+    token = issue_session(login=login, email=email, avatar_url=None, user_id=str(user.id))
+    resp = RedirectResponse(url=dest, status_code=303)
+    resp.set_cookie(COOKIE_NAME, token, httponly=True, samesite="lax", secure=False, path="/")
+    return resp
+
+
+@app.get("/dashboard/api/auth/login")
+async def mock_github_login(redirect_to: str = "") -> Response:
+    """E2E stand-in for the dashboard OAuth start route.
+
+    The real route would redirect to github.com. Keep the dashboard-facing URL
+    intact, then hand off to the fake GitHub simulator so Playwright exercises a
+    browser login flow instead of test code pre-minting a session cookie.
+    """
+    ui = os.environ.get("DASHBOARD_BASE_URL", "").rstrip("/")
+    dest = redirect_to or (f"{ui}/agents" if ui else "/agents")
+    return RedirectResponse(f"/fake-gh/login/oauth/authorize?redirect_to={quote(dest)}", 302)
+
+
+@app.get("/fake-gh/login/oauth/authorize")
+async def fake_github_authorize(redirect_to: str = "", login: str = "") -> Response:
+    """Fake GitHub OAuth consent/login page for dashboard e2e tests."""
+    ui = os.environ.get("DASHBOARD_BASE_URL", "").rstrip("/")
+    dest = redirect_to or (f"{ui}/agents" if ui else "/agents")
+    if not login:
+        options = "".join(
+            f'<option value="{escape(u["login"], quote=True)}">'
+            f"{escape(u['name'])} (@{escape(u['login'])})</option>"
+            for u in TEST_USERS
+        )
+        return HTMLResponse(
+            f"""<!doctype html><meta charset=utf-8><title>GitHub · Authorize Open SWE</title>
+            <body style="font-family:system-ui;max-width:420px;margin:3rem auto;padding:0 1rem">
+            <main data-testid="fake-github-login">
+              <h1 style="font-size:1.1rem">Authorize Open SWE</h1>
+              <p style="color:#888;font-size:0.9rem">Pick a fake GitHub account to continue.</p>
+              <form method=get action=/fake-gh/login/oauth/authorize>
+                <input type=hidden name=redirect_to value="{escape(dest, quote=True)}">
+                <label>GitHub user
+                  <select name=login style="font:inherit;padding:0.4rem">{options}</select>
+                </label>
+                <button style="font:inherit;padding:0.45rem 0.9rem;cursor:pointer">Authorize Open SWE</button>
+              </form>
+            </main>
+            </body>"""
+        )
+    match = next((u for u in TEST_USERS if u["login"] == login), None)
+    email = match["email"] if match else f"{login}@example.com"
+    user = await _signed_in(login, email)
+    token = issue_session(login=login, email=email, avatar_url=None, user_id=str(user.id))
+    resp = RedirectResponse(url=dest, status_code=303)
+    resp.set_cookie(COOKIE_NAME, token, httponly=True, samesite="lax", secure=False, path="/")
+    return resp
+
+
+# The real dashboard registered /dashboard/api/auth/login first (via
+# include_router), so Starlette would match it before ours. Move ours to the
+# front of the table so the mock picker shadows the real OAuth redirect.
+for _i, _route in enumerate(app.router.routes):
+    if getattr(_route, "endpoint", None) is mock_github_login:
+        app.router.routes.insert(0, app.router.routes.pop(_i))
+        break
+
+
+@app.post("/control/logout")
+async def control_logout() -> JSONResponse:
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(COOKIE_NAME, path="/")
+    return resp
 
 
 # The app is served by its own Nitro server, which the specs address directly and
@@ -1143,17 +915,12 @@ async def mock_users() -> JSONResponse:
 
 
 @app.get("/mock/slack/messages")
-async def slack_messages(
-    channel: str = "", thread_ts: str = "", current_thread: bool = False
-) -> JSONResponse:
+async def slack_messages(channel: str = "", thread_ts: str = "") -> JSONResponse:
     selected_channel = channel or CURRENT_THREAD["channel"]
     assert selected_channel is not None
-    selected_thread = thread_ts or (CURRENT_THREAD["thread_ts"] if current_thread else "")
     msgs = (
-        fakes.slack_thread(selected_channel, selected_thread)
-        if selected_thread
-        else []
-        if current_thread
+        fakes.slack_thread(selected_channel, thread_ts)
+        if thread_ts
         else fakes.slack_messages(selected_channel)
     )
     return JSONResponse(
@@ -1179,16 +946,22 @@ async def slack_state(channel: str = "") -> JSONResponse:
     selected_channel = (
         current_channel if current_channel != DEMO_CHANNEL else channel or DEMO_CHANNEL
     )
-    channels = [{"id": DEMO_CHANNEL, "name": "demo"}]
+    channels = [{"id": DEMO_CHANNEL, "name": "demo", "code_channel": False}]
     channels.extend(
         {
             "id": message_channel,
             "name": "direct-message"
             if message_channel.startswith("D")
             else message_channel.lower(),
+            "code_channel": False,
         }
         for message_channel in fakes.slack_channels()
-        if message_channel != DEMO_CHANNEL
+        if message_channel != DEMO_CHANNEL and message_channel not in fakes.CODE_CHANNELS
+    )
+    channels.extend(
+        {**value, "code_channel": True}
+        for value in fakes.CODE_CHANNELS.values()
+        if not value.get("archived")
     )
     return JSONResponse({"selected_channel": selected_channel, "channels": channels})
 
@@ -1270,11 +1043,6 @@ async def mock_github_pr(owner: str, repo: str, number: int) -> HTMLResponse:  #
 
 
 # --- fake GitHub REST API (open_pull_request hits this) --------------------
-# The backend calls these over HTTP from this same process, and they run git,
-# so they are sync handlers FastAPI runs off the event loop.
-_JsonBody = Annotated[dict[str, Any], Body()]
-
-
 @app.get("/fake-gh/user/installations")
 async def gh_user_installations() -> JSONResponse:
     return JSONResponse(
@@ -1384,27 +1152,8 @@ async def gh_list_installation_repositories() -> JSONResponse:
     return JSONResponse({"total_count": len(repositories), "repositories": repositories})
 
 
-@app.api_route("/fake-gh/git/{owner}/{repo}/{path:path}", methods=["GET", "POST"])
-async def gh_git_http(owner: str, repo: str, path: str, request: Request) -> Response:
-    """Clones and pushes of a fake GitHub repository, over git's smart HTTP protocol, for
-    sandboxes that can't open its remote on this machine: ``fakeorg/demo.git``."""
-    answer = await fakes.git_http(
-        owner,
-        repo.removesuffix(".git"),
-        path,
-        method=request.method,
-        query=request.url.query,
-        headers={key.lower(): value for key, value in request.headers.items()},
-        body=await request.body(),
-    )
-    if answer is None:
-        raise HTTPException(status_code=404, detail="Not Found")
-    status, headers, content = answer
-    return Response(content=content, status_code=status, headers=headers)
-
-
 @app.get("/fake-gh/repos/{owner}/{repo}")
-def gh_get_repo(owner: str, repo: str) -> JSONResponse:
+async def gh_get_repo(owner: str, repo: str) -> JSONResponse:
     return JSONResponse(
         {
             "full_name": f"{owner}/{repo}",
@@ -1414,20 +1163,8 @@ def gh_get_repo(owner: str, repo: str) -> JSONResponse:
     )
 
 
-@app.get("/fake-gh/repos/{owner}/{repo}/labels")
-def gh_list_repo_labels(owner: str, repo: str) -> JSONResponse:  # noqa: ARG001
-    return JSONResponse([])
-
-
-@app.get("/fake-gh/repos/{owner}/{repo}/issues/{number}/labels")
-def gh_list_issue_labels(owner: str, repo: str, number: int) -> JSONResponse:
-    if fakes.find_pull(number, owner, repo) is None:
-        return JSONResponse({"message": "Not Found"}, status_code=404)
-    return JSONResponse([])
-
-
 @app.get("/fake-gh/search/issues")
-def gh_search_issues(
+async def gh_search_issues(
     q: str = "",
     per_page: int = 100,
     page: int = 1,
@@ -1460,7 +1197,6 @@ def gh_search_issues(
             or reviewer.lower() in {login.lower() for login in pull["requested_reviewers"]}
         )
         and (not repositories or f"{pull['owner']}/{pull['repo']}".lower() in repositories)
-        and ("draft:true" not in terms or pull["draft"])
         and (not open_only or (pull["state"] == "open" and not pull["merged"]))
     ]
     field = "created_at" if sort == "created" else "updated_at"
@@ -1477,46 +1213,26 @@ def gh_search_issues(
 
 
 @app.get("/fake-gh/repos/{owner}/{repo}/branches/{branch:path}")
-def gh_get_branch(owner: str, repo: str, branch: str) -> JSONResponse:  # noqa: ARG001
+async def gh_get_branch(owner: str, repo: str, branch: str) -> JSONResponse:  # noqa: ARG001
     if not fakes.branch_exists(owner, repo, branch):
         return JSONResponse({"message": "Branch not found"}, status_code=404)
     return JSONResponse({"name": branch, "commit": {"sha": "deadbeef"}})
 
 
 @app.get("/fake-gh/repos/{owner}/{repo}/rules/branches/{branch:path}")
-def gh_get_branch_rules(owner: str, repo: str, branch: str) -> JSONResponse:
-    required_checks: set[str] = {
-        check[context_key]
-        for pull in fakes.pulls()
-        if (pull["owner"], pull["repo"], pull["base"]) == (owner, repo, branch)
-        for checks, context_key in ((pull["check_runs"], "name"), (pull["statuses"], "context"))
-        for check in checks
-        if check.get("required")
-    }
-    return JSONResponse(
-        [
-            {
-                "type": "required_status_checks",
-                "parameters": {
-                    "required_status_checks": [
-                        {"context": name} for name in sorted(required_checks)
-                    ]
-                },
-            }
-        ]
-        if required_checks
-        else []
-    )
+async def gh_get_branch_rules(owner: str, repo: str, branch: str) -> JSONResponse:  # noqa: ARG001
+    return JSONResponse([])
 
 
 @app.get("/fake-gh/repos/{owner}/{repo}/pulls")
-def gh_list_pulls(owner: str, repo: str) -> JSONResponse:  # noqa: ARG001
+async def gh_list_pulls(owner: str, repo: str) -> JSONResponse:  # noqa: ARG001
     return JSONResponse([])
 
 
 @app.post("/fake-gh/repos/{owner}/{repo}/pulls")
-def gh_create_pull(owner: str, repo: str, request: Request, body: _JsonBody) -> JSONResponse:
+async def gh_create_pull(owner: str, repo: str, request: Request) -> JSONResponse:
     """Open a pull request authored by the person whose token opened it, as GitHub does."""
+    body = await request.json()
     pr = fakes.create_pull(
         owner,
         repo,
@@ -1531,7 +1247,7 @@ def gh_create_pull(owner: str, repo: str, request: Request, body: _JsonBody) -> 
 
 
 @app.get("/fake-gh/repos/{owner}/{repo}/pulls/{number}")
-def gh_get_pull(owner: str, repo: str, number: int, request: Request) -> Response:
+async def gh_get_pull(owner: str, repo: str, number: int, request: Request) -> Response:
     pr = fakes.find_pull(number, owner, repo)
     if pr is None:
         return JSONResponse({"message": "Not Found"}, status_code=404)
@@ -1540,15 +1256,8 @@ def gh_get_pull(owner: str, repo: str, number: int, request: Request) -> Respons
     return JSONResponse(_gh_pr_json(pr))
 
 
-@app.get("/fake-gh/repos/{owner}/{repo}/pulls/{number}/commits")
-def gh_list_pull_commits(owner: str, repo: str, number: int) -> JSONResponse:
-    if fakes.find_pull(number, owner, repo) is None:
-        return JSONResponse({"message": "Not Found"}, status_code=404)
-    return JSONResponse([])
-
-
 @app.get("/fake-gh/repos/{owner}/{repo}/pulls/{number}/comments")
-def gh_list_pull_comments(
+async def gh_list_pull_comments(
     owner: str, repo: str, number: int, request: Request, page: int = 1
 ) -> JSONResponse:
     pr = fakes.find_pull(number, owner, repo)
@@ -1559,26 +1268,31 @@ def gh_list_pull_comments(
 
 
 @app.post("/fake-gh/repos/{owner}/{repo}/pulls/{number}/comments")
-def gh_create_pull_comment(owner: str, repo: str, number: int, body: _JsonBody) -> JSONResponse:
+async def gh_create_pull_comment(
+    owner: str, repo: str, number: int, request: Request
+) -> JSONResponse:
     """A standalone inline comment. Recorded so a spec can prove nothing posts one."""
     pr = fakes.find_pull(number, owner, repo)
     if pr is None:
         return JSONResponse({"message": "Not Found"}, status_code=404)
-    pr["standalone_comment_posts"].append(body)
+    pr["standalone_comment_posts"].append(await request.json())
     return JSONResponse({"message": "Standalone comments are not used"}, status_code=422)
 
 
 @app.delete("/fake-gh/repos/{owner}/{repo}/pulls/comments/{comment_id}")
-def gh_delete_pull_comment(owner: str, repo: str, comment_id: int, request: Request) -> Response:
+async def gh_delete_pull_comment(
+    owner: str, repo: str, comment_id: int, request: Request
+) -> Response:
     if not fakes.delete_review_comment(owner, repo, comment_id, author=_token_login(request)):
         return JSONResponse({"message": "Not Found"}, status_code=404)
     return Response(status_code=204)
 
 
 @app.post("/fake-gh/repos/{owner}/{repo}/pulls/{number}/reviews/{review_id}/events")
-def gh_submit_pending_review(
-    owner: str, repo: str, number: int, review_id: int, request: Request, body: _JsonBody
+async def gh_submit_pending_review(
+    owner: str, repo: str, number: int, review_id: int, request: Request
 ) -> JSONResponse:
+    body = await request.json()
     status, payload = fakes.submit_pending_review(
         number,
         owner,
@@ -1592,7 +1306,7 @@ def gh_submit_pending_review(
 
 
 @app.delete("/fake-gh/repos/{owner}/{repo}/pulls/{number}/reviews/{review_id}")
-def gh_delete_pending_review(
+async def gh_delete_pending_review(
     owner: str, repo: str, number: int, review_id: int, request: Request
 ) -> JSONResponse:
     status, payload = fakes.delete_pending_review(
@@ -1602,7 +1316,7 @@ def gh_delete_pending_review(
 
 
 @app.get("/fake-gh/repos/{owner}/{repo}/issues/{number}/comments")
-def gh_list_issue_comments(owner: str, repo: str, number: int, page: int = 1) -> JSONResponse:
+async def gh_list_issue_comments(owner: str, repo: str, number: int, page: int = 1) -> JSONResponse:
     pr = fakes.find_pull(number, owner, repo)
     if pr is None:
         return JSONResponse({"message": "Not Found"}, status_code=404)
@@ -1610,7 +1324,7 @@ def gh_list_issue_comments(owner: str, repo: str, number: int, page: int = 1) ->
 
 
 @app.get("/fake-gh/repos/{owner}/{repo}/compare/{basehead:path}")
-def gh_compare(owner: str, repo: str, basehead: str) -> JSONResponse:
+async def gh_compare(owner: str, repo: str, basehead: str) -> JSONResponse:
     base, _, head = basehead.partition("...")
     merge_base = fakes.merge_base(owner, repo, base, head)
     if merge_base is None:
@@ -1624,7 +1338,9 @@ def gh_compare(owner: str, repo: str, basehead: str) -> JSONResponse:
 
 
 @app.get("/fake-gh/repos/{owner}/{repo}/commits")
-def gh_list_commits(owner: str, repo: str, path: str = "", sha: str = BASE_BRANCH) -> JSONResponse:
+async def gh_list_commits(
+    owner: str, repo: str, path: str = "", sha: str = BASE_BRANCH
+) -> JSONResponse:
     """Commits touching ``path``; an author is a GitHub user only when a test user owns the email."""
     logins = {user["email"]: user["login"] for user in TEST_USERS}
     return JSONResponse(
@@ -1636,7 +1352,7 @@ def gh_list_commits(owner: str, repo: str, path: str = "", sha: str = BASE_BRANC
 
 
 @app.get("/fake-gh/repos/{owner}/{repo}/contents/{path:path}")
-def gh_get_contents(owner: str, repo: str, path: str, ref: str = BASE_BRANCH) -> Response:
+async def gh_get_contents(owner: str, repo: str, path: str, ref: str = BASE_BRANCH) -> Response:
     content = fakes.file_at_ref(owner, repo, path, ref)
     if content is None:
         return JSONResponse({"message": "Not Found"}, status_code=404)
@@ -1644,10 +1360,11 @@ def gh_get_contents(owner: str, repo: str, path: str, ref: str = BASE_BRANCH) ->
 
 
 @app.patch("/fake-gh/repos/{owner}/{repo}/pulls/{number}")
-def gh_update_pull(owner: str, repo: str, number: int, body: _JsonBody) -> JSONResponse:
+async def gh_update_pull(owner: str, repo: str, number: int, request: Request) -> JSONResponse:
     pr = fakes.find_pull(number, owner, repo)
     if pr is None:
         return JSONResponse({"message": "Not Found"}, status_code=404)
+    body = await request.json()
     state = body.get("state")
     if state is not None:
         if state not in {"open", "closed"}:
@@ -1661,23 +1378,19 @@ def gh_update_pull(owner: str, repo: str, number: int, body: _JsonBody) -> JSONR
 
 
 @app.get("/fake-gh/repos/{owner}/{repo}/pulls/{number}/files")
-def gh_list_pull_files(
-    owner: str, repo: str, number: int, page: int = 1, per_page: int = 30
-) -> JSONResponse:
-    """One page of the pull's files; like GitHub, at most 3000 of them in all."""
+async def gh_list_pull_files(owner: str, repo: str, number: int) -> JSONResponse:
     pr = fakes.find_pull(number, owner, repo)
     if pr is None:
         return JSONResponse({"message": "Not Found"}, status_code=404)
-    size = max(min(per_page, 100), 1)
-    start = max(page - 1, 0) * size
-    return JSONResponse(pr["files"][:3000][start : start + size])
+    return JSONResponse(pr["files"])
 
 
 @app.post("/fake-gh/repos/{owner}/{repo}/pulls/{number}/reviews")
-def gh_submit_pull_review(
-    owner: str, repo: str, number: int, request: Request, body: _JsonBody
+async def gh_submit_pull_review(
+    owner: str, repo: str, number: int, request: Request
 ) -> JSONResponse:
     """Submit a review as the person whose token was used, as GitHub does."""
+    body = await request.json()
     author = _token_login(request)
     if not author:
         return JSONResponse({"message": "Resource not accessible by integration"}, status_code=403)
@@ -1699,12 +1412,13 @@ def gh_submit_pull_review(
 
 
 @app.post("/fake-gh/repos/{owner}/{repo}/issues/{number}/comments")
-def gh_create_issue_comment(
-    owner: str, repo: str, number: int, request: Request, body: _JsonBody
+async def gh_create_issue_comment(
+    owner: str, repo: str, number: int, request: Request
 ) -> JSONResponse:
     pr = fakes.find_pull(number, owner, repo)
     if pr is None:
         return JSONResponse({"message": "Not Found"}, status_code=404)
+    body = await request.json()
     comment = fakes.add_issue_comment(
         pr, author=_token_login(request), body=str(body.get("body") or "")
     )
@@ -1712,10 +1426,13 @@ def gh_create_issue_comment(
 
 
 @app.post("/fake-gh/repos/{owner}/{repo}/pulls/{number}/requested_reviewers")
-def gh_request_reviewers(owner: str, repo: str, number: int, body: _JsonBody) -> JSONResponse:
+async def gh_request_reviewers(
+    owner: str, repo: str, number: int, request: Request
+) -> JSONResponse:
     pr = fakes.find_pull(number, owner, repo)
     if pr is None:
         return JSONResponse({"message": "Not Found"}, status_code=404)
+    body = await request.json()
     for login in body.get("reviewers") or []:
         if login == pr["author"]:
             return JSONResponse(
@@ -1728,12 +1445,13 @@ def gh_request_reviewers(owner: str, repo: str, number: int, body: _JsonBody) ->
 
 
 @app.delete("/fake-gh/repos/{owner}/{repo}/pulls/{number}/requested_reviewers")
-def gh_remove_requested_reviewers(
-    owner: str, repo: str, number: int, body: _JsonBody
+async def gh_remove_requested_reviewers(
+    owner: str, repo: str, number: int, request: Request
 ) -> JSONResponse:
     pr = fakes.find_pull(number, owner, repo)
     if pr is None:
         return JSONResponse({"message": "Not Found"}, status_code=404)
+    body = await request.json()
     removed = set(body.get("reviewers") or [])
     pr["requested_reviewers"] = [
         login for login in pr["requested_reviewers"] if login not in removed
@@ -1742,7 +1460,8 @@ def gh_remove_requested_reviewers(
 
 
 @app.put("/fake-gh/repos/{owner}/{repo}/pulls/{number}/merge")
-def gh_merge_pull(owner: str, repo: str, number: int, body: _JsonBody) -> JSONResponse:
+async def gh_merge_pull(owner: str, repo: str, number: int, request: Request) -> JSONResponse:
+    body = await request.json()
     status, payload = fakes.merge_pull(
         number,
         owner,
@@ -1756,7 +1475,7 @@ def gh_merge_pull(owner: str, repo: str, number: int, body: _JsonBody) -> JSONRe
 # Seeded reviews carry only ``{author, state}``, so the list has to be
 # normalised: the dashboard's review-decision read needs a login and an id.
 @app.get("/fake-gh/repos/{owner}/{repo}/pulls/{number}/reviews")
-def gh_list_pull_reviews(
+async def gh_list_pull_reviews(
     owner: str, repo: str, number: int, request: Request, page: int = 1
 ) -> JSONResponse:
     """Submitted reviews, plus a pending one only for its author, as GitHub does."""
@@ -1776,14 +1495,14 @@ def gh_list_pull_reviews(
 
 
 @app.get("/fake-gh/repos/{owner}/{repo}/collaborators/{username}/permission")
-def gh_collaborator_permission(owner: str, repo: str, username: str) -> JSONResponse:  # noqa: ARG001
+async def gh_collaborator_permission(owner: str, repo: str, username: str) -> JSONResponse:  # noqa: ARG001
     return JSONResponse(
         {"permission": fakes.collaborator_permission(username), "user": {"login": username}}
     )
 
 
 @app.get("/fake-gh/repos/{owner}/{repo}/commits/{sha}/check-runs")
-def gh_get_check_runs(owner: str, repo: str, sha: str) -> JSONResponse:
+async def gh_get_check_runs(owner: str, repo: str, sha: str) -> JSONResponse:
     pr = fakes.find_pull_by_sha(owner, repo, sha)
     if pr is None:
         return JSONResponse({"message": "Not Found"}, status_code=404)
@@ -1791,7 +1510,7 @@ def gh_get_check_runs(owner: str, repo: str, sha: str) -> JSONResponse:
 
 
 @app.get("/fake-gh/repos/{owner}/{repo}/commits/{sha}/status")
-def gh_get_commit_status(owner: str, repo: str, sha: str) -> JSONResponse:
+async def gh_get_commit_status(owner: str, repo: str, sha: str) -> JSONResponse:
     pr = fakes.find_pull_by_sha(owner, repo, sha)
     if pr is None:
         return JSONResponse({"message": "Not Found"}, status_code=404)
@@ -1799,7 +1518,8 @@ def gh_get_commit_status(owner: str, repo: str, sha: str) -> JSONResponse:
 
 
 @app.post("/fake-gh/graphql")
-def gh_graphql(request: Request, body: _JsonBody) -> JSONResponse:
+async def gh_graphql(request: Request) -> JSONResponse:
+    body = await request.json()
     variables = body.get("variables", {})
     query = body.get("query", "")
     if "MarkPullRequestReady" in query:
@@ -1811,35 +1531,6 @@ def gh_graphql(request: Request, body: _JsonBody) -> JSONResponse:
             {"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}}
         )
     viewer = _token_login(request)
-    if "QueuedPullRequests" in query:
-        data: dict[str, object] = {}
-        for key, number in variables.items():
-            if not key.startswith("number"):
-                continue
-            suffix = key.removeprefix("number")
-            pr = fakes.find_pull(number, variables[f"owner{suffix}"], variables[f"repo{suffix}"])
-            if pr is None:
-                data[f"pull{suffix}"] = None
-                continue
-            reviews = [
-                {"state": review["state"]}
-                for index, raw in enumerate(pr["reviews"])
-                if (review := fakes.review_rest_json(raw, index))["user"]["login"].lower()
-                == variables["reviewer"].lower()
-                and review["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
-            ]
-            data[f"pull{suffix}"] = {
-                "pullRequest": {
-                    "state": "MERGED" if pr["merged"] else pr["state"].upper(),
-                    "isDraft": pr["draft"],
-                    "title": pr["title"],
-                    "createdAt": pr["created_at"],
-                    "updatedAt": pr["updated_at"],
-                    "author": {"login": pr["author"]} if pr["author"] else None,
-                    "reviews": {"nodes": reviews[-1:]},
-                }
-            }
-        return JSONResponse({"data": data})
     mutation_input = variables.get("input")
     if "addPullRequestReviewThread" in query and isinstance(mutation_input, dict):
         comment = fakes.add_review_thread(viewer, mutation_input)
@@ -1859,60 +1550,18 @@ def gh_graphql(request: Request, body: _JsonBody) -> JSONResponse:
         return JSONResponse({"data": {"updatePullRequestReviewComment": payload}})
     owner = variables.get("owner")
     repo = variables.get("repo")
-    expression = variables.get("expression")
-    if "...on Tree" in query and isinstance(expression, str):
-        ref, _, path = expression.partition(":")
-        files = fakes.files_in_dir(str(owner), str(repo), path, ref)
-        tree = (
-            None
-            if files is None
-            else {
-                "entries": [
-                    {"path": name, "type": "blob", "object": {"text": text}}
-                    for name, text in files.items()
-                ]
-            }
-        )
-        return JSONResponse({"data": {"repository": {"object": tree}}})
-    if "query CommitCI(" in query:
-        oid = variables.get("oid")
-        found = fakes.find_pull_by_sha(str(owner), str(repo), oid) if isinstance(oid, str) else None
-        if found is None:
-            return JSONResponse({"errors": [{"type": "NOT_FOUND", "message": "No commit"}]})
-        return JSONResponse({"data": {"repository": {"object": fakes.commit_ci_graphql(found)}}})
     number = variables.get("number")
     if not isinstance(owner, str) or not isinstance(repo, str) or not isinstance(number, int):
         return JSONResponse({"errors": [{"message": "Invalid variables"}]}, status_code=400)
     pr = fakes.find_pull(number, owner, repo)
     if pr is None:
         return JSONResponse({"errors": [{"message": "Pull request not found"}]})
-    if "PullRequestTitleAndBody" in query:
-        title_and_body = {"title": pr["title"], "body": pr["body"]}
-        return JSONResponse({"data": {"repository": {"pullRequest": title_and_body}}})
-    if "PullRequestTips" in query:
-        tips = {"baseRefOid": fakes.base_sha(pr), "headRefOid": pr["head_sha"]}
-        return JSONResponse({"data": {"repository": {"pullRequest": tips}}})
-    if "PullRequestAllReviewThreads" in query or "PullRequestReviewThreadRoots" in query:
+    if "fullDatabaseId" in query and "reviewThreads" in query:
         threads = {
             "nodes": fakes.review_threads_graphql(pr, viewer),
             "pageInfo": {"hasNextPage": False, "endCursor": None},
         }
         return JSONResponse({"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}})
-    if "PullRequestMergePreflight" in query:
-        pull = {
-            "state": "MERGED" if pr["merged"] else pr["state"].upper(),
-            "headRefOid": pr["head_sha"],
-            "baseRefName": pr["base"],
-            "mergeStateStatus": pr["mergeable_state"].upper(),
-            "reviewThreads": {
-                "nodes": [
-                    {"id": f"PRRT_{index}", "isResolved": bool(thread.get("is_resolved", False))}
-                    for index, thread in enumerate(pr["review_threads"])
-                ],
-                "pageInfo": {"hasNextPage": False, "endCursor": None},
-            },
-        }
-        return JSONResponse({"data": {"repository": {"pullRequest": pull}}})
     if "PullRequestThreadCount" in query:
         return JSONResponse(
             {
@@ -1926,60 +1575,10 @@ def gh_graphql(request: Request, body: _JsonBody) -> JSONResponse:
             }
         )
     review_threads = {
-        "nodes": [
-            {"id": f"PRRT_{index}", **fakes.review_thread_graphql(thread)}
-            for index, thread in enumerate(pr["review_threads"])
-        ],
+        "nodes": [fakes.review_thread_graphql(thread) for thread in pr["review_threads"]],
         "pageInfo": {"hasNextPage": False, "endCursor": None},
     }
     pull_request: dict[str, Any] = {"reviewThreads": review_threads}
-    if "PullRequestStatus" in query:
-        reviews: list[dict[str, object]] = []
-        for index, raw in enumerate(pr["reviews"]):
-            review = fakes.review_rest_json(raw, index)
-            user = review["user"]
-            reviews.append(
-                {
-                    "fullDatabaseId": str(review["id"]),
-                    "state": review["state"],
-                    "author": {
-                        "__typename": "Bot" if user["login"].endswith("[bot]") else "User",
-                        "login": user["login"].removesuffix("[bot]"),
-                        "databaseId": user["id"],
-                        "avatarUrl": user["avatar_url"],
-                    },
-                }
-            )
-        pull_request.update(
-            {
-                "title": pr["title"],
-                "state": "MERGED" if pr["merged"] else pr["state"].upper(),
-                "isDraft": pr["draft"],
-                "createdAt": pr["created_at"],
-                "updatedAt": pr["updated_at"],
-                "additions": pr["additions"],
-                "deletions": pr["deletions"],
-                "author": {"__typename": "User", "login": pr["author"]},
-                "mergeable": (
-                    "UNKNOWN"
-                    if pr["mergeable"] is None
-                    else "MERGEABLE"
-                    if pr["mergeable"]
-                    else "CONFLICTING"
-                ),
-                "mergeStateStatus": pr["mergeable_state"].upper(),
-                "autoMergeRequest": None,
-                "headRefName": pr["head"],
-                "headRefOid": pr["head_sha"],
-                "baseRefName": pr["base"],
-                "reviewDecision": pr["review_decision"],
-                "reviews": {
-                    "nodes": reviews,
-                    "pageInfo": {"hasNextPage": False, "endCursor": None},
-                },
-                "commits": {"nodes": [{"commit": fakes.commit_ci_graphql(pr)}]},
-            }
-        )
     if "PullRequestFixReviews" in query:
         pull_request.update(
             {
@@ -1998,14 +1597,6 @@ def gh_graphql(request: Request, body: _JsonBody) -> JSONResponse:
                 },
             }
         )
-    if "query PullRequestCI(" in query:
-        pull_request = {
-            "state": "MERGED" if pr.get("merged") else str(pr.get("state", "open")).upper(),
-            "headRefOid": pr["head_sha"],
-            "headRefName": pr["head"],
-            "baseRefName": pr["base"],
-            "commits": {"nodes": [{"commit": fakes.commit_ci_graphql(pr)}]},
-        }
     if "PullRequestFixChecks" in query:
         pull_request = {
             "commits": {
@@ -2090,7 +1681,6 @@ async def slack_delete_message(request: Request) -> JSONResponse:
 async def slack_conversations_open(request: Request) -> JSONResponse:
     body = await _slack_form(request)
     user = str(body.get("users") or "")
-    user = {"W123BOB": "U_BOB", "W123ALICE": "U_ALICE"}.get(user, user)
     return _ok({"channel": {"id": f"D_{user.removeprefix('U_')}"}})
 
 
@@ -2155,23 +1745,6 @@ async def slack_reactions_add(request: Request) -> JSONResponse:
     return _ok()
 
 
-@app.get("/fake-slack/users.list")
-async def slack_users_list() -> JSONResponse:
-    return _ok(
-        {
-            "members": [
-                {
-                    "id": user_id,
-                    "name": info["name"],
-                    "profile": {"display_name": info["real_name"], "real_name": info["real_name"]},
-                }
-                for user_id, info in _SLACK_USERS.items()
-                if "_" not in user_id
-            ]
-        }
-    )
-
-
 @app.get("/fake-slack/users.info")
 async def slack_users_info(user: str = "") -> JSONResponse:
     info = _SLACK_USERS.get(
@@ -2198,7 +1771,8 @@ _CHANNEL_NAMES = {REVIEW_CHANNEL: "reviews"}
 
 @app.get("/fake-slack/conversations.info")
 async def slack_conversations_info(channel: str = "") -> JSONResponse:
-    name = _CHANNEL_NAMES.get(channel, "demo")
+    code_channel = fakes.CODE_CHANNELS.get(channel)
+    name = code_channel["name"] if code_channel else _CHANNEL_NAMES.get(channel, "demo")
     data: dict[str, Any] = {
         "id": channel,
         "name": name,
@@ -2212,6 +1786,8 @@ async def slack_conversations_info(channel: str = "") -> JSONResponse:
         "topic": {"value": "Demo channel topic"},
         "purpose": {"value": "Demo channel purpose"},
     }
+    if code_channel:
+        data["properties"] = {"record_channel": {"record_type": "agent_channel"}}
     return _ok({"channel": data})
 
 
@@ -2255,6 +1831,71 @@ async def slack_conversations_history(channel: str = "") -> JSONResponse:
             ]
         }
     )
+
+
+@app.post("/fake-slack/agents.conversations.create")
+async def slack_create_code_channel(request: Request) -> JSONResponse:
+    channel = fakes.create_code_channel(await request.json())
+    return _ok({"channel": {"id": channel["id"]}})
+
+
+@app.post("/fake-slack/agents.sessions.setStatus")
+async def slack_set_code_channel_status(request: Request) -> JSONResponse:
+    body = await request.json()
+    channel = fakes.update_code_channel(
+        str(body.get("channel_id") or ""), status=body.get("status")
+    )
+    return _ok() if channel else JSONResponse({"ok": False, "error": "channel_not_found"})
+
+
+@app.post("/fake-slack/agents.sessions.rename")
+async def slack_rename_code_channel(request: Request) -> JSONResponse:
+    body = await request.json()
+    channel = fakes.update_code_channel(str(body.get("channel_id") or ""), name=body.get("title"))
+    return _ok() if channel else JSONResponse({"ok": False, "error": "channel_not_found"})
+
+
+@app.post("/fake-slack/agents.conversations.setProperties")
+async def slack_set_code_channel_properties(request: Request) -> JSONResponse:
+    body = await request.json()
+    channel_id = str(body.get("channel_id") or "")
+    code_channel = body.get("code_channel") if isinstance(body.get("code_channel"), dict) else {}
+    values: dict[str, Any] = {}
+    if "context_bar_items" in code_channel:
+        values["context_bar_items"] = code_channel["context_bar_items"]
+    if "summary_message" in code_channel:
+        values["summary_message"] = code_channel["summary_message"]
+    if "agent_resource" in body:
+        values["agent_resource"] = body["agent_resource"]
+    channel = fakes.update_code_channel(channel_id, **values)
+    return _ok() if channel else JSONResponse({"ok": False, "error": "channel_not_found"})
+
+
+@app.post("/fake-slack/agents.conversations.setCommands")
+async def slack_set_code_channel_commands(request: Request) -> JSONResponse:
+    body = await request.json()
+    channel = fakes.update_code_channel(
+        str(body.get("channel_id") or ""), commands=body.get("commands", [])
+    )
+    return _ok() if channel else JSONResponse({"ok": False, "error": "channel_not_found"})
+
+
+@app.post("/fake-slack/agents.conversations.setView")
+async def slack_set_code_channel_view(request: Request) -> JSONResponse:
+    body = await request.json()
+    channel = fakes.CODE_CHANNELS.get(str(body.get("channel_id") or ""))
+    if channel is None:
+        return JSONResponse({"ok": False, "error": "channel_not_found"})
+    view = {**body, "view_id": f"V{len(channel['views']) + 1}"}
+    channel["views"].append(view)
+    return _ok(view)
+
+
+@app.post("/fake-slack/agents.conversations.archive")
+async def slack_archive_code_channel(request: Request) -> JSONResponse:
+    body = await request.json()
+    channel = fakes.update_code_channel(str(body.get("channel_id") or ""), archived=True)
+    return _ok() if channel else JSONResponse({"ok": False, "error": "channel_not_found"})
 
 
 @app.get("/fake-slack/chat.getPermalink")

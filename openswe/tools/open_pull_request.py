@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Annotated, Any
 from urllib.parse import quote
@@ -12,42 +11,35 @@ from langgraph.config import get_config
 from langgraph.prebuilt import InjectedState
 from langgraph_sdk import get_client
 
-from openswe.agent_api.connections import GITHUB_USER
-from openswe.agent_api.git_metadata import record_pr_target
+from openswe.act_as.gate import require_consent
 from openswe.analytics.usage import record_agent_pr_usage
 from openswe.audit_logs.tools import audit_tool
 from openswe.credential_scope import (
-    GitHubCredentialScope,
+    PrAuthorNotAParticipant,
     pr_author_login,
     private_credential_login,
 )
 from openswe.github.app import get_github_app_installation_token
-from openswe.github.approval_policy import PullRequestApproval
 from openswe.github.comments import derive_pr_state
-from openswe.github.http import GitHubClient
 from openswe.github.pull_requests import AGENT_OPENED_LINK_SOURCE, PullRequest, ThreadLink
 from openswe.github.token import GitHubUserAuthRequired
-from openswe.merge_queue.advisory import AdvisoryTriage
-from openswe.prompts import prompt
-from openswe.run_auth import PRRequesterRequired
 from openswe.run_config import RunConfig
 from openswe.slack.client import (
     get_active_slack_thread,
     get_slack_permalink,
     parse_github_pr_url,
 )
-from openswe.slack.dm import is_concierge_thread
-from openswe.slack.pr_handoff import PrHandoff
-from openswe.threads.plan_store import get_plan_content
-from openswe.threads.store import THREADS
-from openswe.threads.summary import upsert_pull_request_record
-from openswe.utils.authorship import PR_ATTRIBUTION_TEXTS, add_pr_collaboration_note
-from openswe.utils.dashboard_links import (
-    DashboardLinks,
-    dashboard_plan_url,
-    dashboard_thread_url,
+from openswe.slack.code_channels import (
+    is_code_channel_session,
+    repo_context_bar_items,
+    set_agent_resource,
+    set_context_bar,
+    set_view,
 )
-from openswe.utils.http_pool import pooled_transport
+from openswe.threads.plan_store import get_plan_content
+from openswe.transcript.mirror import mirror_thread_metadata
+from openswe.utils.authorship import PR_ATTRIBUTION_TEXT, add_pr_collaboration_note
+from openswe.utils.dashboard_links import dashboard_plan_url, dashboard_thread_url
 from openswe.utils.langsmith import create_langsmith_thread_feedback
 from openswe.utils.run_usage import summarize_run_usage
 
@@ -72,17 +64,11 @@ _REPORTED_RESPONSE_HEADERS = (
 )
 
 
-async def _resolve_pr_author_token(*, for_creation: bool = True) -> tuple[str | None, str]:
-    """Use the authorized PR author's OAuth, or the bot for system-owned work.
-
-    The requester's own GitHub grant, which an MDA run reads from the deployment's
-    connection, comes before their dashboard sign-in.
-    """
-    login = await pr_author_login(for_creation=for_creation)
+async def _resolve_pr_author_token(author: str | None = None) -> tuple[str | None, str]:
+    """Use the requested or requesting person's OAuth, and the bot for system threads."""
+    login = await pr_author_login(author)
     if login is None:
         return await get_github_app_installation_token(), "bot"
-    if granted := await _requester_grant(login):
-        return granted, "user"
     from openswe.dashboard.profiles import get_valid_access_token
 
     token = await get_valid_access_token(login)
@@ -91,37 +77,7 @@ async def _resolve_pr_author_token(*, for_creation: bool = True) -> tuple[str | 
     return token, "user"
 
 
-async def _requester_grant(login: str) -> str | None:
-    """The run's GitHub grant, when ``login``, whom the PR opens as, is the run's
-    requester and the grant is that account's.
-
-    The run carries only its requester's grant, so another participant the PR opens
-    as keeps their own sign-in. A grant of another account is never used.
-    """
-    token = GITHUB_USER.credential()
-    requester = (RunConfig.from_runtime().github_login or "").strip()
-    if token is None or requester.lower() != login.lower():
-        return None
-    try:
-        async with GitHubClient.connect(token=token) as github:
-            granted = await github.viewer_login()
-    except httpx2.HTTPError, ValueError:
-        logger.warning(
-            "Could not read whose GitHub grant the run carries; using the requester's sign-in",
-            extra={"github_login": login},
-            exc_info=True,
-        )
-        return None
-    if granted.lower() != login.lower():
-        logger.warning(
-            "The run's GitHub grant is not the requester's account; using their sign-in",
-            extra={"github_login": login, "granted_login": granted},
-        )
-        return None
-    return token
-
-
-async def _installation_has_repository(client: httpx2.AsyncClient, owner: str, repo: str) -> bool:
+async def _workspace_has_repository(client: httpx2.AsyncClient, owner: str, repo: str) -> bool:
     token = await get_github_app_installation_token()
     if not token:
         return False
@@ -186,38 +142,9 @@ def _github_response_summary(resp: httpx2.Response | None) -> str:
     return " " + ". ".join(parts) + "."
 
 
-class DraftPreference:
-    def __init__(self, draft: bool) -> None:
-        cfg = _configurable()
-        self.fallback = cfg.draft_prs if cfg.draft_prs is not None else draft
-        self.login = cfg.github_login or ""
-        self.lookup: asyncio.Task[bool] | None = None
-
-    async def __aenter__(self) -> DraftPreference:
-        if self.login:
-            self.lookup = asyncio.create_task(self.refresh())
-        return self
-
-    async def __aexit__(self, *_exc: object) -> None:
-        if self.lookup is not None:
-            self.lookup.cancel()
-
-    async def refresh(self) -> bool:
-        from openswe.dashboard.profiles import PROFILES
-
-        try:
-            profile = await PROFILES.get(self.login)
-            preference = profile.get("draft_prs") if profile else None
-            return preference if isinstance(preference, bool) else self.fallback
-        except Exception:
-            logger.exception("Could not refresh PR draft preference")
-            return self.fallback
-
-    @property
-    def value(self) -> bool:
-        if self.lookup is not None and self.lookup.done() and not self.lookup.cancelled():
-            return self.lookup.result()
-        return self.fallback
+def _effective_draft(draft: bool) -> bool:
+    preference = _configurable().draft_prs
+    return preference if preference is not None else draft
 
 
 def _configurable() -> RunConfig:
@@ -265,8 +192,6 @@ def _failure_payload(
     )
     return {
         "success": False,
-        "code": code,
-        "http_status": http_status,
         "error": (
             "Failed to open an attributed PR with open_pull_request. "
             f"Reason: {reason}. Likely cause: {likely_cause}. "
@@ -344,7 +269,7 @@ def _access_failure_payload(
         http_status=http_status,
         reason=reason,
         likely_cause=(
-            "the Robin GitHub App or PR author token is not installed on, granted access "
+            "the Open SWE GitHub App or PR author token is not installed on, granted access "
             "to, or able to see this repository or one of the PR branches"
         ),
         branch_pushed=branch_pushed,
@@ -386,12 +311,12 @@ def _branch_failure_payload(
 
 
 async def _revoked_token_payload(
-    *, token: str, owner: str, repo: str, head: str, base: str
+    *, author: str | None, token: str, owner: str, repo: str, head: str, base: str
 ) -> dict[str, Any]:
     from openswe.dashboard.oauth import build_settings_url
     from openswe.dashboard.profiles import mark_access_token_revoked
 
-    if login := await pr_author_login(for_creation=True):
+    if login := await pr_author_login(author):
         await mark_access_token_revoked(login, token)
     settings_url = build_settings_url()
     return _failure_payload(
@@ -421,6 +346,7 @@ async def _preflight_pr_access(
     client: httpx2.AsyncClient,
     token: str,
     token_kind: str,
+    author: str | None,
     owner: str,
     repo: str,
     head: str,
@@ -429,7 +355,7 @@ async def _preflight_pr_access(
     repo_resp = await _github_get(client, token, f"/repos/{owner}/{repo}")
     if repo_resp.status_code == 401 and token_kind == "user":
         return await _revoked_token_payload(
-            token=token, owner=owner, repo=repo, head=head, base=base
+            author=author, token=token, owner=owner, repo=repo, head=head, base=base
         )
     if repo_resp.status_code in {403, 404}:
         return _access_failure_payload(
@@ -597,6 +523,34 @@ async def _fetch_pr_details(
     return data if isinstance(data, dict) else {}
 
 
+def _upsert_pull_request(records: object, record: dict[str, Any]) -> list[dict[str, Any]]:
+    existing = records if isinstance(records, list) else []
+    repo = record.get("repo_full_name")
+    number = record.get("number")
+    url = record.get("url")
+    for item in existing:
+        if (
+            isinstance(item, dict)
+            and (
+                (item.get("repo_full_name") == repo and item.get("number") == number)
+                or item.get("url") == url
+            )
+            and isinstance(item.get("slack_feedback"), dict)
+        ):
+            record = {**record, "slack_feedback": item["slack_feedback"]}
+            break
+    return [
+        item
+        for item in existing
+        if isinstance(item, dict)
+        and not (
+            item.get("repo_full_name") == repo
+            and item.get("number") == number
+            or item.get("url") == url
+        )
+    ] + [record]
+
+
 async def _thread_pull_requests(thread_id: str) -> list[dict[str, Any]]:
     try:
         thread = await get_client().threads.get(thread_id)
@@ -665,29 +619,19 @@ async def _record_pr_opened_feedback(thread_id: str, *, pr_url: str) -> None:
     )
 
 
-def _run_model(
-    cfg: RunConfig, run_state: Mapping[str, object] | None
-) -> tuple[str | None, str | None]:
-    """The model and effort this run calls: the one its preparation chose, else its start's."""
-    selected = (run_state or {}).get("selected_model_id")
-    if isinstance(selected, str) and selected:
-        effort = (run_state or {}).get("selected_effort")
-        return selected, effort if isinstance(effort, str) else None
-    return cfg.resolved_agent_model_id, cfg.resolved_agent_effort
-
-
 async def _record_pr_telemetry(
     *,
-    refresh: tuple[httpx2.AsyncClient, str] | None = None,
+    client: httpx2.AsyncClient,
+    token: str,
     owner: str,
     repo: str,
     head: str,
     base: str,
     pr: dict[str, Any],
+    resolves_thread: bool = False,
     retitle_thread: bool = True,
     record_opening: bool = True,
     creation_response: dict[str, Any] | None = None,
-    run_state: Mapping[str, object] | None = None,
 ) -> None:
     pr_number = pr.get("number")
     if not isinstance(pr_number, int):
@@ -723,13 +667,9 @@ async def _record_pr_telemetry(
                 exc_info=True,
             )
     try:
-        details = await _fetch_pr_details(*refresh, owner, repo, pr_number) if refresh else pr
-        pr_head = details.get("head") or pr.get("head")
-        if isinstance(pr_head, dict) and isinstance(pr_head.get("ref"), str):
-            record_pr_target(f"{owner}/{repo}", pr_head["ref"])
+        details = await _fetch_pr_details(client, token, owner, repo, pr_number)
         config = get_config()
         cfg = RunConfig.from_config(config)
-        model_id, effort = _run_model(cfg, run_state)
         thread_id = cfg.thread_id
         github_login = cfg.github_login
         if not (github_login or "").strip():
@@ -764,7 +704,7 @@ async def _record_pr_telemetry(
             created_at=details.get("created_at") or pr.get("created_at"),
             merged_at=details.get("merged_at") or pr.get("merged_at"),
             invocation_id=cfg.invocation_id,
-            model_id=model_id,
+            model_id=cfg.resolved_agent_model_id,
             source=cfg.source,
             repository_private=(
                 details.get("base", {}).get("repo", {}).get("private")
@@ -777,16 +717,7 @@ async def _record_pr_telemetry(
             await _record_pr_opened_feedback(
                 thread_id, pr_url=pr_url if isinstance(pr_url, str) else ""
             )
-        if (
-            isinstance(thread_id, str)
-            and thread_id
-            and not (
-                cfg.slack_thread
-                and is_concierge_thread(
-                    cfg.slack_thread.channel_context, cfg.slack_thread.thread_ts
-                )
-            )
-        ):
+        if isinstance(thread_id, str) and thread_id:
             repo_private = None
             base_repo = details.get("base", {}).get("repo")
             if isinstance(base_repo, dict) and isinstance(base_repo.get("private"), bool):
@@ -823,11 +754,15 @@ async def _record_pr_telemetry(
                     else ""
                 ),
                 "diff_stats": diff_stats,
+                "resolves_thread": resolves_thread,
             }
             run_id = config.get("run_id") or cfg.run_id
-            pull_requests = upsert_pull_request_record(
-                await _thread_pull_requests(thread_id), record
-            )
+            if run_id and cfg.slack_thread and cfg.slack_thread.channel_id:
+                record["slack_feedback"] = {
+                    "run_id": str(run_id),
+                    "channel_id": cfg.slack_thread.channel_id,
+                }
+            pull_requests = _upsert_pull_request(await _thread_pull_requests(thread_id), record)
             metadata: dict[str, Any] = {
                 "agent_kind": "agent",
                 "pr_url": pr_url if isinstance(pr_url, str) else "",
@@ -846,9 +781,13 @@ async def _record_pr_telemetry(
             }
             if repo_private is not None:
                 metadata["repo_private"] = repo_private
-            await THREADS.update(thread_id, metadata)
             if record_opening and retitle_thread and isinstance(pr_title, str) and pr_title:
-                await THREADS.retitle(thread_id, pr_title)
+                metadata.update({"title": pr_title, "title_seed": None})
+            await get_client().threads.update(thread_id=thread_id, metadata=metadata)
+            if "title" in metadata:
+                await mirror_thread_metadata(
+                    thread_id, {"title": metadata["title"], "title_seed": None}
+                )
             origin = (
                 cfg.slack_thread
                 if record_opening and cfg.slack_thread and cfg.slack_thread.channel_id
@@ -874,8 +813,10 @@ async def _record_pr_telemetry(
                         if record_opening and isinstance(opening_head_sha, str)
                         else ""
                     ),
-                    opening_model_id=(model_id or "") if record_opening else "",
-                    opening_effort=(effort or "") if record_opening else "",
+                    opening_model_id=(
+                        (cfg.resolved_agent_model_id or "") if record_opening else ""
+                    ),
+                    opening_effort=(cfg.resolved_agent_effort or "") if record_opening else "",
                     langsmith_run_id=str(run_id) if record_opening and run_id else "",
                     slack_team_id=origin.team_id if origin else "",
                     slack_channel_id=origin.channel_id if origin else "",
@@ -886,6 +827,7 @@ async def _record_pr_telemetry(
                     ),
                     author=author if isinstance(author, str) else "",
                     author_github_id=author_id if isinstance(author_id, int) else None,
+                    resolves_thread=resolves_thread,
                     additions=additions,
                     deletions=deletions,
                     changed_files=changed_files,
@@ -899,7 +841,48 @@ async def _record_pr_telemetry(
                     extra={"pr_repo_full_name": f"{owner}/{repo}", "pr_number": pr_number},
                     exc_info=True,
                 )
-
+            active = await get_active_slack_thread(
+                get_client(),
+                thread_id,
+                cfg.slack_thread.dump() if cfg.slack_thread else None,
+            )
+            if active and is_code_channel_session(str(active.get("thread_ts") or "")):
+                channel_id = str(active.get("channel_id") or "")
+                await set_context_bar(
+                    channel_id,
+                    repo_context_bar_items(
+                        {"owner": owner, "name": repo},
+                        branch=head,
+                        pr_url=pr_url if isinstance(pr_url, str) else "",
+                        dashboard_url=dashboard_thread_url(thread_id) or "",
+                    ),
+                )
+                if isinstance(pr_url, str):
+                    await set_agent_resource(
+                        channel_id,
+                        {
+                            "url": pr_url,
+                            "resource_type": "pull_request",
+                            "title": (
+                                pr_title[:255]
+                                if isinstance(pr_title, str) and pr_title
+                                else "Pull request"
+                            ),
+                            "provider": "GitHub",
+                        },
+                    )
+                response = await client.get(
+                    f"{GITHUB_API}/repos/{owner}/{repo}/pulls/{pr_number}",
+                    headers={**_auth_headers(token), "Accept": "application/vnd.github.v3.diff"},
+                )
+                if response.status_code == 200 and response.text.strip():
+                    await set_view(
+                        channel_id,
+                        "diff",
+                        content=response.text,
+                        base_branch=base,
+                        head_branch=head,
+                    )
     except Exception:
         logger.debug(
             "Failed to record PR usage for %s/%s#%s", owner, repo, pr_number, exc_info=True
@@ -929,6 +912,7 @@ async def _build_source_reference_lines(cfg: RunConfig) -> list[str]:
 
     if cfg.source == "slack":
         active = await get_active_slack_thread(
+            get_client(),
             cfg.thread_id,
             cfg.slack_thread.dump() if cfg.slack_thread else None,
         )
@@ -995,19 +979,11 @@ async def _stamp_attribution_footer(body: str, state: dict[str, Any] | None = No
                     effort = value
         except Exception:
             logger.debug("Could not read the thread's model for the PR footer", exc_info=True)
-    automated = bool(
-        cfg.automation_invocation_id and cfg.automation_invocation_id == cfg.invocation_id
-    )
-    automation_url = None
-    if automated and cfg.schedule_id and (base_url := DashboardLinks.base_url()):
-        automation_url = f"{base_url}/agents/automations/{quote(cfg.schedule_id, safe='')}"
     return add_pr_collaboration_note(
         body,
         thread_url=dashboard_thread_url(cfg.thread_id) if cfg.thread_id else None,
         model_id=model_id,
         reasoning_effort=effort,
-        automated=automated,
-        automation_url=automation_url,
     )
 
 
@@ -1034,10 +1010,7 @@ async def _maybe_append_references(
         if not lines:
             return body
         references = f"{_REFERENCES_HEADING}\n" + "\n".join(lines)
-        footer_start = min(
-            (start for text in PR_ATTRIBUTION_TEXTS if (start := body.find(text)) >= 0),
-            default=-1,
-        )
+        footer_start = body.find(PR_ATTRIBUTION_TEXT)
         if footer_start < 0:
             return f"{body.rstrip()}\n\n{references}"
         before_footer = body[:footer_start].rstrip()
@@ -1057,59 +1030,27 @@ async def _open_pull_request(
     title: str,
     body: str,
     draft: bool,
+    resolves_thread: bool = False,
     retitle_thread: bool = True,
+    author: str | None = None,
     state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    cfg = RunConfig.from_runtime()
-    handoff = cfg.slack_pr_handoff
-    if handoff is not None and not handoff.allows(owner=owner, repo=repo, head=head, base=base):
-        return _failure_payload(
-            code="pr_handoff_target_mismatch",
-            owner=owner,
-            repo=repo,
-            head=head,
-            base=base,
-            token_kind="none",
-            http_status=None,
-            reason=(
-                "This run may only open the PR the Open draft PR click approved: "
-                f"{handoff.owner}/{handoff.repo}:{handoff.head} into {handoff.base}"
-            ),
-            likely_cause="the requested repository or branches differ from the approved ones",
-            branch_pushed=None,
-            failed_step="pr_handoff_target",
-        )
-    ask_channel = await GitHubCredentialScope.is_public_listening_channel()
     try:
-        if (case := await AdvisoryTriage.for_fix_pr(cfg)) is not None:
-            case.require_fix_pr_target(f"{owner}/{repo}", head, base)
-            token = await get_github_app_installation_token(repositories=[repo])
-            kind = "bot"
-        else:
-            token, kind = await _resolve_pr_author_token()
-    except PRRequesterRequired:
-        if not await PrHandoff.offer(owner=owner, repo=repo, head=head, base=base):
-            raise
-        _record_open_pr_failure_telemetry(
-            code="pr_requester_handoff",
+        token, kind = await _resolve_pr_author_token(author)
+    except PrAuthorNotAParticipant as exc:
+        return _failure_payload(
+            code="pr_author_not_a_participant",
             owner=owner,
             repo=repo,
             head=head,
             base=base,
-            token_kind="none",
+            token_kind="user",
             http_status=None,
+            reason=str(exc),
+            likely_cause="the requested author has not posted in this thread",
             branch_pushed=None,
             failed_step="resolve_pr_author_token",
         )
-        return {
-            "success": False,
-            "handoff_offered": True,
-            "error": prompt(
-                "tools/open-pull-request-handoff", owner=owner, repo=repo, head=head
-            ).strip(),
-        }
-    if ask_channel and kind != "user":
-        raise GitHubUserAuthRequired(RunConfig.from_runtime().source or "slack", None)
     if not token:
         return _failure_payload(
             code="no_github_token",
@@ -1125,14 +1066,11 @@ async def _open_pull_request(
             failed_step="resolve_pr_author_token",
         )
 
-    async with (
-        DraftPreference(True if ask_channel else draft) as preference,
-        httpx2.AsyncClient(transport=pooled_transport(), timeout=30.0) as client,
-    ):
+    async with httpx2.AsyncClient(timeout=30.0) as client:
         if (
             kind == "user"
             and await private_credential_login() is None
-            and not await _installation_has_repository(client, owner, repo)
+            and not await _workspace_has_repository(client, owner, repo)
         ):
             return _access_failure_payload(
                 owner=owner,
@@ -1141,14 +1079,26 @@ async def _open_pull_request(
                 base=base,
                 token_kind=kind,
                 http_status=None,
-                reason="Could not verify the target repository belongs to the deployment's GitHub App installation",
+                reason="Could not verify the target repository belongs to the workspace GitHub App installation",
                 branch_pushed=None,
-                failed_step="installation_repository",
+                failed_step="workspace_repo",
             )
+        if refusal := await require_consent(
+            thread_id=_configurable().thread_id,
+            token_kind=kind,
+            author=author,
+            owner=owner,
+            repo=repo,
+            head=head,
+            base=base,
+            title=title,
+        ):
+            return dict(refusal)
         preflight_failure = await _preflight_pr_access(
             client=client,
             token=token,
             token_kind=kind,
+            author=author,
             owner=owner,
             repo=repo,
             head=head,
@@ -1156,19 +1106,11 @@ async def _open_pull_request(
         )
         if preflight_failure is not None:
             return preflight_failure
-        requesters: set[str] = set()
-        if kind == "user" and ask_channel:
-            requester = await pr_author_login()
-            requesters = {
-                login
-                for login in (requester, RunConfig.from_runtime().github_login)
-                if isinstance(login, str) and login
-            }
         body = await _stamp_attribution_footer(
             await _maybe_append_references(client, token, owner, repo, body),
             state,
         )
-        draft = True if handoff is not None else preference.value
+        draft = _effective_draft(draft)
         payload = {
             "title": title,
             "head": head,
@@ -1176,17 +1118,6 @@ async def _open_pull_request(
             "body": body,
             "draft": draft,
         }
-        from openswe.dashboard.settings_cache import cached_settings
-
-        cfg = _configurable()
-        if (
-            cfg.thread_id
-            and (await cached_settings()).get("implementation_walkthrough_enabled") is True
-        ):
-            await THREADS.update(
-                cfg.thread_id,
-                {"implementation_pr_target": {"repository": f"{owner}/{repo}", "head": head}},
-            )
         resp = await client.post(
             f"{GITHUB_API}/repos/{owner}/{repo}/pulls",
             headers=_auth_headers(token),
@@ -1196,62 +1127,17 @@ async def _open_pull_request(
             pr = resp.json()
             if isinstance(pr, dict):
                 await _record_pr_telemetry(
-                    refresh=(client, token),
+                    client=client,
+                    token=token,
                     owner=owner,
                     repo=repo,
                     head=head,
                     base=base,
                     pr=pr,
+                    resolves_thread=resolves_thread,
                     retitle_thread=retitle_thread,
                     creation_response=pr,
-                    run_state=state,
                 )
-                number = pr.get("number")
-                if (
-                    requesters
-                    and isinstance(number, int)
-                    and not await PullRequestApproval.record_requesters(
-                        owner, repo, number, requesters
-                    )
-                ):
-                    # Unrecorded requesters could approve their own change, so it can't stay open.
-                    closed = await client.patch(
-                        f"{GITHUB_API}/repos/{owner}/{repo}/pulls/{number}",
-                        headers=_auth_headers(token),
-                        json={"state": "closed"},
-                    )
-                    reason = (
-                        "Robin could not record who requested the pull request, so it closed it"
-                        if closed.status_code == 200  # noqa: PLR2004
-                        else f"Robin could not record who requested #{number} and could not "
-                        "close it; close it by hand, since its requester could approve it"
-                    )
-                    return _failure_payload(
-                        code="requester_unrecorded",
-                        owner=owner,
-                        repo=repo,
-                        head=head,
-                        base=base,
-                        token_kind=kind,
-                        http_status=None,
-                        reason=reason,
-                        likely_cause="the database write failed; try again",
-                        branch_pushed=True,
-                        failed_step="record_requesters",
-                    )
-            from openswe.baby_sit import BabySitWatch
-            from openswe.tools.manage_baby_sit import dispatch_run_config, source_context_for
-
-            auto_fix_armed = await BabySitWatch.arm_for_new_pr(
-                author_token=token if kind == "user" else None,
-                requester=(cfg.github_login or "").strip(),
-                thread_id=cfg.thread_id or "",
-                owner=owner,
-                repo=repo,
-                pr=pr,
-                run_config=dispatch_run_config(cfg, cfg.thread_id or "", None),
-                source_context=source_context_for(cfg),
-            )
             return {
                 "success": True,
                 "created": True,
@@ -1259,7 +1145,6 @@ async def _open_pull_request(
                 "number": pr.get("number"),
                 "author": (pr.get("user") or {}).get("login"),
                 "token_kind": kind,
-                **({"auto_fix": True} if auto_fix_armed else {}),
             }
 
         # A PR for this head branch may already exist — return it so the agent
@@ -1268,37 +1153,17 @@ async def _open_pull_request(
             existing = await _find_existing_pr(client, token, owner, repo, head)
             if existing is not None:
                 await _record_pr_telemetry(
-                    refresh=(client, token),
+                    client=client,
+                    token=token,
                     owner=owner,
                     repo=repo,
                     head=head,
                     base=base,
                     pr=existing,
+                    resolves_thread=resolves_thread,
                     retitle_thread=retitle_thread,
                     record_opening=False,
-                    run_state=state,
                 )
-                number = existing.get("number")
-                if (
-                    requesters
-                    and isinstance(number, int)
-                    and not await PullRequestApproval.record_requesters(
-                        owner, repo, number, requesters
-                    )
-                ):
-                    return _failure_payload(
-                        code="requester_unrecorded",
-                        owner=owner,
-                        repo=repo,
-                        head=head,
-                        base=base,
-                        token_kind=kind,
-                        http_status=None,
-                        reason="Robin could not record who requested the pull request",
-                        likely_cause="the database write failed; try again",
-                        branch_pushed=True,
-                        failed_step="record_requesters",
-                    )
                 return {
                     "success": True,
                     "created": False,
@@ -1347,11 +1212,13 @@ async def open_pull_request(
     title: str,
     body: str,
     draft: bool = True,
+    resolves_thread: bool = False,
     retitle_thread: bool = True,
+    author: str = "",
     state: Annotated[dict[str, Any] | None, InjectedState] = None,
 ) -> dict[str, Any]:
     """Implement the `open_pull_request` tool."""
-    result = await _open_pull_request(
+    return await _open_pull_request(
         owner=owner,
         repo=repo,
         head=head,
@@ -1359,27 +1226,11 @@ async def open_pull_request(
         title=title,
         body=body,
         draft=draft,
+        resolves_thread=resolves_thread,
         retitle_thread=retitle_thread,
+        author=author or None,
         state=state,
     )
-    handoff = RunConfig.from_runtime().slack_pr_handoff
-    if (
-        handoff is not None
-        and handoff.allows(owner=owner, repo=repo, head=head, base=base)
-        and result.get("http_status") in (401, 403, 404)
-        and result.get("code")
-        in (
-            _ACCESS_FAILURE_CODE,
-            _BRANCH_FAILURE_CODE,
-            "github_user_auth_revoked",
-            "github_pr_create_failed",
-        )
-        and (head_branch := _head_branch_for_repo(owner, head)) is not None
-        and await PrHandoff.branches_exist(owner=owner, repo=repo, head=head_branch, base=base)
-        and await PrHandoff.offer(owner=owner, repo=repo, head=head, base=base)
-    ):
-        result["handoff_offered"] = True
-    return result
 
 
 def _ref_name(pr: dict[str, Any], side: str) -> str:
@@ -1389,47 +1240,33 @@ def _ref_name(pr: dict[str, Any], side: str) -> str:
 
 
 @audit_tool()
-async def link_pull_request(pr_url: str) -> dict[str, Any]:
+async def link_pull_request(pr_url: str, resolves_thread: bool = False) -> dict[str, Any]:
     """Implement the `link_pull_request` tool."""
-    cfg = RunConfig.from_runtime()
-    if cfg.slack_thread and is_concierge_thread(
-        cfg.slack_thread.channel_context, cfg.slack_thread.thread_ts
-    ):
-        return {
-            "success": False,
-            "error": "PRs cannot be attached to concierge DM threads. Start a separate thread for PR work.",
-        }
     ref = parse_github_pr_url(pr_url)
     if ref is None:
         return {"success": False, "error": f"Not a GitHub pull request URL: {pr_url}"}
-    case = await AdvisoryTriage.for_fix_pr(cfg)
-    if case is not None:
-        pr = await case.existing_fix(f"{ref.owner}/{ref.repo}", ref.number)
-    else:
-        token, kind = await _resolve_pr_author_token(for_creation=False)
-        if not token:
-            return {"success": False, "error": "No GitHub token was available to read the PR"}
-        async with httpx2.AsyncClient(transport=pooled_transport(), timeout=30.0) as client:
-            if (
-                kind == "user"
-                and await private_credential_login() is None
-                and not await _installation_has_repository(client, ref.owner, ref.repo)
-            ):
-                return {
-                    "success": False,
-                    "error": f"{ref.owner}/{ref.repo} is not accessible to the deployment's GitHub App installation",
-                }
-            pr = await _fetch_pr_details(client, token, ref.owner, ref.repo, ref.number)
-            if not pr:
-                return {"success": False, "error": f"Could not read {pr_url}"}
-    await _record_pr_telemetry(
-        owner=ref.owner,
-        repo=ref.repo,
-        head=_ref_name(pr, "head"),
-        base=_ref_name(pr, "base"),
-        pr=pr,
-        record_opening=False,
-    )
-    if case is not None:
-        await case.require_linked_fix(ref.number)
+    token, kind = await _resolve_pr_author_token()
+    if not token:
+        return {"success": False, "error": "No GitHub token was available to read the PR"}
+    async with httpx2.AsyncClient(timeout=30.0) as client:
+        if (
+            kind == "user"
+            and await private_credential_login() is None
+            and not await _workspace_has_repository(client, ref.owner, ref.repo)
+        ):
+            return {"success": False, "error": f"{ref.owner}/{ref.repo} is not in this workspace"}
+        pr = await _fetch_pr_details(client, token, ref.owner, ref.repo, ref.number)
+        if not pr:
+            return {"success": False, "error": f"Could not read {pr_url}"}
+        await _record_pr_telemetry(
+            client=client,
+            token=token,
+            owner=ref.owner,
+            repo=ref.repo,
+            head=_ref_name(pr, "head"),
+            base=_ref_name(pr, "base"),
+            pr=pr,
+            resolves_thread=resolves_thread,
+            record_opening=False,
+        )
     return {"success": True, "url": pr.get("html_url"), "number": ref.number}

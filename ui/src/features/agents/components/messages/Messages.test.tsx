@@ -1,0 +1,252 @@
+/** @vitest-environment jsdom */
+
+import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { afterEach, describe, expect, it, vi } from "vitest"
+
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router"
+
+import { HumanMessage } from "@langchain/core/messages"
+
+import { Messages } from "./Messages"
+import { streamMessagesToUi } from "@/features/agents/lib/streamMessagesToUi"
+import type { TaskEventMetadata } from "@/features/agents/lib/structuredInputMessages"
+
+vi.stubGlobal(
+  "ResizeObserver",
+  class {
+    observe() {}
+    disconnect() {}
+  }
+)
+
+vi.mock("@/features/agents/components/WorkflowApprovalCard", () => ({
+  WorkflowApprovalCard: ({ threadId }: { threadId: string }) => (
+    <div data-testid="workflow-approval-card">Approval for {threadId}</div>
+  ),
+}))
+
+afterEach(() => cleanup())
+
+describe("Messages", () => {
+  it("renders attributed task activity with safe expandable details", async () => {
+    const source = {
+      version: 1,
+      task_id: "d505b040-c025-4b52-a27e-339803281cfb",
+      sender_thread_id: "86186b55-1999-52e2-bf4b-ca3de907043e",
+      sender_role: "worker",
+      sender_label: "Investigate login",
+      content:
+        'Can I change `login()`?\n> "Blocked" on <missing> & validation.\n```ts\nreturn value < 2\n```\n<img src=x onerror="alert(1)">',
+    } as const
+    const events: Array<TaskEventMetadata> = [
+      { ...source, kind: "message", status: null },
+      {
+        ...source,
+        sender_thread_id: "7db1bbf5-0623-5a35-a5a4-db372cfc31d4",
+        sender_label: null,
+        kind: "completion",
+        status: "success",
+      },
+    ]
+    const xml = (text: string) =>
+      text
+        .replaceAll("&", "&amp;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+    const messages = streamMessagesToUi(
+      events.map(
+        (event, index) =>
+          new HumanMessage({
+            id: `task-event-${index}`,
+            content: `<input-message sender="system:event-subscription" kind="system" surface="automation" event_match="11111111-1111-4111-8111-${String(index + 1).padStart(12, "0")}" task_event="${xml(JSON.stringify(event))}">\n${xml("Model-facing safety warning\n<untrusted-worker-output>hidden model text</untrusted-worker-output>")}\n</input-message>`,
+          })
+      )
+    )
+    const router = createRouter({
+      routeTree: createRootRoute({
+        component: () => <Messages messages={messages} isStreaming={false} />,
+      }),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    })
+    await router.load()
+    const { container } = render(<RouterProvider router={router} />)
+
+    const details = screen.getByRole("button", {
+      name: "Investigate login · Message",
+    })
+    expect(details.getAttribute("aria-expanded")).toBe("false")
+    expect(
+      screen
+        .getByRole("link", { name: "Open Investigate login thread" })
+        .getAttribute("href")
+    ).toBe("/agents/86186b55-1999-52e2-bf4b-ca3de907043e")
+    expect(
+      screen
+        .getByRole("link", { name: "Open Worker 7db1bbf5 thread" })
+        .getAttribute("href")
+    ).toBe("/agents/7db1bbf5-0623-5a35-a5a4-db372cfc31d4")
+    expect(container.textContent).not.toContain("Can I change")
+    fireEvent.click(details)
+    expect(container.textContent).toContain(source.content)
+    expect(container.querySelector("img,script")).toBeNull()
+    expect(container.textContent).not.toContain("Model-facing safety warning")
+    expect(container.textContent).not.toContain("untrusted-worker-output")
+    expect(container.textContent).not.toContain("hidden model text")
+    fireEvent.click(details)
+    expect(container.textContent).not.toContain("Can I change")
+  })
+
+  it("expands system context with the shared chip", () => {
+    render(
+      <Messages
+        isStreaming={false}
+        messages={[
+          {
+            id: "system-context",
+            author: "user",
+            timestamp: "2026-09-03T10:30:00.000Z",
+            structuredSenderKind: "system",
+            structuredSenderName: "Scheduler",
+            chunks: [{ kind: "text", text: "Check the latest deployment" }],
+          },
+        ]}
+      />
+    )
+    const toggle = screen.getByRole("button", { name: "Scheduler" })
+    expect(screen.queryByText("Check the latest deployment")).toBeNull()
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute("aria-expanded")).toBe("true")
+    expect(screen.getByText("Check the latest deployment")).toBeTruthy()
+    fireEvent.click(toggle)
+    expect(screen.queryByText("Check the latest deployment")).toBeNull()
+  })
+
+  it("shows run activity while a stream is starting with no messages", () => {
+    render(<Messages messages={[]} isStreaming />)
+
+    expect(screen.getByRole("status").textContent).toBe("Working…")
+  })
+
+  it("shows reconnect activity in the existing status line", () => {
+    render(
+      <Messages
+        messages={[]}
+        isStreaming
+        reconnectLabel="Reconnecting… 3/12 (retrying in 4s)"
+      />
+    )
+
+    expect(screen.getByRole("status").textContent).toBe(
+      "Reconnecting… 3/12 (retrying in 4s)"
+    )
+  })
+
+  it("renders a sent Slack reply before the work that follows it", () => {
+    render(
+      <Messages
+        isStreaming
+        messages={[
+          {
+            id: "agent-turn",
+            author: "agent",
+            timestamp: "2026-09-03T10:30:00.000Z",
+            chunks: [
+              {
+                kind: "tool-execution",
+                toolCallId: "reply",
+                title: "Slack thread reply",
+                toolKind: "slack",
+                status: "completed",
+                input: { message: "On it!" },
+              },
+              {
+                kind: "tool-execution",
+                toolCallId: "shell",
+                title: "sleep 20",
+                toolKind: "execute",
+                status: "in_progress",
+              },
+            ],
+          },
+        ]}
+      />
+    )
+
+    const reply = screen.getByText("On it!")
+    const work = screen.getByRole("button", {
+      name: "Running… · 1 action",
+    })
+    expect(
+      reply.compareDocumentPosition(work) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+  })
+
+  it("renders unfinished grouped work after its fold row", () => {
+    render(
+      <Messages
+        isStreaming={false}
+        messages={[
+          {
+            id: "agent-turn",
+            author: "agent",
+            timestamp: "2026-09-03T10:30:00.000Z",
+            chunks: [
+              {
+                kind: "tool-execution",
+                toolCallId: "reply",
+                title: "Slack thread reply",
+                toolKind: "slack",
+                status: "completed",
+                input: { message: "On it!" },
+              },
+              {
+                kind: "tool-execution",
+                toolCallId: "task",
+                title: "Task",
+                toolKind: "task",
+                status: "in_progress",
+              },
+            ],
+          },
+        ]}
+      />
+    )
+
+    const reply = screen.getByText("On it!")
+    const fold = screen.getByRole("button", { name: "Worked · 1 action" })
+    const groupedWork = screen.getByText("Task")
+
+    expect(
+      reply.compareDocumentPosition(fold) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+    expect(
+      fold.compareDocumentPosition(groupedWork) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+
+    fireEvent.click(fold)
+    expect(screen.getByText("subagent")).toBeTruthy()
+  })
+
+  it("keeps workflow approval available alongside an empty-state error", () => {
+    render(
+      <Messages
+        messages={[]}
+        threadId="thread-1"
+        emptyState={<div>Messages could not be loaded</div>}
+        isStreaming={false}
+      />
+    )
+
+    expect(screen.getByText("Messages could not be loaded")).toBeTruthy()
+    expect(screen.getByTestId("workflow-approval-card").textContent).toBe(
+      "Approval for thread-1"
+    )
+  })
+})

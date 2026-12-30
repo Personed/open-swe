@@ -14,7 +14,7 @@ from fastapi import HTTPException
 
 from openswe.dashboard.profiles import get_valid_access_token
 from openswe.expedited_review.channels import sendable_channel, still_internal
-from openswe.expedited_review.eligibility import FILE_PAGES, ChangedFile, fingerprint_matches
+from openswe.expedited_review.eligibility import ChangedFile, fingerprint_matches
 from openswe.expedited_review.reviews import github_token_hint, submit_approval
 from openswe.github.http import (
     GitHubAppUnavailable,
@@ -24,7 +24,14 @@ from openswe.github.http import (
 )
 from openswe.github.pull_request_actions import MarkReadyAction, act_on_pull_request
 from openswe.human_review.clicks import answer_click
-from openswe.human_review.lifecycle import ReviewCard
+from openswe.human_review.lifecycle import (
+    broadcast_card,
+    copy_card,
+    dismiss_request,
+    notify_agent,
+    refresh_card,
+    refresh_card_in_thread,
+)
 from openswe.human_review.people import (
     Outcome,
     Participant,
@@ -34,12 +41,8 @@ from openswe.human_review.people import (
 from openswe.human_review.requests import HumanReviewParticipant, HumanReviewRequest
 from openswe.input_messages import PersonIdentity, split_person_id
 from openswe.prompts import prompt
-from openswe.slack.blocks import block_payload, context
-from openswe.slack.client import respond_to_slack_interaction, update_slack_message
 from openswe.slack.dm import note_for_concierge
-from openswe.slack.http import SlackRequestError
 from openswe.users import User
-from openswe.utils.json_types import JsonObject
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +60,7 @@ async def handle_vote(
     if approval.state != "open":
         return Outcome("This expedited review is no longer accepting votes.")
     if decision == "ready":
+        # The author's own token decides; a fork's author has no write access upstream.
         author = linked_participant(user)
         if isinstance(author, Outcome):
             return author
@@ -76,7 +80,7 @@ async def handle_vote(
         return Outcome("You already approved this revision.")
     if not await get_valid_access_token(voter.github_login):
         return Outcome(
-            f"Robin has no GitHub token for @{voter.github_login}, so it cannot submit "
+            f"Open SWE has no GitHub token for @{voter.github_login}, so it cannot submit "
             f"your review. {github_token_hint()}"
         )
 
@@ -92,18 +96,17 @@ async def handle_vote(
     current = await HumanReviewRequest.get(approval.id)
     if current is None:
         return Outcome("This expedited review vanished.")
-    await ReviewCard(current).refresh_in_thread()
     problem = await _submit_review(current, voter.user.id) if added else None
-    if first_approval and not await ReviewCard(current).notify_agent(
+    await refresh_card_in_thread(current)
+    if first_approval and not await notify_agent(
+        current,
         prompt(
             "runs/expedited-review-approved",
             pr_url=current.pull_request.url,
             approvers=", ".join(f"@{login}" for login in current.approvers),
         ),
-        title=f"Merge {current.pull_request.repo}#{current.pull_request.number}",
-        origin="slack",
     ):
-        woken = "Robin could not be woken to merge it; tag it in the thread to try again."
+        woken = "Open SWE could not be woken to merge it; tag it in the thread to try again."
         return Outcome(f"{problem} {woken}" if problem else woken)
     return Outcome(problem or "")
 
@@ -115,12 +118,12 @@ async def _submit_review(approval: HumanReviewRequest, voter_user_id: UUID) -> s
     runs under the card's row lock, which the merge also holds, so one of them submits.
     """
     pr = approval.pull_request
-    unavailable = "GitHub was unavailable, so Robin will submit your review when it merges."
+    unavailable = "GitHub was unavailable, so Open SWE will submit your review when it merges."
     try:
         async with GitHubClient.as_app(pr.owner, pr.repo) as github:
             pull = github.repo(pr.owner, pr.repo).pull_request(pr.number)
             head_sha = await or_none(pull.head_sha())
-            files = await ChangedFile.of_pull(pull, max_pages=FILE_PAGES)
+            files = await ChangedFile.of_pull(pull)
     except GitHubAppUnavailable:
         return unavailable
     if head_sha is None or files is None:
@@ -137,7 +140,7 @@ async def _submit_review(approval: HumanReviewRequest, voter_user_id: UUID) -> s
             return None
         failed = await submit_approval(row, vote, head_sha)
     if failed is not None:
-        return f"{failed} Robin will try again when it merges."
+        return f"{failed} Open SWE will try again when it merges."
     return None
 
 
@@ -147,54 +150,28 @@ async def _mark_ready(approval: HumanReviewRequest, *, voter: Participant) -> Ou
         return Outcome("This pull request is already ready for review.", dm_card_success=True)
     pr = approval.pull_request
     try:
-        pull: JsonObject | None = None
-        files: list[ChangedFile] | None = None
-        try:
-            async with GitHubClient.as_app(pr.owner, pr.repo) as github:
-                pull_request = github.repo(pr.owner, pr.repo).pull_request(pr.number)
-                pull = await pull_request.pull()
-                files = await ChangedFile.of_pull(pull_request, max_pages=FILE_PAGES)
-        except GitHubAppUnavailable:
-            logger.warning(
-                "App readiness check unavailable; using the author's token", exc_info=True
+        async with GitHubClient.as_user(voter.github_login) as github:
+            await act_on_pull_request(
+                github.repo(pr.owner, pr.repo).pull_request(pr.number),
+                MarkReadyAction(action="mark-ready"),
             )
-        if pull is not None and pull.get("state") != "open":
-            return Outcome("This pull request is not open for review.")
-        if files is None:
-            async with GitHubClient.as_user(voter.github_login) as github:
-                files = await ChangedFile.of_pull(
-                    github.repo(pr.owner, pr.repo).pull_request(pr.number), max_pages=FILE_PAGES
-                )
-        if files is None:
-            return Outcome(
-                "Robin could not read the pull request's diff to check it against this card. "
-                "Try again."
-            )
-        # Votes count only for the diff the card was nominated with.
-        if not fingerprint_matches(files, approval.diff_fingerprint):
-            return Outcome(
-                "The pull request changed after this card was made, so Robin won't send it. "
-                "Dismiss it and ask Robin to nominate the pull request again."
-            )
-        if pull is None or pull.get("draft") is not False:
-            async with GitHubClient.as_user(voter.github_login) as github:
-                await act_on_pull_request(
-                    github.repo(pr.owner, pr.repo).pull_request(pr.number),
-                    MarkReadyAction(action="mark-ready"),
-                )
     except GitHubSignInRequired:
         return Outcome(
-            f"Robin has no GitHub token for @{voter.github_login}, so it cannot mark the "
+            f"Open SWE has no GitHub token for @{voter.github_login}, so it cannot mark the "
             f"pull request ready. {github_token_hint()}"
         )
     except HTTPException as exc:
         return Outcome(f"GitHub did not mark the pull request ready: {exc.detail}")
-    if not await ReviewCard(approval).mark_ready():
-        return Outcome("This expedited review closed before it was marked ready.")
-    return Outcome(
-        "Confirmed the Slack review request. Someone else can approve it once posted.",
-        dm_card_success=True,
-    )
+    async with HumanReviewRequest.locked(approval.id) as (_, row):
+        if row is None or row.state != "open":
+            return Outcome("This expedited review closed before it was marked ready.")
+        row.awaiting_ready = False
+    marked = "Marked ready for review. Someone else can approve it now."
+    current = await HumanReviewRequest.get(approval.id)
+    if current is None:
+        return Outcome(marked, dm_card_success=True)
+    await refresh_card(current)
+    return Outcome(marked, dm_card_success=True)
 
 
 async def request_broadcast(approval: HumanReviewRequest) -> Outcome:
@@ -206,8 +183,8 @@ async def request_broadcast(approval: HumanReviewRequest) -> Outcome:
     choices = approval.slack_channel_choices
     if len(choices) == 1 and choices[0]["id"] != approval.slack_channel_id:
         return await request_copy(approval, choices[0]["id"], None, configured=True)
-    if not await ReviewCard(approval).broadcast():
-        return Outcome("Robin could not send this expedited review to the channel.")
+    if not await broadcast_card(approval):
+        return Outcome("Open SWE could not send this expedited review to the channel.")
     return Outcome("Sent to the channel.")
 
 
@@ -231,11 +208,13 @@ async def request_copy(
     channel = await sendable_channel(channel_id)
     if channel is None:
         return Outcome(
-            "Robin only sends expedited reviews to public channels that are not shared "
+            "Open SWE only sends expedited reviews to public channels that are not shared "
             "outside the workspace."
         )
-    if (problem := await ReviewCard(approval).copy_to(channel)) is not None:
-        return Outcome(f"Robin could not send this expedited review to <#{channel.id}>. {problem}")
+    if (problem := await copy_card(approval, channel)) is not None:
+        return Outcome(
+            f"Open SWE could not send this expedited review to <#{channel.id}>. {problem}"
+        )
     return Outcome(f"Sent to <#{channel.id}>.")
 
 
@@ -247,75 +226,14 @@ async def process_vote(
     channel_id: str,
     thread_ts: str,
     target_channel: str = "",
-    message_ts: str = "",
-    message_text: str = "",
-    message_blocks: list[JsonObject] | None = None,
-    response_url: str = "",
 ) -> None:
     """Background entry point for a Slack click; answers the clicker ephemerally.
 
-    ``target_channel`` is the channel a ``send`` click picked. The clicked message is
-    updated through the click's ``response_url`` where it has one.
+    ``target_channel`` is the channel a ``send`` click picked.
     """
     slack_user_id = split_person_id(person)[1]
 
-    async def update(blocks: list[JsonObject]) -> None:
-        if response_url:
-            body = {"replace_original": True, "text": message_text, "blocks": blocks}
-            if not await respond_to_slack_interaction(response_url, body):
-                logger.warning("Could not update the clicked expedited review card")
-            return
-        try:
-            await update_slack_message(channel_id, message_ts, message_text, blocks=blocks)
-        except SlackRequestError:
-            logger.warning("Could not update the clicked expedited review card", exc_info=True)
-
     async def handle(approval: HumanReviewRequest) -> Outcome:
-        if message_ts and message_blocks:
-            pending = [block for block in message_blocks if block.get("type") != "actions"]
-            pending.extend(block_payload([context("Working on your click…")]))
-            await update(pending)
-        original = (
-            approval.state,
-            approval.awaiting_ready,
-            approval.approved,
-            approval.sent_elsewhere,
-        )
-        completed = False
-        try:
-            outcome = await apply(approval)
-            completed = True
-            await approval.log_event(
-                "expedited.click",
-                action=decision,
-                slack_user_id=slack_user_id,
-                slack_channel_id=channel_id,
-                slack_thread_ts=thread_ts,
-                target_channel=target_channel,
-                outcome=outcome.message,
-            )
-            return outcome
-        finally:
-            if message_ts and message_blocks:
-                try:
-                    current = await HumanReviewRequest.get(approval.id)
-                    if current is not None and (
-                        (
-                            current.state,
-                            current.awaiting_ready,
-                            current.approved,
-                            current.sent_elsewhere,
-                        )
-                        == original
-                        or (current.awaiting_ready and current.state == "open")
-                    ):
-                        await update(message_blocks)
-                    elif current is not None and not completed:
-                        await ReviewCard(current).refresh()
-                except Exception:
-                    logger.warning("Could not restore expedited review click", exc_info=True)
-
-    async def apply(approval: HumanReviewRequest) -> Outcome:
         if channel_id == approval.slack_dm_channel_id:
             await note_for_concierge(
                 slack_user_id,
@@ -324,7 +242,7 @@ async def process_vote(
             )
         match decision:
             case "dismiss":
-                return await ReviewCard(approval).dismiss(slack_user_id)
+                return await dismiss_request(approval, slack_user_id)
             case "broadcast":
                 return await request_broadcast(approval)
             case "send":
@@ -340,5 +258,4 @@ async def process_vote(
         thread_ts=thread_ts,
         slack_user_id=slack_user_id,
         handle=handle,
-        response_url=response_url,
     )
