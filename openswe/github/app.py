@@ -17,9 +17,12 @@ from openswe.github.sdk import GITHUB_API_VERSION, github_sdk
 
 logger = logging.getLogger(__name__)
 
-GITHUB_APP_ID = ENV.GITHUB_APP_ID.get()
-GITHUB_APP_PRIVATE_KEY = ENV.GITHUB_APP_PRIVATE_KEY.get()
-GITHUB_APP_INSTALLATION_ID = ENV.GITHUB_APP_INSTALLATION_ID.get()
+def _app_credentials() -> tuple[str, str, str]:
+    return (
+        ENV.GITHUB_APP_ID.get(),
+        ENV.GITHUB_APP_PRIVATE_KEY.get(),
+        ENV.GITHUB_APP_INSTALLATION_ID.get(),
+    )
 
 # Installation tokens are valid for 1 hour. Reuse a minted token until it is
 # within this window of expiring so chat/review requests don't pay a fresh
@@ -87,12 +90,14 @@ def clear_app_token_cache() -> None:
 
 
 def _app_auth() -> AppAuthStrategy:
-    return AppAuthStrategy(GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY.replace("\\n", "\n"))
+    app_id, private_key, _ = _app_credentials()
+    return AppAuthStrategy(app_id, private_key.replace("\\n", "\n"))
 
 
 async def get_github_app_installation_id_for_org(org: str) -> int | None:
     """Resolve the GitHub App installation for an organization."""
-    if not GITHUB_APP_ID or not GITHUB_APP_PRIVATE_KEY or not org.strip():
+    app_id, private_key, _ = _app_credentials()
+    if not app_id or not private_key or not org.strip():
         return None
     try:
         async with github_sdk(_app_auth()) as client:
@@ -110,7 +115,8 @@ async def get_github_app_installation_id_for_org(org: str) -> int | None:
 
 async def get_github_app_installation_id_for_repo(owner: str, repo: str) -> int | None:
     """Resolve the GitHub App installation that can access a repository."""
-    if not GITHUB_APP_ID or not GITHUB_APP_PRIVATE_KEY or not owner.strip() or not repo.strip():
+    app_id, private_key, _ = _app_credentials()
+    if not app_id or not private_key or not owner.strip() or not repo.strip():
         return None
     try:
         async with github_sdk(_app_auth()) as client:
@@ -163,12 +169,13 @@ async def get_github_app_installation_token_with_expiry(
     log_errors: bool = True,
 ) -> tuple[str | None, str | None]:
     """Exchange the GitHub App JWT for an installation access token and its expiry."""
+    app_id, private_key, default_installation_id = _app_credentials()
     resolved_installation_id = str(
-        GITHUB_APP_INSTALLATION_ID if installation_id is None else installation_id
+        default_installation_id if installation_id is None else installation_id
     ).strip()
     if (
-        not GITHUB_APP_ID
-        or not GITHUB_APP_PRIVATE_KEY
+        not app_id
+        or not private_key
         or not resolved_installation_id.isdigit()
         or int(resolved_installation_id) <= 0
     ):

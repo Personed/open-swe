@@ -2117,7 +2117,60 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  authMethods: () => request<AuthMethods>("/auth/methods"),
+  tokenLogin: (token: string, redirectTo?: string) =>
+    request<{ ok: boolean; redirect_to: string }>("/auth/token-login", {
+      method: "POST",
+      body: JSON.stringify({ token, redirect_to: redirectTo }),
+    }),
+  getRuntimeEnv: () => request<RuntimeEnvResponse>("/admin/runtime-env"),
+  updateRuntimeEnv: (updates: Record<string, string | null>) =>
+    request<RuntimeEnvResponse>("/admin/runtime-env", {
+      method: "PUT",
+      body: JSON.stringify({ updates }),
+    }),
   logout: () => request<void>("/auth/logout", { method: "POST" }),
+}
+
+export type AuthMethods = {
+  github_oauth: boolean
+  token_login: boolean
+  dev_login: boolean
+}
+
+export type RuntimeEnvCategoryId =
+  | "llm"
+  | "github"
+  | "slack"
+  | "linear"
+  | "sandbox"
+
+export type RuntimeEnvVar = {
+  key: string
+  category: RuntimeEnvCategoryId
+  label: string
+  description: string
+  secret: boolean
+  multiline: boolean
+  placeholder: string
+  is_set: boolean
+  source: "database" | "env" | "unset"
+  value: string | null
+  masked_preview: string | null
+  has_base_env: boolean
+}
+
+export type RuntimeEnvCategory = {
+  id: RuntimeEnvCategoryId
+  title: string
+  description: string
+  variables: RuntimeEnvVar[]
+}
+
+export type RuntimeEnvResponse = {
+  github_oauth_callback_url: string
+  github_oauth_ready: boolean
+  categories: RuntimeEnvCategory[]
 }
 
 export function loginUrl(redirectTo?: string): string {

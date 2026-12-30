@@ -286,6 +286,8 @@ ENV.var(
     "DASHBOARD_API_BASE_URL. Use the ngrok URL when the dashboard runs on localhost.",
 )
 ENV.var("SLACK_APP_ID", "Slack app id (A...) whose event deliveries Incidents accepts.")
+ENV.var("SLACK_ALERTS_CHANNEL_ID", "Slack channel id for operational alerts.")
+ENV.var("LINEAR_API_KEY", "Linear API key for Linear integration.", secret=True)
 ENV.var("LINEAR_WEBHOOK_SECRET", "HMAC secret for Linear webhook deliveries.", secret=True)
 
 # --- Dashboard ------------------------------------------------------------------------------

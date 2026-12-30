@@ -64,6 +64,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     database.require_configured()
     await database.migrate()
     try:
+        from openswe.dashboard.runtime_env import hydrate_runtime_env
+
+        await hydrate_runtime_env()
+    except Exception:  # noqa: BLE001
+        logger.warning("Runtime env override hydration failed", exc_info=True)
+    try:
         # People used to be Store records keyed by GitHub login; this moves them
         # into the users table and is a no-op once it has.
         imported_users = await import_user_mappings()
