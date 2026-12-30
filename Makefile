@@ -1,4 +1,4 @@
-.PHONY: all format format-check lint typecheck mda-typecheck mda-test robin-slack-test robin-slack-export-test robin-slack-export-lock test tests prompt-budget integration_tests help run dev dev-mda dev-ui postgres migration tunnel web build-dashboard desktop install-desktop install-checkout swagger cli hooks
+.PHONY: all format format-check lint typecheck test tests integration_tests help run dev dev-ui postgres migration tunnel web build-dashboard desktop install-desktop install-checkout swagger cli
 
 # Default target executed when no arguments are given to make.
 all: help
@@ -17,19 +17,7 @@ dev: $(if $(POSTGRES_URI),,postgres)
 	@if command -v lsof >/dev/null 2>&1 && lsof -nP -iTCP:2024 -sTCP:LISTEN >/dev/null 2>&1; then \
 		echo 'Port 2024 is already in use (a stale container or another backend?):' >&2; \
 		lsof -nP -iTCP:2024 -sTCP:LISTEN >&2; exit 1; fi
-	uv run --extra dev langgraph dev --no-browser --port 2024 --n-jobs-per-worker 10
-
-# `langsmith mda`, built from this checkout (../scripts/langsmith-mda): what every local
-# mda command here runs. The runtime it compiles is the SDK mda/ installs editable.
-# Relative to mda/, where the recipes run it, so a checkout path with spaces works.
-LANGSMITH_MDA := ../../scripts/langsmith-mda
-
-# The Managed Deep Agents runtime `make dev` sends every agent run to (mda/README.md).
-dev-mda: export MDA_LANGGRAPH_API_VERSION = $(shell cat mda/langgraph-api-version 2>/dev/null)
-dev-mda: export FF_TRANSCRIPT_API = true
-dev-mda: export MDA_EXPERIMENTAL_FEATURES = media_offload
-dev-mda:
-	cd mda && uv run --locked $(LANGSMITH_MDA) dev --port 2025 --no-browser
+	uv run langgraph dev --no-browser --port 2024 --n-jobs-per-worker 10
 
 postgres:
 	docker compose up -d --wait postgres
@@ -37,21 +25,20 @@ postgres:
 migration:
 	uv run python scripts/new_migration.py "$(m)"
 
-# UI development in one terminal: Vite, the backend fronting it, and MDA.
-# http://localhost:2024 hot-reloads without a build or any cross-origin setup.
-# Ctrl-C stops all three. Command-line variables reach every recipe.
+# UI development in one terminal: Vite (`make web`) and the backend fronting it, so
+# http://localhost:2024 hot-reloads without a build or any cross-origin setup. The two
+# run side by side under -j2; Ctrl-C stops both. Command-line variables reach both recipes.
 dev-ui:
-	$(MAKE) --no-print-directory -j3 web dev dev-mda DASHBOARD_DEV_SERVER_URL=http://localhost:3000 TURBO_UI=stream
+	$(MAKE) --no-print-directory -j2 web dev DASHBOARD_DEV_SERVER_URL=http://localhost:3000 TURBO_UI=stream
 
 web:
 	pnpm run dev
 
-# Public URL for GitHub and Slack webhooks and LangSmith's sandbox proxy callback while
-# developing (docs/DEVELOPMENT.md, step 3). ngrok's free plan includes one static domain:
-# NGROK_DOMAIN=<name>.ngrok-free.dev. A pasted https:// URL with a trailing slash also works.
-# The policy file exposes only routes that check their own credentials; langgraph dev has no
-# auth, so the rest of the API stays local. Another tunnel is fine only if it enforces the
-# same allowlist (or a filtering proxy does).
+# Public URL for GitHub and Slack webhooks while developing (docs/DEVELOPMENT.md, step 3).
+# ngrok's free plan includes one static domain: NGROK_DOMAIN=<name>.ngrok-free.dev. A pasted
+# https:// URL with a trailing slash also works. The policy file exposes only /webhooks/*;
+# langgraph dev has no auth, so the rest of the API stays local.
+# Another tunnel is fine only if it enforces the same /webhooks/* allowlist (or a filtering proxy does).
 tunnel:
 	@test -n "$(NGROK_DOMAIN)" || { echo 'Set NGROK_DOMAIN=<your-domain>.ngrok-free.dev (claim it under Domains at https://dashboard.ngrok.com)' >&2; exit 1; }
 	$(eval DOMAIN := $(shell DOMAIN="$(NGROK_DOMAIN)"; DOMAIN="$${DOMAIN#https://}"; DOMAIN="$${DOMAIN#http://}"; echo "$${DOMAIN%/}"))
@@ -85,9 +72,6 @@ install-checkout:
 install:
 	uv sync --extra dev
 
-hooks:
-	prek install
-
 # Single-file `oswe` binary. Bun compiles its own runtime into the output,
 # so the result runs on any machine without Node or Bun installed.
 cli:
@@ -95,6 +79,12 @@ cli:
 	pnpm install --frozen-lockfile --filter open-swe-cli --filter open-swe
 	pnpm --filter open-swe-cli run build
 	@echo "Built $(CURDIR)/cli/dist/oswe"
+
+CLI_SOURCES := $(wildcard cli/src/*.ts) desktop/src/shared-config.ts cli/package.json pnpm-lock.yaml
+
+# `make cli`, but only when a source is newer than the binary.
+cli/dist/oswe: $(CLI_SOURCES)
+	@$(MAKE) --no-print-directory cli
 
 ######################
 # TESTING
@@ -110,12 +100,6 @@ test tests:
 		echo "Skipping tests: path not found: $(TEST_FILE)"; \
 	fi
 
-# Rewrites tests/agent/prompt_budget.json from the prompt as it is now; commit the diff.
-prompt-budget:
-	@if [ -z "$$TEST_ANALYTICS_POSTGRES_URI" ]; then \
-		echo 'TEST_ANALYTICS_POSTGRES_URI is required (docs/DEVELOPMENT.md)' >&2; exit 1; fi
-	UPDATE_PROMPT_BUDGET=1 uv run pytest -q tests/agent/test_prompt_budget.py
-
 integration_tests:
 	@if [ -d "tests/integration_tests/" ] || [ -f "tests/integration_tests/" ]; then \
 		uv run pytest -vvv tests/integration_tests/; \
@@ -129,12 +113,7 @@ integration_tests:
 
 PYTHON_FILES=.
 
-# These locks record ../sdks/managed-deepagents's pyproject.toml, dependency groups included,
-# so an edit there fails this until they are relocked (CI runs it on SDK changes too).
 lint:
-	uv lock --check
-	uv lock --project mda --check
-	uv lock --project templates/robin-slack --check
 	uv run ruff check $(PYTHON_FILES)
 	uv run ruff format $(PYTHON_FILES) --diff
 
@@ -146,34 +125,7 @@ format-check:
 	uv run ruff format $(PYTHON_FILES) --check
 
 typecheck:
-	uv run ty check openswe packages tests
-	uv run ty check --python-version 3.8 openswe/sandbox_scripts/*.py mda/rt/sandbox_scripts/*.py
-
-# mda/ is its own project: checked and tested against its own environment alone,
-# so an import reaching for the backend (`openswe`) or a database driver fails here.
-mda-typecheck:
-	cd mda && uv sync --locked --group test && uv run --with ty==0.0.84 ty check --python .venv
-
-mda-test:
-	cd mda && uv run --locked --group test pytest $(PYTEST_ARGS)
-
-# templates/robin-slack plays mda/'s graph from its own project, with no Robin backend.
-robin-slack-test:
-	cd templates/robin-slack && uv run --locked --group test pytest $(PYTEST_ARGS)
-
-ROBIN_SLACK_EXPORT = uv run python ../scripts/assemble_copybara_export.py \
-	--export-file open-swe/templates/robin-slack/public/export.json \
-	--monorepo-path open-swe/templates/robin-slack
-
-robin-slack-export-test:
-	cd ../scripts && uv run python -m unittest test_render_copybara_automation
-	@out=$$(mktemp -d) && $(ROBIN_SLACK_EXPORT) --out "$$out" && cd "$$out" \
-		&& { uv lock --check || { echo "Run: make -C open-swe robin-slack-export-lock"; exit 1; }; } \
-		&& uv run --locked --group test pytest $(PYTEST_ARGS)
-
-robin-slack-export-lock:
-	@out=$$(mktemp -d) && $(ROBIN_SLACK_EXPORT) --out "$$out" && (cd "$$out" && uv lock) \
-		&& cp "$$out/uv.lock" templates/robin-slack/public/uv.lock
+	uv run ty check openswe tests
 
 ######################
 # HELP
@@ -182,26 +134,21 @@ robin-slack-export-lock:
 help:
 	@echo '----'
 	@echo 'dev                          - run LangGraph dev server (starts the local PostgreSQL container unless POSTGRES_URI is set)'
-	@echo 'dev-mda                      - Managed Deep Agents dev server on :2025, where every agent run goes'
-	@echo 'dev-ui                       - Vite, LangGraph, and MDA in one terminal (UI hot reload on :2024)'
+	@echo 'dev-ui                       - Vite dev server plus the LangGraph dev server fronting it (UI hot reload on :2024)'
 	@echo 'postgres                     - start the local PostgreSQL container on 127.0.0.1:5433'
 	@echo 'migration m="..."            - create the next database migration'
 	@echo 'web                          - run the dashboard web server'
-	@echo 'tunnel                       - ngrok tunnel to :2024 on NGROK_DOMAIN, webhooks and sandbox callbacks only'
-	@echo 'run                          - run the FastAPI app alone on :8000'
+	@echo 'tunnel                       - ngrok tunnel to :2024 on NGROK_DOMAIN, webhooks only (any other tunnel works too)'
+	@echo 'run                          - run webhook server'
 	@echo 'swagger                      - regenerate swagger.json from the backend routes'
 	@echo 'desktop                      - run the Electron desktop app (backend must be running)'
-	@echo 'install-desktop              - install or update Robin Desktop on macOS'
-	@echo 'install-checkout             - install the current checkout of Robin Desktop on macOS'
+	@echo 'install-desktop              - install or update Open SWE Desktop on macOS'
+	@echo 'install-checkout             - install the current checkout of Open SWE Desktop on macOS'
 	@echo 'install                      - install dependencies (incl. dev extras)'
-	@echo 'cli                          - build the Robin CLI (robin; oswe alias) into cli/dist/'
-	@echo 'hooks                        - install the prek pre-commit hook'
+	@echo 'cli                          - build the oswe CLI binary into cli/dist/oswe'
 	@echo 'format                       - run code formatters'
 	@echo 'lint                         - run linters'
 	@echo 'typecheck                    - run ty on openswe/ and tests/'
-	@echo 'mda-typecheck                - type-check mda/ against its own environment'
-	@echo 'mda-test                     - run mda/ tests in its own environment'
 	@echo 'test                         - run unit tests'
-	@echo 'prompt-budget                - rewrite the prompt budget file from the current prompt'
 	@echo 'integration_tests            - run integration tests'
 	@echo '----'

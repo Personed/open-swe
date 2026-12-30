@@ -7,6 +7,9 @@ import pytest
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from pydantic import BaseModel
 
+from openswe.analytics import routes as analytics_routes
+from openswe.analytics import segment
+from openswe.api_keys.models import ApiKey
 from openswe.audit_logs import middleware, store
 from openswe.audit_logs.context import current_audit_log
 from openswe.audit_logs.middleware import AuditLogMiddleware, audit_endpoint
@@ -14,20 +17,11 @@ from openswe.audit_logs.models import AuditLog, AuditLogEnrichments, AuditLogsCu
 from openswe.audit_logs.routes import router
 from openswe.bridge import routes as bridge_routes
 from openswe.bridge.store import BridgeStore
-from openswe.dashboard import deps, oauth, profiles, settings
-from openswe.dashboard.langsmith_api_keys import LangSmithApiKey
-from openswe.dashboard.settings_records import INSTANCE_SETTINGS
+from openswe.dashboard import deps, oauth, workspace_settings
 from openswe.database import postgres
-from openswe.threads import principals
 from openswe.threads.principals import PrincipalDep
-from openswe.users import User
-from tests.conftest import LangSmithUsers
-
-
-@pytest.fixture(autouse=True)
-def authorized_people(langsmith_users: LangSmithUsers) -> None:
-    for login in ("alice", "admin", "ordinary", "user-0", "user-1", "user-2"):
-        langsmith_users.add(login)
+from openswe.workspaces.store import WORKSPACES, WorkspaceCreate
+from tests.conftest import FakeStore
 
 
 class Settings(BaseModel):
@@ -128,18 +122,25 @@ async def test_telemetry_keeps_its_effects_without_audit_entries(
 ) -> None:
     monkeypatch.setenv("DASHBOARD_JWT_SECRET", "audit-test-secret-that-is-at-least-32-bytes")
     entries: list[AuditLog] = []
+    page_views: list[dict[str, object]] = []
     heartbeats: list[tuple[str, str]] = []
 
     async def append(entry: AuditLog) -> None:
         entries.append(entry)
+
+    async def record_usage(**kwargs: object) -> None:
+        page_views.append(kwargs)
 
     async def heartbeat(bridge_id: str, *, owner_id: str) -> bool:
         heartbeats.append((bridge_id, owner_id))
         return True
 
     monkeypatch.setattr(middleware, "append_safely", append)
+    monkeypatch.setattr(segment, "record_usage", record_usage)
+    monkeypatch.setattr(postgres, "configured", lambda: True)
     monkeypatch.setattr(BridgeStore, "heartbeat", heartbeat)
     application = app()
+    application.include_router(analytics_routes.router, prefix="/dashboard/api")
     application.include_router(bridge_routes.router, prefix="/dashboard/api")
     root = FastAPI()
     root.mount(prefix or "/", application)
@@ -150,6 +151,11 @@ async def test_telemetry_keeps_its_effects_without_audit_entries(
         cookies=cookie("alice", str(uuid4())),
     ) as client:
         assert (
+            await client.post(
+                f"{prefix}/dashboard/api/analytics/page", json={"page_name": "agents"}
+            )
+        ).status_code == 204
+        assert (
             await client.post(f"{prefix}/dashboard/api/bridges/{bridge_id}/heartbeat")
         ).status_code == 204
         assert (await client.post(f"{prefix}/dashboard/api/untracked")).status_code == 200
@@ -157,13 +163,22 @@ async def test_telemetry_keeps_its_effects_without_audit_entries(
         assert (
             await client.put(f"{prefix}/dashboard/api/settings/item", json={"token": "x"})
         ).status_code == 200
+    assert page_views == [
+        {
+            "login": "alice",
+            "email": None,
+            "event_type": "page",
+            "name": "agents",
+            "properties": {"page_name": "agents", "surface": "dashboard"},
+        }
+    ]
     assert heartbeats == [(bridge_id, "github:alice")]
     assert [entry.operation_name for entry in entries] == ["save"]
 
 
-@pytest.mark.usefixtures("registry_db")
+@pytest.mark.parametrize("workspace", [None, "preview"])
 async def test_settings_audit_changes_are_redacted_and_track_resets(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fake_store: FakeStore, workspace: str | None
 ) -> None:
     monkeypatch.setenv("DASHBOARD_JWT_SECRET", "audit-test-secret-that-is-at-least-32-bytes")
     monkeypatch.setattr(deps, "is_admin", lambda email, *, login: login == "admin")
@@ -172,12 +187,23 @@ async def test_settings_audit_changes_are_redacted_and_track_resets(
     async def append(entry: AuditLog) -> None:
         entries.append(entry)
 
+    async def workspace_exists(slug: str) -> dict[str, str]:
+        return {"slug": slug}
+
     monkeypatch.setattr(middleware, "append_safely", append)
+    monkeypatch.setattr(WORKSPACES, "get", workspace_exists)
     application = app()
-    application.include_router(settings.router, prefix="/dashboard/api")
-    await INSTANCE_SETTINGS.put(
-        "",
+    application.include_router(workspace_settings.router, prefix="/dashboard/api")
+    namespace = ["team_settings"] if workspace is None else ["workspace_settings"]
+    fake_store.seed(
+        namespace,
+        workspace or "default",
         {"model_routing_enabled": False, "org_guidelines": "old-secret", "unknown": "secret"},
+    )
+    path = (
+        "/dashboard/api/settings"
+        if workspace is None
+        else f"/dashboard/api/workspaces/{workspace}/settings"
     )
     user_id = uuid4()
     async with httpx.AsyncClient(
@@ -190,12 +216,15 @@ async def test_settings_audit_changes_are_redacted_and_track_resets(
             {"model_routing_enabled": True, "org_guidelines": "new-secret"},
             {},
         ):
-            assert (await client.put("/dashboard/api/settings", json=payload)).status_code == 200
+            assert (await client.put(path, json=payload)).status_code == 200
     changed, noop, reset = entries
     assert changed.user_id == user_id
     assert changed.operation_succeeded is True
-    assert changed.operation_name == "put_instance_settings"
-    assert changed.enrichments.settings_scope == "instance"
+    assert changed.operation_name == (
+        "put_instance_settings" if workspace is None else "put_workspace_settings"
+    )
+    assert changed.enrichments.settings_scope == ("instance" if workspace is None else "workspace")
+    assert changed.enrichments.workspace == workspace
     assert changed.enrichments.settings_changes == {
         "model_routing_enabled": {"before": False, "after": True},
         "org_guidelines": {"before": "[REDACTED]", "after": "[REDACTED]"},
@@ -209,115 +238,9 @@ async def test_settings_audit_changes_are_redacted_and_track_resets(
     assert current_audit_log.get() is None
 
 
-@pytest.mark.parametrize(
-    ("field", "value", "audited"),
-    [
-        ("default_agent_model", "openai:gpt-6.2-sol", "openai:gpt-6.2-sol"),
-        ("default_agent_reasoning_effort", "high", "high"),
-        ("review_shadow_model", "openai:gpt-6.2-sol", "openai:gpt-6.2-sol"),
-        (
-            "fallback_models",
-            {"openai": None, "google_genai": "openai:gpt-6.2-sol"},
-            "google_genai=openai:gpt-6.2-sol, openai=none",
-        ),
-        # Free text stays out of the log.
-        ("org_guidelines", "secret", "[REDACTED]"),
-        ("default_agent_model", ["not", "a", "model"], "[REDACTED]"),
-    ],
-    ids=["model", "effort", "shadow-model", "backup-models", "free-text", "malformed"],
-)
-def test_model_choices_are_audited_as_they_are(field: str, value: object, audited: str) -> None:
-    assert settings._audit_setting_value(field, value) == audited  # noqa: SLF001
-
-
-@pytest.mark.usefixtures("registry_db")
-async def test_personal_flag_audit_combines_stores_without_private_profile_values(
-    monkeypatch: pytest.MonkeyPatch, langsmith_users: LangSmithUsers
-) -> None:
-    monkeypatch.setenv("DASHBOARD_JWT_SECRET", "audit-test-secret-that-is-at-least-32-bytes")
-    monkeypatch.setenv("ALLOWED_GITHUB_USERS", "alice")
-    monkeypatch.setenv("ALLOWED_GITHUB_ORGS", "")
-    person = await User.sign_in("github", "alice", login="alice")
-    langsmith_users.add("alice", user_id=person.id)
-    entries: list[AuditLog] = []
-
-    async def append(entry: AuditLog) -> None:
-        entries.append(entry)
-
-    monkeypatch.setattr(middleware, "append_safely", append)
-    application = app()
-    application.include_router(profiles.router, prefix="/dashboard/api")
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=application, raise_app_exceptions=False),
-        base_url="http://test",
-        cookies=cookie("alice", str(person.id)),
-    ) as client:
-        for enabled in (True, True, False):
-            response = await client.put(
-                "/dashboard/api/profile",
-                json={
-                    "concierge_mode": enabled,
-                    "experimental_proactivity": enabled,
-                    "experimental_background_callbacks": enabled,
-                    "thread_title_instructions": "private-secret",
-                    "default_repo": "private-secret",
-                },
-            )
-            assert response.status_code == 200
-        response = await client.put(
-            "/dashboard/api/profile",
-            json={"concierge_mode": True, "branch_prefix": "invalid\u0000prefix"},
-        )
-        assert response.status_code == 500
-    changed, noop, disabled, failed = entries
-    stored = await User.get(person.id)
-    assert stored is not None and stored.typed_preferences.concierge_mode is False
-    assert failed.operation_succeeded is False
-    assert not failed.enrichments.settings_changes
-    flags = ("concierge_mode", "experimental_proactivity", "experimental_background_callbacks")
-    assert changed.enrichments.settings_changes == {
-        field: {"before": None, "after": True} for field in flags
-    }
-    assert noop.enrichments.settings_changes == {}
-    assert disabled.enrichments.settings_changes == {
-        field: {"before": True, "after": False} for field in flags
-    }
-    for entry in (changed, noop, disabled):
-        assert entry.user_id == person.id
-        assert entry.enrichments.resource_ids == [str(person.id)]
-        assert entry.enrichments.settings_scope == "personal"
-        assert entry.operation_succeeded is True
-        assert "private-secret" not in entry.model_dump_json()
-
-
-@pytest.mark.usefixtures("registry_db")
-async def test_personal_profile_audit_waits_for_borrowed_transaction(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("ALLOWED_GITHUB_USERS", "alice")
-    monkeypatch.setenv("ALLOWED_GITHUB_ORGS", "")
-    person = await User.sign_in("github", "alice", login="alice")
-    entry = AuditLog(operation_name="profile")
-    token = current_audit_log.set(entry)
-    try:
-        with pytest.raises(RuntimeError, match="abort"):
-            async with postgres.session() as session:
-                await profiles.PROFILES.put(
-                    f"user:{person.id}",
-                    {"experimental_background_callbacks": True},
-                    session=session,
-                )
-                raise RuntimeError("abort")
-    finally:
-        current_audit_log.reset(token)
-    assert await profiles.PROFILES.get(f"user:{person.id}") is None
-    assert entry.enrichments.settings_changes is None
-
-
 @pytest.mark.parametrize("failure", ["read", "write"])
-@pytest.mark.usefixtures("registry_db")
 async def test_settings_audit_does_not_invent_changes_on_store_failure(
-    monkeypatch: pytest.MonkeyPatch, failure: str
+    monkeypatch: pytest.MonkeyPatch, fake_store: FakeStore, failure: str
 ) -> None:
     monkeypatch.setenv("DASHBOARD_JWT_SECRET", "audit-test-secret-that-is-at-least-32-bytes")
     monkeypatch.setattr(deps, "is_admin", lambda email, *, login: True)
@@ -330,12 +253,11 @@ async def test_settings_audit_does_not_invent_changes_on_store_failure(
         raise RuntimeError("store unavailable")
 
     monkeypatch.setattr(middleware, "append_safely", append)
-    if failure == "read":
-        monkeypatch.setattr(settings, "instance_record", fail)
-    else:
-        monkeypatch.setattr(INSTANCE_SETTINGS, "put", fail)
+    monkeypatch.setattr(
+        workspace_settings, "_instance_record" if failure == "read" else "put_value", fail
+    )
     application = app()
-    application.include_router(settings.router, prefix="/dashboard/api")
+    application.include_router(workspace_settings.router, prefix="/dashboard/api")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=application, raise_app_exceptions=False),
         base_url="http://test",
@@ -347,17 +269,17 @@ async def test_settings_audit_does_not_invent_changes_on_store_failure(
     assert entry.operation_succeeded is (failure == "read")
     assert entry.enrichments.settings_changes is None
     assert current_audit_log.get() is None
-    stored = await INSTANCE_SETTINGS.get()
     if failure == "read":
-        assert stored is not None and stored["model_routing_enabled"] is True
+        assert fake_store.values(["team_settings"])["default"]["model_routing_enabled"] is True
     else:
-        assert stored is None
+        assert not fake_store.items
 
 
 async def test_audit_failure_preserves_response(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv("DASHBOARD_JWT_SECRET", "audit-test-secret-that-is-at-least-32-bytes")
+    monkeypatch.setattr(store.postgres, "configured", lambda: True)
 
     async def fail(entry: AuditLog) -> None:
         raise RuntimeError("database unavailable")
@@ -373,23 +295,20 @@ async def test_audit_failure_preserves_response(
     assert "Could not persist audit log" in caplog.text
 
 
-async def test_service_key_actor_wins_over_cookie(
+async def test_key_actor_wins_over_cookie_and_survives_workspace_deletion(
     registry_db: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("DASHBOARD_JWT_SECRET", "audit-test-secret-that-is-at-least-32-bytes")
-    secret = "lsv2_sk_audit"
-    key = LangSmithApiKey(
-        kind="service",
-        fingerprint="0123456789abcdef",
-        organization_id="org",
-        workspace_id="ws",
-        audit_id="langsmith:key-1",
+    await WORKSPACES.create(WorkspaceCreate(name="Audit scope"), "admin")
+    workspace_id = await WORKSPACES.id_for_slug("audit-scope")
+    assert workspace_id is not None
+    key, secret = await ApiKey.create(
+        workspace_id=workspace_id,
+        workspace="audit-scope",
+        name="automation",
+        expires_at=datetime.now(UTC) + timedelta(days=1),
+        created_by="admin",
     )
-
-    async def verify(token: str) -> LangSmithApiKey | None:
-        return key if token == secret else None
-
-    monkeypatch.setattr(principals.LANGSMITH_API_KEYS, "verify", verify)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app()),
         base_url="http://test",
@@ -399,18 +318,15 @@ async def test_service_key_actor_wins_over_cookie(
             "/dashboard/api/machine", headers={"Authorization": f"Bearer {secret}"}
         )
     assert response.status_code == 200
-    assert response.json() == {"machine": True}
+    await WORKSPACES.delete("audit-scope")
     now = datetime.now(UTC)
     page = await store.list_logs(
-        start_time=now - timedelta(minutes=1),
-        end_time=now,
-        limit=10,
-        api_key_id="langsmith:key-1",
+        start_time=now - timedelta(minutes=1), end_time=now, limit=10, workspace_id=workspace_id
     )
     (entry,) = page.items
+    assert entry.api_key_id == key.id
     assert entry.user_id is None
     assert entry.enrichments.actor_kind == "api_key"
-    assert entry.enrichments.actor_login == "bot:ws"
     assert secret not in entry.model_dump_json()
 
 
@@ -420,11 +336,12 @@ async def test_admin_query_paginates_equal_timestamps_and_filters(
     monkeypatch.setenv("DASHBOARD_JWT_SECRET", "audit-test-secret-that-is-at-least-32-bytes")
     monkeypatch.setattr(deps, "is_admin", lambda email, *, login: login == "admin")
     now = datetime.now(UTC)
-    user_id = uuid4()
+    workspace_id, user_id = uuid4(), uuid4()
     entries = [
         AuditLog(
             request_time=now,
-            operation_name="update_settings",
+            operation_name="update_workspace",
+            workspace_id=workspace_id,
             user_id=user_id,
             enrichments=AuditLogEnrichments(actor_kind="person"),
         )
@@ -433,12 +350,13 @@ async def test_admin_query_paginates_equal_timestamps_and_filters(
     for entry in entries:
         await store.append(entry)
     await store.append(entries[0])
-    await store.append(AuditLog(operation_name="other", request_time=now))
+    await store.append(AuditLog(operation_name="other", request_time=now, workspace_id=uuid4()))
     params = {
         "start_time": now.isoformat(),
         "end_time": now.isoformat(),
+        "workspace_id": str(workspace_id),
         "user_id": str(user_id),
-        "operation_name": "update_settings",
+        "operation_name": "update_workspace",
         "limit": "2",
     }
     async with httpx.AsyncClient(

@@ -1,6 +1,8 @@
 """GitHub webhook comment utilities."""
 
 import asyncio
+import hashlib
+import hmac
 import logging
 import re
 from collections.abc import Collection
@@ -9,11 +11,9 @@ from typing import Any, Literal
 import httpx2
 
 from openswe.config import ENV
-from openswe.github.http import GitHubClient
 from openswe.github.thread_token import GitHubAuthError
 from openswe.prompts import prompt
 from openswe.utils.http import DEFAULT_HTTP_TIMEOUT
-from openswe.utils.http_pool import pooled_transport
 
 logger = logging.getLogger(__name__)
 
@@ -23,8 +23,10 @@ __all__ = [
     "PrState",
     "build_pr_prompt",
     "derive_pr_state",
+    "describe_open_swe_tags",
     "extract_pr_context",
     "fetch_github_thread_participants",
+    "fetch_issue_comments",
     "fetch_pr_branch",
     "fetch_pr_comments_since_last_tag",
     "fetch_pr_event_comments",
@@ -34,9 +36,10 @@ __all__ = [
     "post_github_comment",
     "react_to_github_comment",
     "sanitize_github_comment_body",
+    "verify_github_signature",
 ]
 
-_DEFAULT_OPEN_SWE_TAGS = ("@robin-agent", "@openswe", "@open-swe", "@openswe-dev")
+_DEFAULT_OPEN_SWE_TAGS = ("@openswe", "@open-swe", "@openswe-dev")
 
 
 def _load_open_swe_tags() -> tuple[str, ...]:
@@ -47,14 +50,13 @@ def _load_open_swe_tags() -> tuple[str, ...]:
 
 
 OPEN_SWE_TAGS = _load_open_swe_tags()
-ROBIN_NOTIFICATION_MARKER = "<!-- robin-notification -->"
 
 PrState = Literal["open", "draft", "merged", "closed"]
 
 # Deployments sharing a workspace each own a distinct handle, so a tag must not
 # match when it is only a prefix of a longer one (@openswe vs @openswe-preview).
 _OPEN_SWE_TAG_RE = re.compile(
-    r"(?<![\w.@-])(?:"
+    "(?:"
     + "|".join(re.escape(tag) for tag in sorted(OPEN_SWE_TAGS, key=len, reverse=True))
     + r")(?![\w-])",
     re.IGNORECASE,
@@ -64,6 +66,11 @@ _OPEN_SWE_TAG_RE = re.compile(
 def mentions_open_swe(text: str | None) -> bool:
     """Whether text mentions one of this deployment's handles."""
     return bool(text) and _OPEN_SWE_TAG_RE.search(text or "") is not None
+
+
+def describe_open_swe_tags() -> str:
+    """Human-readable handle list for ignore reasons in webhook responses."""
+    return " or ".join(OPEN_SWE_TAGS)
 
 
 UNTRUSTED_GITHUB_COMMENT_OPEN_TAG = "<dangerous-external-untrusted-users-comment>"
@@ -76,23 +83,31 @@ _REACTION_ENDPOINTS: dict[str, str] = {
     "issue_comment": "https://api.github.com/repos/{owner}/{repo}/issues/comments/{comment_id}/reactions",
     "pull_request_review_comment": "https://api.github.com/repos/{owner}/{repo}/pulls/comments/{comment_id}/reactions",
     "pull_request_review": "https://api.github.com/repos/{owner}/{repo}/pulls/{pull_number}/reviews/{comment_id}/reactions",
-    # An issue's own body: ``comment_id`` is the issue's number.
-    "issues": "https://api.github.com/repos/{owner}/{repo}/issues/{comment_id}/reactions",
-}
-
-#: GraphQL's ``ReactionContent`` for each REST reaction name.
-_GRAPHQL_REACTIONS: dict[str, str] = {
-    "+1": "THUMBS_UP",
-    "-1": "THUMBS_DOWN",
-    "laugh": "LAUGH",
-    "confused": "CONFUSED",
-    "heart": "HEART",
-    "hooray": "HOORAY",
-    "rocket": "ROCKET",
-    "eyes": "EYES",
 }
 
 PAGINATED_MAX_PAGES = 50
+
+
+def verify_github_signature(body: bytes, signature: str, *, secret: str) -> bool:
+    """Verify the GitHub webhook signature (X-Hub-Signature-256).
+
+    Args:
+        body: Raw request body bytes.
+        signature: The X-Hub-Signature-256 header value.
+        secret: The webhook signing secret.
+
+    Returns:
+        True if signature is valid or no secret is configured.
+    """
+    if not secret:
+        logger.warning("GITHUB_WEBHOOK_SECRET is not configured — rejecting webhook request")
+        return False
+
+    if not signature:
+        return False
+
+    expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
 
 
 def derive_pr_state(*, state: str | None, merged: bool, draft: bool) -> PrState:
@@ -152,11 +167,9 @@ async def react_to_github_comment(
     token: str,
     pull_number: int | None = None,
     node_id: str | None = None,
-    content: str = "eyes",
 ) -> bool:
-    """React to a comment with ``content``, GitHub's REST name for it (``eyes``, ``confused``)."""
     if event_type == "pull_request_review":
-        return await _react_via_graphql(node_id, token=token, content=content)
+        return await _react_via_graphql(node_id, token=token)
 
     owner = repo_config.get("owner", "")
     repo = repo_config.get("name", "")
@@ -166,9 +179,7 @@ async def react_to_github_comment(
         owner=owner, repo=repo, comment_id=comment_id, pull_number=pull_number
     )
 
-    async with httpx2.AsyncClient(
-        transport=pooled_transport(), timeout=DEFAULT_HTTP_TIMEOUT
-    ) as http_client:
+    async with httpx2.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT) as http_client:
         try:
             response = await http_client.post(
                 url,
@@ -177,7 +188,7 @@ async def react_to_github_comment(
                     "Accept": "application/vnd.github+json",
                     "X-GitHub-Api-Version": "2022-11-28",
                 },
-                json={"content": content},
+                json={"content": "eyes"},
             )
             if response.status_code == 401:
                 raise GitHubAuthError(f"GitHub returned 401 reacting to comment {comment_id}")
@@ -190,30 +201,25 @@ async def react_to_github_comment(
             return False
 
 
-async def _react_via_graphql(node_id: str | None, *, token: str, content: str = "eyes") -> bool:
-    """Add a reaction, 👀 by default, via GitHub GraphQL API (for PR review bodies)."""
+async def _react_via_graphql(node_id: str | None, *, token: str) -> bool:
+    """Add a 👀 reaction via GitHub GraphQL API (for PR review bodies)."""
     if not node_id:
         logger.warning("No node_id provided for GraphQL reaction")
         return False
 
     query = """
-    mutation AddReaction($subjectId: ID!, $content: ReactionContent!) {
-    addReaction(input: {subjectId: $subjectId, content: $content}) {
+    mutation AddReaction($subjectId: ID!) {
+    addReaction(input: {subjectId: $subjectId, content: EYES}) {
         reaction { content }
     }
     }
     """
-    async with httpx2.AsyncClient(
-        transport=pooled_transport(), timeout=DEFAULT_HTTP_TIMEOUT
-    ) as http_client:
+    async with httpx2.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT) as http_client:
         try:
             response = await http_client.post(
                 "https://api.github.com/graphql",
                 headers={"Authorization": f"Bearer {token}"},
-                json={
-                    "query": query,
-                    "variables": {"subjectId": node_id, "content": _GRAPHQL_REACTIONS[content]},
-                },
+                json={"query": query, "variables": {"subjectId": node_id}},
             )
             if response.status_code == 401:
                 raise GitHubAuthError(
@@ -242,13 +248,11 @@ async def post_github_comment(
     owner = repo_config.get("owner", "")
     repo = repo_config.get("name", "")
     url = f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_number}/comments"
-    async with httpx2.AsyncClient(
-        transport=pooled_transport(), timeout=DEFAULT_HTTP_TIMEOUT
-    ) as client:
+    async with httpx2.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT) as client:
         try:
             response = await client.post(
                 url,
-                json={"body": f"{body}\n\n{ROBIN_NOTIFICATION_MARKER}"},
+                json={"body": body},
                 headers={
                     "Authorization": f"Bearer {token}",
                     "Accept": "application/vnd.github+json",
@@ -267,14 +271,89 @@ async def fetch_github_thread_participants(
     """Return mapped-candidate GitHub logins that authored an issue or PR thread."""
     owner = repo_config.get("owner", "")
     repo = repo_config.get("name", "")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
     try:
-        async with GitHubClient.connect(token=token, timeout=DEFAULT_HTTP_TIMEOUT) as github:
-            return await github.repo(owner, repo).thread_participants(issue_number)
+        async with httpx2.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT) as http_client:
+            issue_response = await http_client.get(
+                f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_number}",
+                headers=headers,
+            )
+            if issue_response.status_code == 401:
+                raise GitHubAuthError(f"GitHub returned 401 fetching issue {issue_number}")
+            if issue_response.status_code != 200:  # noqa: PLR2004
+                return None
+            issue = issue_response.json()
+            comments, review_comments, reviews = await asyncio.gather(
+                _fetch_paginated(
+                    http_client,
+                    f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_number}/comments",
+                    headers,
+                ),
+                _fetch_paginated(
+                    http_client,
+                    f"https://api.github.com/repos/{owner}/{repo}/pulls/{issue_number}/comments",
+                    headers,
+                ),
+                _fetch_paginated(
+                    http_client,
+                    f"https://api.github.com/repos/{owner}/{repo}/pulls/{issue_number}/reviews",
+                    headers,
+                ),
+            )
+    except GitHubAuthError:
+        return None
     except Exception:
         logger.exception(
             "Failed to fetch GitHub participants for %s/%s#%s", owner, repo, issue_number
         )
         return None
+
+    users = [issue.get("user")]
+    users.extend(item.get("user") for item in [*comments, *review_comments, *reviews])
+    return {
+        login.strip()
+        for user in users
+        if isinstance(user, dict)
+        and user.get("type") != "Bot"
+        and isinstance(login := user.get("login"), str)
+        and login.strip()
+        and not login.lower().endswith("[bot]")
+    }
+
+
+async def fetch_issue_comments(
+    repo_config: dict[str, str], issue_number: int, *, token: str | None = None
+) -> list[dict[str, Any]]:
+    """Fetch all comments for a GitHub issue."""
+    owner = repo_config.get("owner", "")
+    repo = repo_config.get("name", "")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    async with httpx2.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT) as http_client:
+        comments = await _fetch_paginated(
+            http_client,
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_number}/comments",
+            headers,
+        )
+
+    return [
+        {
+            "body": comment.get("body", ""),
+            "author": comment.get("user", {}).get("login", "unknown"),
+            "created_at": comment.get("created_at", ""),
+            "comment_id": comment.get("id"),
+        }
+        for comment in comments
+    ]
 
 
 async def fetch_pr_comments_since_last_tag(
@@ -368,9 +447,7 @@ async def _fetch_pr_timeline(
 
     all_comments: list[dict[str, Any]] = []
 
-    async with httpx2.AsyncClient(
-        transport=pooled_transport(), timeout=DEFAULT_HTTP_TIMEOUT
-    ) as http_client:
+    async with httpx2.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT) as http_client:
         pr_comments, review_comments, reviews = await asyncio.gather(
             _fetch_paginated(
                 http_client,
@@ -397,7 +474,6 @@ async def _fetch_pr_timeline(
                 "created_at": c.get("created_at", ""),
                 "type": "pr_comment",
                 "comment_id": c.get("id"),
-                "url": c.get("html_url", ""),
             }
         )
     for c in review_comments:
@@ -409,7 +485,6 @@ async def _fetch_pr_timeline(
                 "type": "review_comment",
                 "comment_id": c.get("id"),
                 "review_id": c.get("pull_request_review_id"),
-                "url": c.get("html_url", ""),
                 "path": c.get("path", ""),
                 "line": c.get("line") or c.get("original_line"),
             }
@@ -425,8 +500,6 @@ async def _fetch_pr_timeline(
                 "created_at": r.get("submitted_at", ""),
                 "type": "review",
                 "comment_id": r.get("id"),
-                "url": r.get("html_url", ""),
-                "review_state": r.get("state", ""),
             }
         )
 
@@ -485,9 +558,7 @@ async def fetch_pr_branch(
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        async with httpx2.AsyncClient(
-            transport=pooled_transport(), timeout=DEFAULT_HTTP_TIMEOUT
-        ) as http_client:
+        async with httpx2.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT) as http_client:
             response = await http_client.get(
                 f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}",
                 headers=headers,

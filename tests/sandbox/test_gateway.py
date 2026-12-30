@@ -1,15 +1,10 @@
 """Unit tests for LangSmith LLM Gateway routing (agent/utils/gateway.py + make_model)."""
 
-import json
-import os
-import subprocess
-import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
-import anthropic
 import httpx2
 import pytest
 from aiohttp import web
@@ -17,11 +12,9 @@ from fireworks import AsyncFireworks
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
-from runtime_api import model_catalog
-from runtime_api import models as model
-from runtime_api.gateway_auth import GatewayBearer, GatewayFailure
 
-from tests.support.models import TestModels
+from openswe.utils import model
+from openswe.utils.model import OpenAIReasoning
 
 _GATEWAY_ENV_VARS = (
     "LANGSMITH_API_KEY",
@@ -55,7 +48,7 @@ async def _http_server(
 
 @pytest.fixture(autouse=True)
 def _clean_gateway_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start each test from a known env: no gateway key, default base URL."""
+    """Start each test from a known env: no key, gateway off, default base URL."""
     for name in _GATEWAY_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
 
@@ -146,178 +139,68 @@ async def test_fireworks_sdk_uses_allowlisted_gateway_path() -> None:
     assert paths == ["/fireworks/v1/chat/completions"]
 
 
-@pytest.mark.parametrize(
-    "gateway_url",
-    ["https://beta.gateway.smith.langchain.com", "https://gateway.smith.langchain.com"],
-    ids=["staging", "production"],
-)
-def test_neon_is_available_and_manual(gateway_url: str) -> None:
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
-from runtime_api.model_catalog import NEON_MODEL_ID, model_is_disabled
-from openswe.dashboard.options import available_requested_models, default_model_pair
-from openswe.dashboard.settings import normalize_settings_for_response
-from openswe.utils.thread_settings import normalize_thread_settings
+async def test_fireworks_gateway_strips_legacy_function_call() -> None:
+    """The serializer must not emit ``function_call`` after sanitization.
 
-options = available_requested_models(fable_enabled=True)
-assert {m for m in options if m.startswith('google_genai:')} == {NEON_MODEL_ID}
-assert not model_is_disabled(NEON_MODEL_ID)
-assert model_is_disabled('google_genai:gemini-4-carbon')
-assert model_is_disabled('google_genai:gemini-4-hydrogen')
-assert default_model_pair()[0] != NEON_MODEL_ID
-assert normalize_settings_for_response({'default_agent_routing_balanced_model': NEON_MODEL_ID})['default_agent_routing_balanced_model'] is None
-stored = {
-    'model_id': NEON_MODEL_ID, 'effort': 'high',
-    'routing_models': {'balanced': {'model_id': NEON_MODEL_ID, 'effort': 'high'}},
-}
-normalized, _ = normalize_thread_settings(stored)
-assert 'model_id' not in normalized
-assert normalized['routing_models'] == {}
-normalized, _ = normalize_thread_settings({**stored, 'explicit_model': True})
-assert options[NEON_MODEL_ID]['can_be_default'] is False
-assert normalized['model_id'] == NEON_MODEL_ID
-assert normalized['effort'] == 'high'
-""",
-        ],
-        env={
-            **os.environ,
-            "LANGSMITH_GATEWAY_BASE_URL": gateway_url,
-            "LLM_MODEL_ID": model_catalog.NEON_MODEL_ID,
-        },
-        check=True,
-        timeout=30,
-    )
+    Reproduces the production 400 — ``Extra inputs are not permitted, field:
+    'messages[N].function_call'`` — by routing an ``AIMessage`` that carries the
+    legacy ``function_call`` (alongside modern ``tool_calls``) through the
+    Fireworks serializer toward the gateway. Without the sanitizer middleware
+    the request body contains ``function_call``; with it, only ``tool_calls``
+    survives.
+    """
+    from langchain_fireworks.chat_models import ChatFireworks
 
+    from openswe.middleware.sanitize_fireworks_messages import _sanitize_messages
 
-@pytest.mark.parametrize("effort", ["high", None], ids=["primary", "fallback"])
-async def test_anthropic_replay_requests_drop_on_prefix_mismatch(
-    monkeypatch: pytest.MonkeyPatch, effort: str | None
-) -> None:
-    async def handler(request: web.Request) -> web.Response:
-        return web.json_response({"error": {"message": "stop here"}}, status=400)
-
-    model_id = "anthropic:claude-opus-5-6"
-    kwargs = model.provider_model_kwargs(model_id, effort, max_tokens=64_000)
-    reply = AIMessage(
-        content=[
-            {"type": "thinking", "thinking": "plan", "signature": "original"},
-            {"type": "text", "text": "Checking."},
-        ]
-    )
-    monkeypatch.setenv("LANGSMITH_GATEWAY_API_KEY", "dummy")
-    async with _http_server(handler) as base_url:
-        monkeypatch.setenv("LANGSMITH_GATEWAY_BASE_URL", base_url)
-        chat = model.make_model(model_id, **kwargs)
-        with pytest.raises(anthropic.BadRequestError) as error:
-            await chat.ainvoke([HumanMessage("Updated context"), reply, HumanMessage("Continue")])
-
-    request = error.value.request
-    body = json.loads(request.content)
-    assert body["messages"][1]["content"][0]["signature"] == "original"
-    assert "thinking-binding-controls-2026-08-01" in request.headers["anthropic-beta"]
-    thinking = body["thinking"]
-    assert thinking["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}
-    assert thinking["type"] == "adaptive"
-    if effort:
-        assert thinking["display"] == "summarized"
-
-
-@pytest.mark.parametrize("model_name", ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"])
-@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
-async def test_gemini_sdk_uses_allowlisted_gateway_path(
-    monkeypatch: pytest.MonkeyPatch, model_name: str, effort: str
-) -> None:
-    if model_name != "gemini-4-neon":
-        monkeypatch.setattr(model_catalog, "DISABLED_MODEL_PREFIXES", ())
-        monkeypatch.setattr(model_catalog, "SUPPORTED_MODELS", model_catalog._ALL_MODELS)
-    paths: list[str] = []
-    services: list[str | None] = []
-    routes: list[str | None] = []
-    auth_headers: list[str | None] = []
-    goog_key_headers: list[str | None] = []
-    expected_path = f"/vertex/v1beta1/publishers/google/models/{model_name}:streamGenerateContent"
-    thinking_configs: list[dict[str, object]] = []
+    captured_bodies: list[dict] = []
 
     async def handler(request: web.Request) -> web.Response:
-        paths.append(request.path)
-        body = await request.json()
-        thinking_configs.append(body["generationConfig"]["thinkingConfig"])
-        services.append(request.headers.get(model.GATEWAY_SERVICE_HEADER))
-        routes.append(request.headers.get(model.GATEWAY_MODEL_ROUTE_HEADER))
-        auth_headers.append(request.headers.get("Authorization"))
-        goog_key_headers.append(request.headers.get("x-goog-api-key"))
-        if request.path != expected_path:
-            return web.json_response({"error": "path not allow-listed by gateway"}, status=501)
-        return web.Response(
-            content_type="text/event-stream",
-            text='data: {"candidates":[{"content":{"parts":[{"text":"ok"}],'
-            '"role":"model"},"finishReason":"STOP"}]}\n\n',
+        captured_bodies.append(await request.json())
+        return web.json_response(
+            {
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "accounts/fireworks/models/glm-5p2",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
         )
 
-    monkeypatch.setenv("LANGSMITH_GATEWAY_API_KEY", "dummy")
-    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "ambient-project")
-    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
-    monkeypatch.setenv("GOOGLE_API_KEY", "ambient-google-key")
-    monkeypatch.setenv("GEMINI_API_KEY", "ambient-gemini-key")
     async with _http_server(handler) as base_url:
-        monkeypatch.setenv("LANGSMITH_GATEWAY_BASE_URL", base_url)
-        model_id = f"google_genai:{model_name}"
-        kwargs = model.provider_model_kwargs(model_id, effort, max_tokens=64_000)
-        chat_model = model.build_chat_model(model_id, {**kwargs, "max_retries": 1})
-        chunks = [chunk async for chunk in chat_model.astream("hi")]
-
-    assert "".join(str(chunk.content) for chunk in chunks) == "ok"
-    assert paths == [expected_path]
-    expected_effort = "high" if model_name == "gemini-4-carbon" and effort == "xhigh" else effort
-    assert [config["thinking_level"].lower() for config in thinking_configs] == [expected_effort]
-    assert [config.get("include_thoughts") for config in thinking_configs] == [True]
-    assert services == ["robin"]
-    assert routes == ["default"]
-    assert auth_headers == ["Bearer dummy"]
-    assert goog_key_headers == [None]
-
-
-@pytest.mark.parametrize(
-    ("model_id", "kwargs"),
-    [
-        ("openai:gpt-5.6-sol", {}),
-        ("anthropic:claude-opus-5-5", {}),
-        ("baseten:zai-org/GLM-5", {}),
-        (
-            "fireworks:accounts/fireworks/models/glm-5p2",
-            {"model_kwargs": {"reasoning_effort": "high"}},
-        ),
-    ],
-)
-async def test_gateway_calls_name_robin_as_the_service(
-    monkeypatch: pytest.MonkeyPatch, model_id: str, kwargs: dict[str, object]
-) -> None:
-    """Every gateway-routed provider sends the service header, keeping its own request settings."""
-    requests: list[tuple[str | None, str | None, bytes]] = []
-
-    async def handler(request: web.Request) -> web.Response:
-        requests.append(
-            (
-                request.headers.get(model.GATEWAY_SERVICE_HEADER),
-                request.headers.get(model.GATEWAY_MODEL_ROUTE_HEADER),
-                await request.read(),
-            )
+        chat_model = ChatFireworks(
+            model="accounts/fireworks/models/glm-5p2",
+            api_key=SecretStr("dummy"),
+            base_url=f"{base_url}/fireworks",
+            max_retries=0,
         )
-        return web.json_response({"error": {"message": "stop"}}, status=400)
+        ai_message = AIMessage(
+            content="",
+            tool_calls=[{"name": "read_file", "args": {"file_path": "/x"}, "id": "tc1"}],
+            additional_kwargs={"function_call": {"name": "read_file", "arguments": "{}"}},
+        )
+        messages = [HumanMessage(content="hi"), ai_message]
+        _sanitize_messages(messages)
+        await chat_model.ainvoke(messages)
+        await chat_model._async_sdk_client.close()
 
-    monkeypatch.setenv("LANGSMITH_GATEWAY_API_KEY", "dummy")
-    async with _http_server(handler) as base_url:
-        monkeypatch.setenv("LANGSMITH_GATEWAY_BASE_URL", base_url)
-        chat_model = model.build_chat_model(model_id, {"max_retries": 0, **kwargs})
-        with pytest.raises(Exception):  # noqa: B017, PT011 - the stub always answers 400
-            await chat_model.ainvoke("hi")
+    assert len(captured_bodies) == 1
+    body = captured_bodies[0]
+    for msg in body["messages"]:
+        assert "function_call" not in msg, msg
+    # The assistant message still carries tool_calls.
+    assistant_msgs = [m for m in body["messages"] if m["role"] == "assistant"]
+    assert assistant_msgs and "tool_calls" in assistant_msgs[0]
 
-    assert [(service, route) for service, route, _ in requests] == [("robin", "default")]
-    if "model_kwargs" in kwargs:
-        assert b'"reasoning_effort":"high"' in requests[0][2].replace(b" ", b"")
+
+# --- resolve_gateway_enabled --------------------------------------------------
 
 
 # --- make_model integration ---------------------------------------------------
@@ -335,20 +218,34 @@ def _capture_init_chat_model() -> tuple[dict[str, Any], Any]:
     return captured, _fake
 
 
-def test_make_model_ignores_direct_provider_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_make_model_openai_base_url_precedes_legacy_api_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://primary-proxy.example/v1")
+    monkeypatch.setenv("OPENAI_API_BASE", "https://legacy-proxy.example/v1")
+    captured, fake = _capture_init_chat_model()
+    with patch.object(model, "init_chat_model", fake):
+        model.make_model("openai:gpt-5.6-sol", use_gateway=False)
+    assert captured["base_url"] == "https://primary-proxy.example/v1"
+
+
+def test_make_model_gateway_openai_chat_completions_optout_converts_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("LANGSMITH_API_KEY", "ls-key")
-    monkeypatch.setenv("OPENAI_BASE_URL", "https://provider.example/v1")
-    monkeypatch.setenv("OPENAI_API_BASE", "https://legacy.example/v1")
-    monkeypatch.setenv("OPENAI_API_KEY", "provider-key")
-    monkeypatch.setenv("LANGSMITH_GATEWAY_ENABLED", "false")
     monkeypatch.setenv("LANGSMITH_GATEWAY_OPENAI_USE_RESPONSES", "false")
     captured, fake = _capture_init_chat_model()
     with patch.object(model, "init_chat_model", fake):
-        model.make_model(TestModels.OPENAI, reasoning={"effort": "high"})
-    assert captured["base_url"] == "https://gateway.smith.langchain.com/openai/v1"
-    assert captured["api_key"] == "ls-key"
-    assert captured["use_responses_api"] is True
-    assert captured["reasoning"] == {"effort": "high"}
+        model.make_model(
+            "openai:gpt-5.6-sol",
+            use_gateway=True,
+            reasoning=cast(OpenAIReasoning, {"effort": "high", "summary": "auto"}),
+        )
+    assert captured["use_responses_api"] is False
+    assert captured["reasoning_effort"] == "high"
+    assert "reasoning" not in captured
+    assert "include" not in captured
+    assert "store" not in captured
 
 
 def test_make_model_gateway_openai_preserves_reasoning_none(
@@ -359,6 +256,7 @@ def test_make_model_gateway_openai_preserves_reasoning_none(
     with patch.object(model, "init_chat_model", fake):
         model.make_model(
             "openai:gpt-5.6-sol",
+            use_gateway=True,
             reasoning={"effort": "none"},
         )
     assert captured["use_responses_api"] is True
@@ -368,107 +266,15 @@ def test_make_model_gateway_openai_preserves_reasoning_none(
     assert "reasoning_effort" not in captured
 
 
-def test_make_model_without_gateway_key_refuses_direct_provider_key(
+def test_make_model_gateway_without_key_falls_back_direct(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "provider-key")
-    with patch.object(model, "init_chat_model") as init:
-        with pytest.raises(ValueError, match="LANGSMITH_GATEWAY_API_KEY or LANGSMITH_API_KEY"):
-            model.make_model(TestModels.OPENAI)
-    init.assert_not_called()
-
-
-def test_make_model_refuses_unsupported_gateway_provider(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LANGSMITH_API_KEY", "ls-key")
-    with pytest.raises(ValueError, match="not supported by the LangSmith gateway"):
-        model.make_model("groq:llama")
-
-
-@pytest.mark.parametrize(
-    ("model_id", "path_prefix"),
-    [
-        (TestModels.OPENAI, "/openai/v1/responses"),
-        ("baseten:zai-org/GLM-5", "/baseten/v1/chat/completions"),
-        (TestModels.ANTHROPIC, "/anthropic/v1/messages"),
-        ("fireworks:accounts/fireworks/models/glm-5p2", "/fireworks/v1/chat/completions"),
-        (
-            "google_genai:gemini-3.5-flash",
-            "/vertex/v1beta1/publishers/google/models/gemini-3.5-flash:",
-        ),
-    ],
-)
-async def test_gateway_bearer_sends_a_fresh_token_per_request(
-    monkeypatch: pytest.MonkeyPatch, model_id: str, path_prefix: str
-) -> None:
-    monkeypatch.setattr(model_catalog, "DISABLED_MODEL_PREFIXES", ())
-    seen: list[tuple[str, dict[str, str]]] = []
-
-    async def handler(request: web.Request) -> web.Response:
-        seen.append((request.path, {k.lower(): v for k, v in request.headers.items()}))
-        return web.json_response({"error": {"message": "stop here"}}, status=401)
-
-    tokens = iter(["person-token-1", "person-token-2", "person-token-3"])
-    route: model.GatewayModelRoute = "default"
-
-    async def token() -> str:
-        return next(tokens)
-
-    async def model_route() -> model.GatewayModelRoute:
-        return route
-
-    async with _http_server(handler) as base_url:
-        monkeypatch.setenv("LANGSMITH_GATEWAY_BASE_URL", base_url)
-        monkeypatch.setenv("LANGSMITH_GATEWAY_API_KEY", "lsv2_deployment_key")
-        chat = model.make_model(
-            model_id,
-            gateway=GatewayBearer(token, route=model_route),
-            max_retries=0,
-        )
-        for next_route in ("default", "auto", "default"):
-            route = next_route
-            with pytest.raises(Exception):  # noqa: B017 - each SDK raises its own 401 type
-                await chat.ainvoke([HumanMessage("hi")])
-
-    assert [path.startswith(path_prefix) for path, _ in seen] == [True, True, True]
-    assert [headers.get("authorization") for _, headers in seen] == [
-        "Bearer person-token-1",
-        "Bearer person-token-2",
-        "Bearer person-token-3",
-    ]
-    assert [headers.get(model.GATEWAY_SERVICE_HEADER.lower()) for _, headers in seen] == [
-        "robin",
-        "robin",
-        "robin",
-    ]
-    assert [headers.get(model.GATEWAY_MODEL_ROUTE_HEADER.lower()) for _, headers in seen] == [
-        "default",
-        "auto",
-        "default",
-    ]
-    assert not any("x-api-key" in h or "x-goog-api-key" in h for _, h in seen)
-
-
-def test_gateway_failure_classifies_vertex_missing_credentials_400() -> None:
-    class _StatusError(Exception):
-        def __init__(self, status_code: int, message: str) -> None:
-            super().__init__(message)
-            self.status_code = status_code
-
-    for msg in (
-        "add VERTEX_PROJECT or service account JSON credentials with project_id to workspace secrets",
-        "add Vertex service account JSON credentials to workspace secrets",
-    ):
-        failure = GatewayFailure.of(_StatusError(400, msg))
-        assert failure is not None
-        assert "VERTEX_SERVICE_ACCOUNT_JSON" in failure.access_message
-
-    assert (
-        GatewayFailure.of(
-            _StatusError(
-                400,
-                "add VERTEX_PROJECT or a valid service account JSON key with project_id to workspace secrets",
-            )
-        )
-        is None
-    )
-    assert GatewayFailure.of(_StatusError(400, "INVALID_ARGUMENT")) is None
+    captured, fake = _capture_init_chat_model()
+    with patch.object(model, "init_chat_model", fake):
+        model.make_model("openai:gpt-5.6-sol", use_gateway=True)  # no LangSmith key
+    # No key -> overrides skipped -> the direct-provider websocket base stands.
+    assert captured["base_url"] == model.OPENAI_RESPONSES_WS_BASE_URL
+    assert captured["use_responses_api"] is True
+    assert captured["store"] is False
+    assert captured["include"] == ["reasoning.encrypted_content"]
+    assert "api_key" not in captured

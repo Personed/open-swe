@@ -19,29 +19,19 @@ _TERMINAL_STATUSES = frozenset({"success", "error", "timeout", "interrupted"})
 _MAX_RESULT_CHARS = 16_000
 
 
-def finished_delivery_id(worker_thread_id: str, run_id: str) -> str:
-    """The coordinator's task message reporting how a worker's run ended."""
-    return f"finished:{worker_thread_id}:{run_id}"
-
-
 async def worker_result(
-    thread_id: str,
-    run_id: str,
-    status: str,
-    payload: Mapping[str, object],
-    *,
-    limit: int = _MAX_RESULT_CHARS,
+    thread_id: str, run_id: str, status: str, payload: Mapping[str, object]
 ) -> str:
     parsed = RunPayload.parse(payload)
     if status != "success":
-        return parsed.failure(status, limit)
-    if parsed.values is not None and (answer := parsed.values.answer(limit)):
+        return parsed.failure(status, _MAX_RESULT_CHARS)
+    if parsed.values is not None and (answer := parsed.values.answer(_MAX_RESULT_CHARS)):
         return answer
-    invocation_id = parsed.metadata.invocation() if parsed.metadata is not None else None
+    invocation_id = parsed.metadata.invocation()
     client = langgraph_client()
     if invocation_id is None:
         run = RunPayload.parse(await client.runs.get(thread_id, run_id))
-        invocation_id = run.metadata.invocation() if run.metadata is not None else None
+        invocation_id = run.metadata.invocation()
     history = await client.threads.get_history(
         thread_id,
         limit=1,
@@ -49,26 +39,9 @@ async def worker_result(
     )
     if history:
         state = StateSnapshot.model_validate(history[0])
-        if answer := state.values.answer(limit):
+        if answer := state.values.answer(_MAX_RESULT_CHARS):
             return answer
-    return "The invocation completed without a final answer. Inspect the thread for details."
-
-
-async def paused_for_human(thread_id: str, run_id: str) -> bool:
-    """Whether the run stopped for a person, which the server reports as a ``success``."""
-    try:
-        history = await langgraph_client().threads.get_history(
-            thread_id, limit=1, metadata={"run_id": run_id}
-        )
-    except Exception:
-        # Reporting a paused run as finished beats losing a finished one's hand-off.
-        logger.warning(
-            "Could not check whether a run is waiting for a human",
-            extra={"worker_thread_id": thread_id, "run_id": run_id},
-            exc_info=True,
-        )
-        return False
-    return bool(history) and StateSnapshot.model_validate(history[0]).waiting
+    return "The invocation completed without a final answer. Inspect the worker thread for details."
 
 
 async def worker_finished(
@@ -82,22 +55,10 @@ async def worker_finished(
     from openswe.tasks.service import notify
 
     delegation = await store.TaskDelegation.get(thread_id)
-    # A coordinator that cancels a worker still learns it was interrupted; a silenced one is gone.
-    if (
-        delegation is not None
-        and delegation.cancelled
-        and (status != "interrupted" or delegation.silenced)
-    ):
+    if delegation is not None and delegation.cancelled and status != "interrupted":
         logger.info(
             "Suppressed a cancelled worker's run outcome",
             extra={"worker_thread_id": thread_id, "run_id": run_id, "run_status": status},
-        )
-        return True
-    if status == "success" and await paused_for_human(thread_id, run_id):
-        # Not finished: the run that resumes it reports, through its own webhook.
-        logger.info(
-            "A worker's run is waiting for a human",
-            extra={"worker_thread_id": thread_id, "run_id": run_id},
         )
         return True
     try:
@@ -112,7 +73,7 @@ async def worker_finished(
     await notify(
         context.task,
         context.task.require_coordinator(),
-        finished_delivery_id(thread_id, run_id),
+        f"finished:{thread_id}:{run_id}",
         prompt(
             "tasks/finished",
             task_id=str(context.task.id),
@@ -131,7 +92,6 @@ async def worker_finished(
             status=cast(TaskEventStatus, status),
             content=result,
         ),
-        origin=RunPayload.origin(payload),
     )
     delegation = await store.TaskDelegation.get(thread_id)
     if status != "interrupted" and delegation is not None and not delegation.cancelled:

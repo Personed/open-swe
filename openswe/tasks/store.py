@@ -1,37 +1,24 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Literal
 from uuid import UUID, uuid7
 
-from sqlalchemy import ForeignKey, Text, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import ForeignKey, Text, select, text, update
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from openswe.database import postgres
-from openswe.database.orm import NOW, Base
+from openswe.database.orm import Base
+from openswe.workspaces.rows import WorkspaceRow
 
 type TaskRole = Literal["coordinator", "worker"]
 
 
-class WorkerAlreadyLaunchedError(PermissionError):
-    """A launch request that already registered another worker, which it names."""
-
-    def __init__(self, task: Task, delegation: TaskDelegation) -> None:
-        super().__init__(f"This launch already started worker {delegation.worker_thread_id}")
-        self.task = task
-        self.delegation = delegation
-
-
 class Task(Base):
-    """The work a person hands over: its coordinating thread, and any workers it
-    delegates to. Every agent thread coordinates one from its first run; ``delegated``
-    says whether it went on to delegate.
-    """
-
     __tablename__ = "task"
 
     title: Mapped[str]
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("workspace.id", ondelete="CASCADE"))
+    workspace: Mapped[WorkspaceRow] = relationship(init=False, lazy="joined", innerjoin=True)
     coordinator_thread_id: Mapped[str | None] = mapped_column(default=None)
     id: Mapped[UUID] = mapped_column(primary_key=True, default_factory=uuid7)
     delegated: Mapped[bool] = mapped_column(default=False)
@@ -48,18 +35,37 @@ class Task(Base):
         worker_thread_id: str,
         *,
         title: str,
+        workspace: str,
         instructions: str,
         model: str,
         effort: str,
-        launch_request_id: str | None = None,
     ) -> tuple[Task, TaskDelegation]:
-        """The worker's delegation, reserved once; one launch request reserves one worker."""
         postgres.require_configured()
         async with postgres.session() as session:
-            await cls._lock_coordinator(session, coordinator_thread_id)
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                {"key": f"task-delegation:{coordinator_thread_id}"},
+            )
+            workspace_row = await session.scalar(
+                select(WorkspaceRow).where(WorkspaceRow.slug == workspace)
+            )
+            if workspace_row is None:
+                raise ValueError("The task's workspace no longer exists")
             membership = await session.get(TaskMembership, coordinator_thread_id)
             if membership is None:
-                task = await cls._coordinated_by(session, coordinator_thread_id, title=title)
+                task = cls(
+                    coordinator_thread_id=coordinator_thread_id,
+                    title=title,
+                    workspace_id=workspace_row.id,
+                )
+                task.workspace = workspace_row
+                session.add(task)
+                await session.flush()
+                session.add(
+                    TaskMembership(
+                        thread_id=coordinator_thread_id, task_id=task.id, role="coordinator"
+                    )
+                )
             else:
                 task = await session.get(cls, membership.task_id, with_for_update={"of": cls})
                 if (
@@ -68,6 +74,8 @@ class Task(Base):
                     or task.coordinator_thread_id != coordinator_thread_id
                 ):
                     raise PermissionError("Only the coordinator can delegate")
+                if task.workspace_id != workspace_row.id:
+                    raise PermissionError("The thread no longer belongs to the task's workspace")
             existing = await session.get(TaskDelegation, worker_thread_id)
             if existing is not None:
                 if (
@@ -76,12 +84,6 @@ class Task(Base):
                 ):
                     raise PermissionError("Worker identity belongs to another task")
                 return task, existing
-            if launch_request_id is not None and (
-                launched := await TaskDelegation.launched(
-                    coordinator_thread_id, launch_request_id, session
-                )
-            ):
-                raise WorkerAlreadyLaunchedError(task, launched)
             task.delegated = True
             session.add(TaskMembership(thread_id=worker_thread_id, task_id=task.id, role="worker"))
             await session.flush()
@@ -92,47 +94,9 @@ class Task(Base):
                 instructions=instructions,
                 model=model,
                 effort=effort,
-                launch_request_id=launch_request_id,
             )
             session.add(delegation)
             return task, delegation
-
-    @classmethod
-    async def of_thread(cls, thread_id: str) -> Task | None:
-        """The task ``thread_id`` works on, as coordinator or worker."""
-        async with postgres.session() as session:
-            membership = await session.get(TaskMembership, thread_id)
-            return None if membership is None else await session.get(cls, membership.task_id)
-
-    @classmethod
-    async def for_thread(cls, thread_id: str, *, title: str) -> Task:
-        """The thread's task, making the thread the coordinator of a new one when it has none."""
-        postgres.require_configured()
-        async with postgres.session() as session:
-            await cls._lock_coordinator(session, thread_id)
-            membership = await session.get(TaskMembership, thread_id)
-            if membership is not None:
-                return await session.get_one(cls, membership.task_id)
-            return await cls._coordinated_by(
-                session,
-                thread_id,
-                title=title,
-            )
-
-    @staticmethod
-    async def _lock_coordinator(session: AsyncSession, thread_id: str) -> None:
-        await session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-            {"key": f"task-delegation:{thread_id}"},
-        )
-
-    @classmethod
-    async def _coordinated_by(cls, session: AsyncSession, thread_id: str, *, title: str) -> Task:
-        task = cls(coordinator_thread_id=thread_id, title=title)
-        session.add(task)
-        await session.flush()
-        session.add(TaskMembership(thread_id=thread_id, task_id=task.id, role="coordinator"))
-        return task
 
 
 class TaskMembership(Base):
@@ -143,10 +107,10 @@ class TaskMembership(Base):
     role: Mapped[TaskRole] = mapped_column(Text)
 
     @classmethod
-    async def context_for_thread(
-        cls, thread_id: str, *, session: AsyncSession | None = None
-    ) -> TaskContext | None:
-        async with postgres.session(session) as session:
+    async def context_for_thread(cls, thread_id: str) -> TaskContext | None:
+        if not postgres.configured():
+            return None
+        async with postgres.session() as session:
             membership = await session.get(cls, thread_id)
             if membership is None:
                 return None
@@ -154,17 +118,6 @@ class TaskMembership(Base):
             if task is None:
                 raise RuntimeError("Task membership has no task")
             return TaskContext(task, membership)
-
-    @classmethod
-    async def delegation_for_thread(cls, thread_id: str) -> TaskContext | None:
-        """The thread's place in a task that delegates: a worker's, or the coordinator's
-        of a task with workers. A thread working alone on its own task has none."""
-        context = await cls.context_for_thread(thread_id)
-        if context is None or (
-            context.membership.role == "coordinator" and not context.task.delegated
-        ):
-            return None
-        return context
 
 
 class TaskDelegation(Base):
@@ -178,48 +131,30 @@ class TaskDelegation(Base):
     effort: Mapped[str | None]
     launch_error: Mapped[str | None] = mapped_column(default=None)
     cancelled: Mapped[bool] = mapped_column(default=False)
-    # The coordinator's tool call that launched this worker as an MDA async subagent.
-    launch_request_id: Mapped[str | None] = mapped_column(default=None)
-    # Cancelled because a person stopped the task, so nothing it reports reaches the coordinator.
-    silenced: Mapped[bool] = mapped_column(default=False)
-    created_at: Mapped[datetime] = mapped_column(server_default=NOW, init=False)
 
     @classmethod
     async def get(cls, worker_thread_id: str) -> TaskDelegation | None:
+        if not postgres.configured():
+            return None
         async with postgres.session() as session:
             return await session.get(cls, worker_thread_id)
 
     @classmethod
-    async def is_cancelled(cls, worker_thread_id: str) -> bool:
-        delegation = await cls.get(worker_thread_id)
-        return delegation is not None and delegation.cancelled
-
-    @classmethod
-    async def launched(
-        cls,
-        coordinator_thread_id: str,
-        launch_request_id: str,
-        session: AsyncSession | None = None,
-    ) -> TaskDelegation | None:
-        """The worker the coordinator's launch request ``launch_request_id`` reserved, if any."""
-        query = select(cls).where(
-            cls.coordinator_thread_id == coordinator_thread_id,
-            cls.launch_request_id == launch_request_id,
-        )
-        if session is not None:
-            return await session.scalar(query)
-        async with postgres.session() as own:
-            return await own.scalar(query)
-
-    @classmethod
-    async def for_task(
-        cls, task_id: UUID, *, session: AsyncSession | None = None
-    ) -> list[TaskDelegation]:
-        async with postgres.session(session) as session:
+    async def for_task(cls, task_id: UUID) -> list[TaskDelegation]:
+        async with postgres.session() as session:
             return list(
                 await session.scalars(
                     select(cls).where(cls.task_id == task_id).order_by(cls.worker_thread_id)
                 )
+            )
+
+    @classmethod
+    async def set_launch_error(cls, worker_thread_id: str, error: str | None) -> None:
+        async with postgres.session() as session:
+            await session.execute(
+                update(cls)
+                .where(cls.worker_thread_id == worker_thread_id)
+                .values(launch_error=error)
             )
 
 
@@ -241,13 +176,13 @@ class SidebarTaskMembership:
 
 
 async def sidebar_memberships(
-    thread_ids: Sequence[str], *, workers_of: bool = False, session: AsyncSession | None = None
+    thread_ids: Sequence[str], *, workers_of: bool = False
 ) -> dict[str, SidebarTaskMembership]:
     """Read authoritative task relationships in batches, without thread metadata."""
-    if not thread_ids:
+    if not thread_ids or not postgres.configured():
         return {}
     memberships: dict[str, SidebarTaskMembership] = {}
-    async with postgres.session(session) as session:
+    async with postgres.session() as session:
         for offset in range(0, len(thread_ids), 1000):
             ids = thread_ids[offset : offset + 1000]
             statement = (
@@ -270,7 +205,7 @@ async def sidebar_memberships(
             for membership, task, delegation in await session.execute(statement):
                 if task.coordinator_thread_id is None or (
                     membership.role == "coordinator"
-                    and (membership.thread_id != task.coordinator_thread_id or not task.delegated)
+                    and membership.thread_id != task.coordinator_thread_id
                 ):
                     continue
                 memberships[membership.thread_id] = SidebarTaskMembership(

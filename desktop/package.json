@@ -1,41 +1,43 @@
 {
   "name": "open-swe-desktop",
-  "version": "0.3.30",
+  "version": "0.3.4",
   "private": true,
-  "description": "Experimental Robin desktop client",
+  "description": "Experimental Open SWE desktop client",
   "main": "build/main.cjs",
   "scripts": {
-    "build": "node scripts/build-main.cts",
+    "build": "node scripts/build-main.cjs",
     "build:ui": "pnpm --filter open-swe-dashboard run build",
-    "dev": "pnpm run build && electron . --dev",
-    "start": "pnpm run build && electron .",
-    "test:run": "node --test test/*.test.cts test/*.test.ts",
+    "dev": "pnpm run build:ui && pnpm run build && electron . --dev",
+    "start": "pnpm run build:ui && pnpm run build && electron .",
+    "test:run": "node --test test/*.test.cjs",
     "test": "pnpm run build && pnpm run test:run",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "check": "pnpm run typecheck && pnpm run test",
-    "pack": "pnpm run build && pnpm run build:cli && electron-builder --dir",
-    "dist": "pnpm run build && pnpm run build:cli && electron-builder",
+    "check": "pnpm run typecheck && pnpm run test && pnpm run build:ui",
+    "pack": "pnpm run build:ui && pnpm run build && pnpm run build:local-backend && pnpm run build:cli && electron-builder --dir",
+    "dist": "pnpm run build:ui && pnpm run build && pnpm run build:local-backend && pnpm run build:cli && electron-builder",
+    "build:local-backend": "node scripts/build-local-backend.cjs",
     "build:cli": "pnpm --filter open-swe-cli run build"
   },
   "build": {
     "appId": "com.langchain.openswe",
-    "productName": "Robin",
+    "productName": "Open SWE",
     "publish": {
       "provider": "github",
       "owner": "langchain-ai",
       "repo": "open-swe"
     },
     "asar": true,
+    "asarUnpack": [
+      "node_modules/node-pty/**/*"
+    ],
     "npmRebuild": true,
-    "icon": "../ui/public/logo-mark.png",
+    "icon": "resources/icon.png",
     "directories": {
       "output": "dist"
     },
     "files": [
       "build/**/*",
       "src/setup.html",
-      "src/approval-panel.html",
-      "src/tab-strip.html",
       "package.json"
     ],
     "extraResources": [
@@ -44,16 +46,34 @@
         "to": "app-update.yml"
       },
       {
-        "from": "../ui/public/logo-mark.png",
+        "from": "resources/icon.png",
         "to": "icon.png"
       },
       {
-        "from": "resources/holiday-icon.png",
-        "to": "holiday-icon.png"
+        "from": "../ui/.output/public",
+        "to": "ui",
+        "filter": [
+          "**/*"
+        ]
       },
       {
-        "from": "../cli/dist/robin",
-        "to": "bin/robin"
+        "from": "../ui/src/features/agents/terminal/ghostty",
+        "to": "ui/licenses/ghostty",
+        "filter": [
+          "T3-LICENSE",
+          "fonts/LICENSE"
+        ]
+      },
+      {
+        "from": "../ui/native/libghostty-vt/LICENSE",
+        "to": "ui/licenses/libghostty-vt.LICENSE"
+      },
+      {
+        "from": "resources/local-backend",
+        "to": "local-backend",
+        "filter": [
+          "**/*"
+        ]
       },
       {
         "from": "../cli/dist/oswe",
@@ -61,25 +81,18 @@
       }
     ],
     "mac": {
-      "icon": "../mobile/assets/icon.icon",
-      "extraResources": [
-        {
-          "from": "resources/holiday-dock-icon.png",
-          "to": "holiday-dock-icon.png"
-        }
-      ],
       "category": "public.app-category.developer-tools",
-      "artifactName": "Robin-${version}-${arch}-mac.${ext}",
+      "artifactName": "Open-SWE-${version}-${arch}-mac.${ext}",
+      "icon": "resources/icon.icns",
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
       "entitlements": "entitlements.mac.plist",
-      "extendInfo": {
-        "NSMicrophoneUsageDescription": "Robin uses the microphone for local voice dictation.",
-        "NSUserActivityTypes": [
-          "NSUserActivityTypeBrowsingWeb"
-        ]
-      },
+      "extendInfo": { "NSUserActivityTypes": ["NSUserActivityTypeBrowsingWeb"] },
       "entitlementsInherit": "entitlements.mac.inherit.plist",
+      "signIgnore": [
+        "\\.pyc$",
+        "/share/terminfo/"
+      ],
       "target": [
         "dmg",
         "zip"
@@ -105,12 +118,13 @@
   "homepage": "https://github.com/langchain-ai/open-swe",
   "devDependencies": {
     "@types/node": "26.6.3",
-    "electron": "44.13.3",
+    "electron": "44.4.5",
     "electron-builder": "26.15.3",
     "typescript": "7.0.2"
   },
   "dependencies": {
     "electron-updater": "6.8.9",
+    "node-pty": "1.1.0",
     "open-swe-bridge-client": "workspace:*"
   }
 }

@@ -1,9 +1,9 @@
 """Tool: ``add_finding``. Records one review finding on the reviewer thread."""
 
-import asyncio
 from typing import Annotated, Any
 
-from openswe.agent_api.tool_state import StateKeys
+from langgraph.prebuilt import InjectedState
+
 from openswe.github.thread_token import resolve_thread_github_token
 from openswe.review.diff import compute_diff_line_set, fetch_pr_diff, is_range_in_diff
 from openswe.review.findings import (
@@ -36,7 +36,7 @@ async def add_finding(
     end_line: int | None = None,
     suggestion: str | None = None,
     side: DiffSide = "RIGHT",
-    state: Annotated[dict[str, object] | None, StateKeys("diff_text", "diff_line_set")] = None,
+    state: Annotated[dict[str, Any] | None, InjectedState] = None,
 ) -> dict[str, Any]:
     """Implement the `add_finding` tool."""
     if start_line is not None and end_line is None:
@@ -68,13 +68,9 @@ async def add_finding(
             "success": False,
             "in_diff": False,
             "error": (
-                "This finding's lines are not part of this PR's diff. If the PR's "
-                "changes cause this issue, retry `add_finding` anchored on the "
-                "changed line that introduces or triggers it and explain the "
-                "broken untouched code in `description` (omit `suggestion` "
-                "unless it exactly replaces the new anchor range). Skip the "
-                "finding only if it is "
-                "unrelated to the PR."
+                "Out-of-diff findings are disabled. This finding's lines are not "
+                "part of this PR's diff. Only file findings anchored to a line the "
+                "PR changed. Do not re-anchor or retry."
             ),
         }
 
@@ -147,5 +143,5 @@ async def _resolve_diff_context(
             token=token,
         )
         if diff_text is not None:
-            return await asyncio.to_thread(compute_diff_line_set, diff_text), diff_text
+            return compute_diff_line_set(diff_text), diff_text
     return None, ""

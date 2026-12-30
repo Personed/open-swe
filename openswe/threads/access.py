@@ -5,12 +5,11 @@ from typing import Any
 from fastapi import HTTPException
 
 from openswe.config import ENV
-from openswe.threads.identity import ThreadIdentity
-from openswe.threads.index import IndexedThread
-from openswe.threads.store import THREADS
+from openswe.dashboard.profiles import get_valid_access_token
 from openswe.threads.summary import assert_thread_readable
 from openswe.users import User
-from openswe.utils.json_types import ThreadLike
+from openswe.utils.json_types import ThreadLike, thread_metadata
+from openswe.utils.thread_ops import langgraph_client
 
 
 def agent_version_metadata() -> dict[str, str]:
@@ -25,37 +24,44 @@ async def resolve_run_email(login: str, profile: dict[str, Any]) -> str | None:
     the org) over the OAuth profile email, which may be a personal account
     that isn't an org member.
     """
-    if ThreadIdentity(login).user_id is not None:
-        return profile.get("email")
     mapped = await User.email_for_login(login)
     return mapped or profile.get("email")
 
 
 async def _ensure_dashboard_github_token(login: str) -> None:
-    await ThreadIdentity(login).authorize()
+    token = await get_valid_access_token(login)
+    if not token:
+        raise HTTPException(401, "github token unavailable, re-login required")
 
 
 async def _authorized_thread(thread_id: str, login: str, *, email: str | None = None) -> ThreadLike:
-    """The thread as the Agent Server serves it, once the caller may read it."""
-    thread = await _readable_thread(thread_id, login=login, email=email)
-    return thread.as_langgraph()
+    try:
+        thread = await langgraph_client().threads.get(thread_id)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(404, "thread not found") from exc
+    metadata = thread_metadata(thread)
+    assert_thread_readable(metadata, login, email)
+    return thread
 
 
 async def _authorized_thread_metadata(
     thread_id: str, login: str, *, email: str | None = None
 ) -> dict[str, Any]:
-    thread = await _readable_thread(thread_id, login=login, email=email)
-    return thread.metadata
+    thread = await _authorized_thread(thread_id, login, email=email)
+    metadata = thread_metadata(thread)
+    return metadata
 
 
 async def _readable_thread(
     thread_id: str, *, login: str | None = None, email: str | None = None
-) -> IndexedThread:
-    """Read a thread from the index and authorize the authenticated caller."""
-    thread = await THREADS.get(thread_id)
-    if thread is None or thread.runtime != "mda":
-        raise HTTPException(404, "thread not found")
-    assert_thread_readable(thread.metadata, login, email)
+) -> ThreadLike:
+    """Fetch a thread and authorize the authenticated caller."""
+    try:
+        thread = await langgraph_client().threads.get(thread_id)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(404, "thread not found") from exc
+    metadata = thread_metadata(thread)
+    assert_thread_readable(metadata, login, email)
     return thread
 
 
@@ -63,4 +69,5 @@ async def _readable_thread_metadata(
     thread_id: str, *, login: str | None = None, email: str | None = None
 ) -> dict[str, Any]:
     thread = await _readable_thread(thread_id, login=login, email=email)
-    return thread.metadata
+    metadata = thread_metadata(thread)
+    return metadata

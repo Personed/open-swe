@@ -1,22 +1,19 @@
 """Integration tools the graph factory loads into a run."""
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import langgraph_sdk
 import pytest
+from langchain.agents.middleware.types import ModelRequest
 from langchain_core.tools import StructuredTool
 from langgraph.graph.state import RunnableConfig
 
-from openswe.dashboard.settings import Settings
-from openswe.mcp.runtime import MCPTools
+from openswe.dashboard.workspace_settings import WorkspaceSettings
+from openswe.middleware.dynamic_tools import DynamicToolMiddleware
 from openswe.sandboxes.state import SANDBOX_BACKENDS
-from openswe.sandboxes.tool_runtime import ToolSurface
-from openswe.server import agent_catalog
-from openswe.threads import index
-
-pytestmark = pytest.mark.usefixtures("registry_db")
-
+from openswe.server import get_agent
 
 _MODEL_DEFAULTS = {
     "default_agent_model": "openai:gpt-5.6-sol",
@@ -24,6 +21,11 @@ _MODEL_DEFAULTS = {
     "default_agent_subagent_model": "openai:gpt-5.6-sol",
     "default_agent_subagent_reasoning_effort": "low",
 }
+
+
+class _DummyAgent:
+    def with_config(self, config: RunnableConfig) -> _DummyAgent:
+        return self
 
 
 def _config() -> RunnableConfig:
@@ -38,15 +40,12 @@ def _config() -> RunnableConfig:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_store")
 @pytest.mark.parametrize("initial_plan_mode", [False, True])
-@pytest.mark.parametrize(
-    ("github_login", "advisory"),
-    [("octocat", None), (None, None), ("octocat", "bound"), ("octocat", "unbound")],
-)
-async def test_mcp_tools_load_for_non_admins_with_legacy_plan_state(
+@pytest.mark.parametrize("github_login", ["octocat", None])
+async def test_workspace_mcps_load_for_non_admins_with_legacy_plan_state(
     initial_plan_mode: bool,
     github_login: str | None,
-    advisory: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("CONFIGURED_ADMINS", "workspace-admin")
@@ -70,11 +69,6 @@ async def test_mcp_tools_load_for_non_admins_with_legacy_plan_state(
     )
 
     thread_id = "thread-factory-tools"
-    await index.create(
-        thread_id,
-        runtime="mda",
-        metadata={"visibility": "public", **({"merge_queue_advisory": True} if advisory else {})},
-    )
     SANDBOX_BACKENDS.pop(thread_id, None)
     with (
         patch(
@@ -84,42 +78,38 @@ async def test_mcp_tools_load_for_non_admins_with_legacy_plan_state(
         ),
         patch("openswe.server.resolve_triggering_user_identity", return_value=None),
         patch(
+            "openswe.server.ensure_sandbox_for_thread",
+            new_callable=AsyncMock,
+            return_value=MagicMock(),
+        ),
+        patch(
             "openswe.server.resolve_sandbox_work_dir",
             new_callable=AsyncMock,
             return_value="/workspace",
         ),
         patch(
-            "openswe.server.cached_settings",
+            "openswe.server.cached_workspace_settings",
             new_callable=AsyncMock,
-            return_value=Settings(_MODEL_DEFAULTS),
+            return_value=WorkspaceSettings(_MODEL_DEFAULTS),
         ),
         patch("openswe.server.load_profile", new_callable=AsyncMock, return_value=None),
         patch("openswe.server.load_thread_settings", new_callable=AsyncMock, return_value={}),
+        patch("openswe.server.fallback_model_id_for", return_value=None),
         patch("openswe.server.make_model", return_value=MagicMock()),
         patch("openswe.server.construct_system_prompt", return_value="prompt"),
+        patch("openswe.server.create_deep_agent", return_value=_DummyAgent()) as build_agent,
         patch("openswe.users.User.email_for_login", new_callable=AsyncMock, return_value=None),
-        patch(
-            "openswe.server._run_mcp_tools",
-            new_callable=AsyncMock,
-            return_value=MCPTools([mcp_tool]),
-        ),
+        patch("openswe.server._mcp_tools_for", new_callable=AsyncMock, return_value=[mcp_tool]),
     ):
         config = _config()
         config["configurable"]["github_login"] = github_login
         config["configurable"]["plan_mode"] = initial_plan_mode
-        if advisory == "bound":
-            config["configurable"]["started_by_id"] = "merge_queue_advisory:fixture:1:1"
-        surface = ToolSurface()
-        await agent_catalog(config, surface)
+        await get_agent(config)
 
     tool_names = {
-        tool.name if hasattr(tool, "name") else tool.__name__ for tool in surface.base_tools
+        tool.name if hasattr(tool, "name") else tool.__name__
+        for tool in build_agent.call_args.kwargs["tools"]
     }
-    assert ("schedule_thread_wakeup" in tool_names) == (advisory is None)
-    advisory_tools = {"merge_queue_advisory_status", "merge_queue_advisory_report"}
-    assert tool_names & advisory_tools == (advisory_tools if advisory == "bound" else set())
-    # Personal managed tools load only in private threads, so neither tool is offered here.
-    assert not tool_names & {"connect_managed_tools", "discover_managed_tools"}
     assert not tool_names.intersection(
         {
             "linear_comment",
@@ -133,8 +123,28 @@ async def test_mcp_tools_load_for_non_admins_with_legacy_plan_state(
         }
     )
 
-    dynamic = surface.dynamic
-    assert dynamic is not None
-    assert [tool.name for tool in await dynamic.catalog_tools()] == [mcp_tool.name]
+    middleware = build_agent.call_args.kwargs["middleware"]
+    dynamic = next(item for item in middleware if isinstance(item, DynamicToolMiddleware))
+    captured: list[str] = []
+
+    async def capture(request: ModelRequest) -> Any:
+        captured.extend(tool.name for tool in request.tools)
+        return MagicMock()
+
+    for state, expected in [
+        ({}, [mcp_tool.name]),
+        ({"plan_mode": True}, [mcp_tool.name]),
+        ({"plan_mode": False}, [mcp_tool.name]),
+    ]:
+        captured.clear()
+        request = ModelRequest(
+            model=MagicMock(),
+            messages=[],
+            tools=[],
+            runtime=MagicMock(),
+            state={**state, "messages": [], "loaded_integration_tools": [mcp_tool.name]},
+        )
+        await dynamic.awrap_model_call(request, capture)
+        assert captured == expected
 
     SANDBOX_BACKENDS.pop(thread_id, None)

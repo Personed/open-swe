@@ -62,6 +62,9 @@ class PostgresListener:
 
     def start(self) -> None:
         """Begin listening. A database that cannot be reached is logged, not raised."""
+        if not postgres.configured():
+            logger.info("PostgreSQL listener disabled: PostgreSQL is not configured")
+            return
         if self._task is not None and not self._task.done():
             return
         self._stop.clear()
@@ -114,7 +117,11 @@ class PostgresListener:
         while not self._stop.is_set():
             connection: asyncpg.Connection | None = None
             try:
-                connection = await asyncpg.connect(dsn=_dsn())
+                ssl_ctx = postgres.ssl_context()
+                if ssl_ctx is not None:
+                    connection = await asyncpg.connect(dsn=_dsn(), ssl=ssl_ctx)
+                else:
+                    connection = await asyncpg.connect(dsn=_dsn())
                 for channel in tuple(self._channels):
                     await connection.add_listener(channel, self._dispatch)
                 self._connection = connection
@@ -152,6 +159,8 @@ class PostgresListener:
 def _dsn() -> str:
     """The engine's URI as libpq spells it: no driver prefix, ``sslmode`` not ``ssl``."""
     uri = postgres.uri()
+    if uri is None:
+        raise RuntimeError("PostgreSQL is not configured")
     url = make_url(uri).set(drivername="postgresql")
     query = dict(url.query)
     ssl = query.pop("ssl", None)

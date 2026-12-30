@@ -1,17 +1,10 @@
 import asyncio
 from typing import Any
-from unittest.mock import AsyncMock
-from uuid import UUID
 
 import pytest
 
-from openswe.dashboard import profiles
-from openswe.run_auth import PRRequesterRequired, RunAuth
 from openswe.threads import runs as thread_runs
-from openswe.threads.identity import ThreadIdentity
-from openswe.users import User
-from openswe.utils.dashboard_handoff import RELAYED_FROM_KEY
-from tests.conftest import patch_thread_module, serve_threads_from
+from tests.conftest import patch_thread_module
 
 
 class _FakeThreadsClient:
@@ -55,8 +48,6 @@ class _FakeLangGraphClient:
 @pytest.fixture
 def dashboard_run_client(monkeypatch: pytest.MonkeyPatch) -> _FakeLangGraphClient:
     client = _FakeLangGraphClient()
-    monkeypatch.setattr(profiles, "get_valid_access_token", AsyncMock(return_value="token"))
-    monkeypatch.setattr(ThreadIdentity, "user", AsyncMock(return_value=None))
 
     async def fake_get_profile(login: str) -> dict[str, Any]:
         return {}
@@ -100,69 +91,3 @@ def test_build_configurable_includes_repo_when_configured(
     )
     assert configurable["repo"] == {"owner": "octo", "name": "repo"}
     assert "repo_explicitly_none" not in configurable
-
-
-@pytest.mark.asyncio
-async def test_revoked_github_starts_chat_without_repository_access(
-    monkeypatch, dashboard_run_client
-):
-    user = User(id=UUID("00000000-0000-0000-0000-000000000001"))
-    monkeypatch.setattr(profiles, "get_valid_access_token", AsyncMock(return_value=None))
-    monkeypatch.setattr(ThreadIdentity, "user", AsyncMock(return_value=user))
-    configurable = await thread_runs._build_dashboard_configurable(
-        "thread-id", "octo", {"source": "dashboard", "repo_owner": "octo", "repo_name": "repo"}
-    )
-    assert configurable["github_linked"] is False
-    assert configurable["user_id"] == str(user.id)
-    assert configurable["repo_explicitly_none"] is True
-    assert "repo" not in configurable
-    assert "github_login" not in configurable
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("relayed", [False, True])
-async def test_web_run_on_a_slack_channel_thread_opens_its_pr_as_the_sender(
-    monkeypatch, dashboard_run_client, relayed
-):
-    user = User(id=UUID("00000000-0000-0000-0000-000000000002"))
-    monkeypatch.setattr(ThreadIdentity, "user", AsyncMock(return_value=user))
-    metadata = {
-        "source": "dashboard",
-        "visibility": "public",
-        "owner_type": "user",
-        "owner_login": "alice",
-        "source_context": {"slack_thread": {"channel_id": "CSHARED", "thread_ts": "1.0"}},
-    }
-    serve_threads_from(monkeypatch, AsyncMock(return_value={"metadata": metadata}))
-    configurable = await thread_runs._build_dashboard_configurable(
-        "thread-id",
-        "octo",
-        metadata,
-        overrides={RELAYED_FROM_KEY: "agent-thread" if relayed else None},
-    )
-
-    auth = RunAuth.from_config({"configurable": configurable})
-    if relayed:
-        with pytest.raises(PRRequesterRequired):
-            await auth.pr_author_login(for_creation=True)
-    else:
-        assert await auth.pr_author_login(for_creation=True) == "octo"
-
-
-@pytest.mark.asyncio
-async def test_revoked_github_does_not_apply_default_repository(monkeypatch, dashboard_run_client):
-    from openswe.webhooks import common
-
-    monkeypatch.setattr(
-        thread_runs, "get_profile", AsyncMock(return_value={"default_repo": "octo/repo"})
-    )
-    monkeypatch.setattr(common, "account_link_reason", AsyncMock(return_value="revoked"))
-    require_repo = AsyncMock()
-    monkeypatch.setattr(thread_runs, "require_repo_access_for_user", require_repo)
-    create = AsyncMock(return_value={"thread_id": "thread-id"})
-    monkeypatch.setattr(thread_runs, "create_dashboard_thread_record", create)
-    await thread_runs.create_dashboard_session(
-        thread_runs.SessionCreateBody(prompt="hello"), "octo"
-    )
-    require_repo.assert_not_awaited()
-    assert create.await_args.kwargs["repo_config"] == {}

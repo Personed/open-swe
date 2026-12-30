@@ -13,27 +13,30 @@ from openswe.dashboard.personal_settings import PROFILE_SETTING_KEYS
 from openswe.dashboard.profiles import get_profile, normalize_profile_for_response
 from openswe.dashboard.user_instructions import get_user_instructions
 from openswe.dashboard.user_preferences import get_user_preferences
-from openswe.run_config import RunConfig
 from openswe.tools.access import Policy, access
-from openswe.tools.mcp_exposure import expose_mcp
 from openswe.users import User, UserPreferencesPatch
 from openswe.utils.thread_participants import resolve_thread_participant_logins
 
 logger = logging.getLogger(__name__)
 
 _PROFILE_SETTING_KEYS = (
+    "default_model",
+    "reasoning_effort",
+    "default_subagent_model",
+    "subagent_reasoning_effort",
     "auto_fix_ci",
-    "auto_human_review_enabled",
-    "review_request_dms_enabled",
     "draft_prs",
     "review_draft_prs",
+    "recent_thread_context_enabled",
 )
 
 
 def _safe_profile_settings(
     profile: dict[str, Any] | None, *, own_settings: bool = False
 ) -> dict[str, Any]:
-    normalized = normalize_profile_for_response(profile or {})
+    if not profile:
+        return {}
+    normalized = normalize_profile_for_response(profile)
     keys = PROFILE_SETTING_KEYS if own_settings else _PROFILE_SETTING_KEYS
     return {key: normalized[key] for key in keys if key in normalized}
 
@@ -47,13 +50,6 @@ async def _settings_for_login(login: str, *, own_settings: bool = False) -> dict
     if own_settings:
         preferences = await User.preferences_for_login(login)
         profile_settings["concierge_mode"] = preferences.concierge_mode
-        profile_settings["personal_listening_channel_id"] = (
-            preferences.personal_listening_channel_id
-        )
-        profile_settings["thread_title_instructions"] = preferences.thread_title_instructions
-        profile_settings["default_thread_model"] = preferences.default_thread_model
-        profile_settings["default_thread_effort"] = preferences.default_thread_effort
-        profile_settings["progress_updates"] = preferences.progress_updates
         profile_settings.update(
             {key: getattr(preferences, key) for key in feature_flag_names(UserPreferencesPatch)}
         )
@@ -64,7 +60,6 @@ async def _settings_for_login(login: str, *, own_settings: bool = False) -> dict
     }
 
 
-@expose_mcp()
 @access(Policy(trusted="private", actor="owner"))
 async def read_user_settings() -> dict[str, Any]:
     """Implement the `read_user_settings` tool."""
@@ -72,7 +67,7 @@ async def read_user_settings() -> dict[str, Any]:
     if not isinstance(config, Mapping):
         return {"success": False, "error": "Missing run config"}
     try:
-        login = RunConfig.from_config(config).mcp_caller or await private_credential_login(config)
+        login = await private_credential_login(config)
     except Exception:
         logger.exception("Could not authorize personal settings read")
         return {"success": False, "error": "Could not verify the active thread requester"}

@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal, ParamSpec, TypeVar, cast
 
+import langgraph_sdk
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from openswe.config import ENV
@@ -20,7 +21,6 @@ from openswe.run_config import RunConfig
 from openswe.slack.client import SLACK_THREAD_MAX_MESSAGES, fetch_slack_thread_messages
 from openswe.source_context import SourceContext
 from openswe.tools.admin_gate import actor_is_admin, configurable, is_private_admin_surface
-from openswe.trace_metadata import RunOrigin
 from openswe.users import User
 from openswe.utils.json_types import thread_metadata
 from openswe.utils.thread_participants import (
@@ -28,22 +28,13 @@ from openswe.utils.thread_participants import (
     PARTICIPANT_LOGINS_KEY,
     participant_logins,
 )
-from openswe.utils.thread_reads import read_thread
 
 logger = logging.getLogger(__name__)
 
 P = ParamSpec("P")
 R = TypeVar("R", bound=Mapping[str, object])
 
-Place = Literal[
-    "anywhere",
-    "private",
-    "admin_thread",
-    "automation_management",
-    "admin_surface",
-    "channel_history",
-    "thread_history",
-]
+Place = Literal["anywhere", "private", "admin_thread", "admin_surface"]
 Actor = Literal["anyone", "owner", "admin"]
 Mode = Literal["full", "sole"]
 Projection = Callable[[Mapping[str, object]], Mapping[str, object]]
@@ -114,14 +105,6 @@ class Policy:
 
 
 @dataclass(frozen=True)
-class SlackOwnDM:
-    """A one-to-one bot DM and the Slack user on its other side, from the run's own event."""
-
-    channel_id: str
-    user_id: str
-
-
-@dataclass(frozen=True)
 class Access:
     """What the current run's actor may do in the current thread."""
 
@@ -132,18 +115,6 @@ class Access:
     admin_surface: bool = False
     sole: bool = False
     direct: bool = False
-    # A system thread a bot or a channel rule started reads only its own channel.
-    slack_own_channel: str | None = None
-    slack_public_channel: str | None = None
-    # The person's own one-to-one DM with the bot, when they started this run in it.
-    slack_own_dm: SlackOwnDM | None = None
-    # The run was started from a Slack thread; the bot's own reach applies there.
-    slack_context: bool = False
-
-    @property
-    def channel_history(self) -> bool:
-        """Whether public channels the bot is in may be read on the asker's behalf."""
-        return self.private or bool(self.slack_own_channel)
 
     def mode(self, policy: Policy) -> Mode | None:
         if policy.direct and not self.direct:
@@ -152,10 +123,7 @@ class Access:
             "anywhere": True,
             "private": self.private,
             "admin_thread": self.admin_thread,
-            "automation_management": (self.private and self.owner) or self.admin_thread,
             "admin_surface": self.admin_surface,
-            "channel_history": self.channel_history,
-            "thread_history": self.slack_context or self.channel_history,
         }[policy.trusted]
         if trusted and self._actor(policy.actor, sole=False):
             return "full"
@@ -178,7 +146,6 @@ def direct_user_run(cfg: RunConfig) -> bool:
         and not cfg.background_task_completion
         and not cfg.schedule_id
         and not cfg.watch_key
-        and not cfg.proactive_check_in
     )
 
 
@@ -186,7 +153,7 @@ async def _metadata(thread_id: str | None) -> dict[str, object]:
     if not thread_id:
         return {}
     try:
-        return thread_metadata(await read_thread(thread_id))
+        return thread_metadata(await langgraph_sdk.get_client().threads.get(thread_id))
     except Exception:
         logger.warning("Could not read thread metadata for access", exc_info=True)
         return {}
@@ -258,17 +225,6 @@ async def resolve_access(cfg: RunConfig | None = None, *, login: str | None = No
     """Resolve the current run's access from its config and saved thread metadata."""
     cfg = cfg or configurable()
     login = login or cfg.github_login
-    if cfg.mcp_caller:
-        admin = bool(login) and await actor_is_admin(cfg, login=login)
-        return Access(
-            private=True,
-            owner=bool(login),
-            admin=admin,
-            admin_thread=admin and cfg.admin_thread is True,
-            admin_surface=admin and is_private_admin_surface(cfg),
-            sole=bool(login),
-            direct=bool(login),
-        )
     metadata = await _metadata(cfg.thread_id)
     try:
         scope = _ThreadScope.model_validate(metadata)
@@ -281,83 +237,14 @@ async def resolve_access(cfg: RunConfig | None = None, *, login: str | None = No
         return Access()
     private = scope.visibility == "private"
     admin = await actor_is_admin(cfg, login=login)
-    slack = SourceContext.from_metadata(metadata).slack_thread
-    current_slack = cfg.slack_thread
-    slack_own_channel = (
-        slack.channel_id
-        if (
-            scope.owner_type == "system"
-            and scope.visibility == "public"
-            and slack is not None
-            and slack.location is not None
-            and current_slack is not None
-            and current_slack.location == slack.location
-            and current_slack.team_id == slack.team_id
-            and (
-                (
-                    cfg.source == "slack"
-                    and bool(slack.triggering_bot_id)
-                    and (
-                        current_slack.triggering_bot_id == slack.triggering_bot_id
-                        or (not current_slack.triggering_bot_id and bool(cfg.user_id or login))
-                    )
-                )
-                or (
-                    cfg.source == RunOrigin.INCIDENTS_AGENT
-                    and metadata.get("source") == RunOrigin.INCIDENTS_AGENT
-                )
-            )
-        )
-        else None
-    )
-    slack_public_channel = (
-        slack.channel_id
-        if (
-            scope.owner_type == "user"
-            and scope.visibility == "public"
-            and cfg.source == "slack"
-            and slack is not None
-            and slack.location is not None
-            and current_slack is not None
-            and not current_slack.triggering_bot_id
-            and current_slack.location == slack.location
-            and current_slack.team_id == slack.team_id
-        )
-        else None
-    )
-    owner = private_owner_login(cfg, metadata) is not None
-    slack_own_dm = (
-        SlackOwnDM(current_slack.channel_id, current_slack.triggering_user_id)
-        if (
-            private
-            and owner
-            and scope.owner_type in (None, "user")
-            and cfg.source == "slack"
-            and direct_user_run(cfg)
-            and slack is not None
-            and slack.is_dm
-            and current_slack is not None
-            and current_slack.is_dm
-            and bool(current_slack.channel_id)
-            and current_slack.channel_id == slack.channel_id
-            and current_slack.team_id == slack.team_id
-            and bool(current_slack.triggering_user_id)
-            and not current_slack.triggering_bot_id
-        )
-        else None
-    )
     return Access(
         private=private,
-        owner=owner,
+        owner=private_owner_login(cfg, metadata) is not None,
         admin=admin,
         admin_thread=admin and cfg.admin_thread is True and (private or scope.admin_thread is True),
         admin_surface=admin and private and is_private_admin_surface(cfg),
         sole=await sole_writer(cfg, metadata, login),
         direct=direct_user_run(cfg),
-        slack_own_channel=slack_own_channel,
-        slack_public_channel=slack_public_channel,
-        slack_own_dm=slack_own_dm,
-        slack_context=cfg.slack_context,
     )
 
 
@@ -375,7 +262,6 @@ def access(
     policy: Policy,
     *,
     per_call: Callable[[Mapping[str, object]], Policy | None] | None = None,
-    validation_error: str | None = None,
 ) -> Callable[[Callable[P, Awaitable[R]]], Callable[P, Awaitable[R]]]:
     """Gate a tool by ``policy``; ``per_call`` may pick a different policy, or none, per call."""
 
@@ -394,15 +280,7 @@ def access(
             mode = (await resolve_access()).mode(applied)
             if mode is None:
                 return cast(R, {"ok": False, "error": _REFUSED})
-            try:
-                result = await fn(*args, **kwargs)
-            except ValidationError as exc:
-                if validation_error is None:
-                    raise
-                if mode != "full":
-                    raise ValueError(validation_error) from None
-                details = exc.json(include_input=False, include_context=False, include_url=False)
-                raise ValueError(f"{validation_error}: {details}") from None
+            result = await fn(*args, **kwargs)
             if mode == "full" or applied.sole is None:
                 return result
             if not isinstance(result, Mapping):

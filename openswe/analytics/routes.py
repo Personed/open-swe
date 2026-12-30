@@ -1,14 +1,11 @@
 """Dashboard API for usage, PR and pipeline analytics."""
 
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
-from openswe.analytics.gateway import GatewaySpend
-from openswe.analytics.gateway_history import GatewaySpendHistory, SpendPeriod
-from openswe.analytics.health import UsageHealthPayload
 from openswe.analytics.queries import (
     InvalidUsageCursor,
     SortDirection,
@@ -17,73 +14,52 @@ from openswe.analytics.queries import (
 )
 from openswe.config import ENV
 from openswe.dashboard.deps import ADMIN_DEP, SESSION_DEP, session_is_admin
-from openswe.dashboard.principal import DashboardPrincipal
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["analytics"])
 
 
-class DatadogRumConfig(BaseModel):
-    application_id: str
-    client_token: str
-    site: str
-
-
 class TelemetryConfig(BaseModel):
     environment: str
-    segment_write_key: str | None
-    datadog_rum: DatadogRumConfig | None
 
 
 @router.get("/analytics/config")
 async def api_telemetry_config() -> TelemetryConfig:
-    application_id = ENV.DD_RUM_APPLICATION_ID.get()
-    client_token = ENV.DD_RUM_CLIENT_TOKEN.get()
-    return TelemetryConfig(
-        environment=ENV.DD_ENV.get(),
-        segment_write_key=ENV.SEGMENT_BROWSER_WRITE_KEY.get().strip() or None,
-        datadog_rum=(
-            DatadogRumConfig(
-                application_id=application_id,
-                client_token=client_token,
-                site=ENV.DD_RUM_SITE.get(),
-            )
-            if application_id and client_token
-            else None
-        ),
+    return TelemetryConfig(environment=ENV.DD_ENV.get())
+
+
+class PageView(BaseModel):
+    page_name: Literal[
+        "agents",
+        "review",
+        "usage",
+        "settings",
+        "workspaces",
+        "integrations",
+        "admin",
+        "assistant",
+        "incidents",
+        "cloud-agents",
+        "feature-flags",
+        "other",
+    ]
+
+
+@router.post("/analytics/page", status_code=204)
+async def api_page_view(
+    body: PageView,
+    session: dict[str, Any] = SESSION_DEP,
+) -> None:
+    from openswe.analytics.segment import record_usage
+
+    await record_usage(
+        login=session["sub"],
+        email=session.get("email"),
+        event_type="page",
+        name=body.page_name,
+        properties={"page_name": body.page_name, "surface": "dashboard"},
     )
-
-
-@router.get("/analytics/gateway-spend")
-async def api_gateway_spend(session: dict[str, object] = SESSION_DEP) -> GatewaySpend:
-    return await GatewaySpend.for_person(DashboardPrincipal.from_session(session))
-
-
-@router.get("/analytics/gateway-spend/history")
-async def api_gateway_spend_history(
-    session: dict[str, object] = SESSION_DEP,
-    period: SpendPeriod | None = None,
-) -> GatewaySpendHistory:
-    return await GatewaySpendHistory.for_person(DashboardPrincipal.from_session(session), period)
-
-
-@router.get("/analytics/usage-health")
-async def api_usage_health(
-    period: str | None = "30d",
-    _session: dict[str, object] = SESSION_DEP,
-) -> UsageHealthPayload:
-    from asyncpg import PostgresError
-    from sqlalchemy.exc import SQLAlchemyError
-
-    try:
-        return await UsageHealthPayload.read(period)
-    except (SQLAlchemyError, PostgresError, OSError, RuntimeError, ValueError) as exc:
-        logger.warning(
-            "Usage health report unavailable",
-            extra={"analytics_error_type": type(exc).__name__},
-        )
-        raise HTTPException(503, "Usage analytics is unavailable on this deployment.") from exc
 
 
 @router.get("/agent-usage-leaderboard")
@@ -98,7 +74,11 @@ async def api_agent_usage_leaderboard(
     from asyncpg import PostgresError
     from sqlalchemy.exc import SQLAlchemyError
 
+    from openswe.database import configured
+
     try:
+        if not configured():
+            raise HTTPException(503, "Usage analytics is unavailable on this deployment.")
         return await usage_leaderboard(
             period=period,
             limit=limit,
@@ -133,8 +113,11 @@ async def api_pr_merge_rate_by_model(
     from sqlalchemy.exc import SQLAlchemyError
 
     from openswe.analytics.queries import pr_merge_rate_by_model
+    from openswe.database import configured
 
     try:
+        if not configured():
+            raise HTTPException(503, "PR analytics is unavailable on this deployment.")
         return await pr_merge_rate_by_model(
             period=period,
             maturity_days=maturity_days,

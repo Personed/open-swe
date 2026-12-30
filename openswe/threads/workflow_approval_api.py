@@ -8,25 +8,19 @@ from langgraph_sdk.schema import Run
 from openswe.audit_logs.middleware import audit_endpoint
 from openswe.dashboard.oauth import require_same_origin_for_mutations, require_session
 from openswe.dispatch import dispatch_agent_run
-from openswe.prompts import prompt
 from openswe.source_context import SourceContext
-from openswe.threads.identity import ThreadIdentity
 from openswe.threads.plan_api import fetch_thread_metadata
 from openswe.threads.summary import (
     _assert_thread_promptable,
     repo_config_from_metadata,
-    thread_is_bot_triggered,
     thread_is_readable,
     thread_source,
 )
 from openswe.threads.workflow_approval import (
-    WORKFLOW_PUSH_FINGERPRINT_KEY,
-    WORKFLOW_PUSH_RETRY_KEY,
     decide_workflow_push_approval,
     get_workflow_push_approvals,
     workflow_push_approval_responses,
 )
-from openswe.threads.workflow_review import WorkflowReview
 
 workflow_approval_router = APIRouter(
     prefix="/dashboard/api/workflow-approval",
@@ -44,15 +38,9 @@ async def list_workflow_push_approvals(
     if not thread_is_readable(metadata, session["sub"], session.get("email")):
         raise HTTPException(404, "thread not found")
     approvals = await get_workflow_push_approvals(thread_id)
-    review = await WorkflowReview.resolve(
-        thread_id,
-        {**metadata, "workflow_push_approvals": approvals},
-        session["sub"],
-        session.get("email"),
-    )
     return {
         "threadId": thread_id,
-        "approvals": workflow_push_approval_responses(review.records),
+        "approvals": workflow_push_approval_responses(approvals),
     }
 
 
@@ -62,23 +50,16 @@ async def approve_workflow_push(
     thread_id: str, fingerprint: str, session: dict[str, Any] = _SESSION_DEP
 ) -> dict[str, Any]:
     metadata = await fetch_thread_metadata(thread_id)
-    _assert_thread_promptable(
-        metadata,
-        session["sub"],
-        allow_bot=ThreadIdentity(session["sub"]).is_admin(session.get("email")),
-    )
-    decision = await decide_workflow_push_approval(
+    _assert_thread_promptable(metadata, session["sub"])
+    record = await decide_workflow_push_approval(
         thread_id, fingerprint, approved=True, actor=session["sub"]
     )
-    if decision is None:
-        raise HTTPException(404, "push approval not found")
-    record, changed = decision
-    if not changed:
-        return {"status": f"already_{record['status']}", "fingerprint": fingerprint}
+    if record is None:
+        raise HTTPException(404, "workflow push approval not found")
     await dispatch_followup(
         thread_id,
         metadata,
-        prompt("runs/workflow-push-approved"),
+        "The workflow-file push approval was approved. Retry the blocked git push now; do not alter workflow files before pushing.",
         github_login=session["sub"],
         user_email=session.get("email"),
     )
@@ -91,19 +72,12 @@ async def reject_workflow_push(
     thread_id: str, fingerprint: str, session: dict[str, Any] = _SESSION_DEP
 ) -> dict[str, Any]:
     metadata = await fetch_thread_metadata(thread_id)
-    _assert_thread_promptable(
-        metadata,
-        session["sub"],
-        allow_bot=ThreadIdentity(session["sub"]).is_admin(session.get("email")),
-    )
-    decision = await decide_workflow_push_approval(
+    _assert_thread_promptable(metadata, session["sub"])
+    record = await decide_workflow_push_approval(
         thread_id, fingerprint, approved=False, actor=session["sub"]
     )
-    if decision is None:
-        raise HTTPException(404, "push approval not found")
-    record, changed = decision
-    if not changed:
-        return {"status": f"already_{record['status']}", "fingerprint": fingerprint}
+    if record is None:
+        raise HTTPException(404, "workflow push approval not found")
     return {"status": "rejected", "fingerprint": fingerprint}
 
 
@@ -115,15 +89,13 @@ async def dispatch_followup(
     github_login: str | None,
     user_email: str | None = None,
     multitask_strategy: str = "interrupt",
-    fingerprint: str | None = None,
 ) -> Run:
     """Continue the existing thread with the decision as a new instruction run."""
-    bot_thread = thread_is_bot_triggered(metadata)
     configurable: dict[str, Any] = {
         "thread_id": thread_id,
         "source": thread_source(metadata) or "slack",
-        "github_login": None if bot_thread else github_login,
-        "user_email": None if bot_thread else user_email,
+        "github_login": github_login,
+        "user_email": user_email,
     }
     repo = repo_config_from_metadata(metadata)
     if repo:
@@ -137,18 +109,6 @@ async def dispatch_followup(
         text,
         configurable,
         source=configurable["source"],
-        origin="dashboard",
-        # A decision is a click, not a message, so the run's input is a system event even
-        # when a person decided; the configurable above still says who the run acts for.
-        context={
-            "sender_id": "system:workflow-push-approval",
-            "surface": "automation",
-            "kind": "system",
-        },
         thread_title=None,
-        metadata={
-            WORKFLOW_PUSH_RETRY_KEY: True,
-            **({WORKFLOW_PUSH_FINGERPRINT_KEY: fingerprint} if fingerprint else {}),
-        },
         multitask_strategy=multitask_strategy,
     )

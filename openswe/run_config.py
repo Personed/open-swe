@@ -1,7 +1,7 @@
 """The shape of ``configurable`` — the per-run contract every graph reads.
 
-``configurable`` rides in the ``RunnableConfig`` of every agent and reviewer
-run. It is assembled by webhooks, the dashboard, and cron launchers,
+``configurable`` rides in the ``RunnableConfig`` of every agent, reviewer, and
+analyzer run. It is assembled by webhooks, the dashboard, and cron launchers,
 merged and re-written at several hops, and then read in ~40 modules.
 
 The same three rules that govern :mod:`openswe.source_context` apply here, for the
@@ -18,34 +18,20 @@ byte-identical.
 
 **Everything is optional.** Which keys are present depends on the graph and the
 trigger; a reviewer run has no ``agent_model_id`` and a Slack run has no
-``pr_number``.
+``chat_pr_number``.
 """
 
 import logging
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
-from uuid import UUID
+from typing import Annotated, Any, Literal, Self
 
 from langgraph.config import get_config
-from pydantic import (
-    BaseModel,
-    BeforeValidator,
-    ConfigDict,
-    Field,
-    StrictBool,
-    ValidationError,
-    model_validator,
-)
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
-from openswe.client_tools import ClientToolSpec
 from openswe.invocation import resolve_invocation_id
-from openswe.page_commands.offers import PageSession
+from openswe.openai_responses.client_tools import ClientToolSpec
 from openswe.source_context import GitHubIssueRef, LinearIssueRef, SlackThreadRef
-from openswe.trace_metadata import RunOrigin
-
-if TYPE_CHECKING:
-    from openswe.users import User
 
 logger = logging.getLogger(__name__)
 
@@ -98,50 +84,6 @@ class GitHubPROrIssueRef(BaseModel):
     repo: Repo | None = None
 
 
-class PluginChatConfig(BaseModel):
-    """The plugin a thread chats beside: the tools its frame runs, and what it says about them."""
-
-    chat_id: str
-    plugin: str
-    """The plugin's display name."""
-    prefix: str
-    """What every one of its tool names starts with, so none can stand in for another tool."""
-    tools: list[ClientToolSpec] = Field(default_factory=list)
-    instructions: str = ""
-
-
-# Where a review run publishes: to the pull request, an eval's snapshot, or a shadow's record.
-type ReviewDestination = Literal["github", "eval", "shadow"]
-
-
-class PrHandoffTarget(BaseModel):
-    """The pushed branch a teammate's **Open draft PR** click approved opening."""
-
-    owner: str
-    repo: str
-    head: str
-    base: str
-
-    def allows(self, *, owner: str, repo: str, head: str, base: str) -> bool:
-        """Whether a PR from ``head`` into ``base`` on ``owner/repo`` is the approved one."""
-        return (self.owner.lower(), self.repo.lower(), self.head, self.base) == (
-            owner.lower(),
-            repo.lower(),
-            head,
-            base,
-        )
-
-
-class AutomationSlackReply(BaseModel):
-    """The immutable reply destination of a verified Slack automation event."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-
-    channel_id: str = Field(pattern=r"^[CG][A-Z0-9]{8,}$", max_length=40)
-    thread_ts: str = Field(pattern=r"^[0-9]+\.[0-9]+$", max_length=40)
-    triggering_user_id: str | None = Field(default=None, pattern=r"^[UW][A-Z0-9]+$", max_length=40)
-
-
 class RunConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -152,27 +94,17 @@ class RunConfig(BaseModel):
     prepare_run_id: str | None = None
     invocation_started_at: str | None = None
     offload_conversation: bool = False
-    local_access_bridge_id: str | None = None
     client_tools: list[ClientToolSpec] = Field(default_factory=list)
-    plugin_chat: PluginChatConfig | None = None
-    # The dashboard page the message came from, which the run queues page commands for.
-    page: PageSession | None = None
-    # Where the thread lives, set when it is created (a Slack thread stays "slack").
     source: str | None = None
-    # What started this run, which can differ from source; see RunOrigin.
-    origin: RunOrigin | None = None
     task: str | None = None
-    execution: str | None = None
+    environment: str | None = None
+    workspace: str | None = None
+    local_project_path: str | None = None
 
     # Actor
-    user_id: str | None = None
-    # False when the person has no linked GitHub account, so the run gets no GitHub access.
-    github_linked: bool = True
     github_login: str | None = None
     github_user_id: str | None = None
     user_email: str | None = None
-    # The API key or workflow behind a system thread's run.
-    started_by_id: str | None = None
 
     # Repository
     repo: Repo | None = None
@@ -189,9 +121,6 @@ class RunConfig(BaseModel):
     # Pull request under review
     pr_number: Int | None = None
     pr_url: str | None = None
-    # The review page a dashboard message was sent from; unset for every other origin.
-    review_page_pr_url: str | None = None
-    review_page_message_id: str | None = None
     pr_title: str | None = None
     head_sha: str | None = None
     base_sha: str | None = None
@@ -200,12 +129,13 @@ class RunConfig(BaseModel):
     diff_text: str | None = None
     diff_line_set: dict[str, Any] | None = None
 
-    # The review guide message whose "Next" this run records before the model runs.
+    # A review guide run that only prepares chunks ahead of the reader, and may not post
+    review_guide_prefetch: bool = False
+    # The review guide message whose "Looks good" this run records before the model runs.
+    review_guide_approve_ts: str = ""
 
     # Reviewer run shape
     reviewer_event: str | None = None
-    # A draft the preview run won't capture keeps apps that browse in its code review.
-    review_apps_inline: StrictBool = False
     reviewer_thread_id: str | None = None
     finding_reply_id: str | None = None
     finding_reply_body: str | None = None
@@ -228,69 +158,46 @@ class RunConfig(BaseModel):
     # Behavior toggles
     draft_prs: bool | None = None
     admin_thread: bool | None = None
-    personal_settings_tools_enabled: StrictBool = False
+    stop_summary: bool | None = None
     slack_ask: bool | None = None
     slack_kickoff_eligible: bool | None = None
-    slack_option_selection: StrictBool = False
-    # Set by an Open draft PR click: the only PR this run may open, always as a draft.
-    slack_pr_handoff: PrHandoffTarget | None = None
     # First run of a thread broken out from another Slack thread.
     slack_breakout: bool | None = None
     # Slash command callback the `/oswe` acknowledgement is replaced through.
     slack_ask_response_url: str | None = None
-    slack_action_token: str | None = None
-    # The Slack message whose kept search grant this run may use. Only the turn that
-    # message starts sets it; runs that copy `slack_thread` later don't.
-    slack_search_message_ts: str | None = None
     # `@Open SWE /btw`: the Slack thread the one public answer is posted in.
     slack_by_the_way_thread_ts: str | None = None
     slack_by_the_way_message_ts: str | None = None
     # Set on a private thread whose transcript was copied from a collaborative one.
     continued_from_thread_id: str | None = None
 
+    # Dashboard review chat
+    chat_repo_owner: str | None = None
+    chat_repo_name: str | None = None
+    chat_pr_number: Int | None = None
+    chat_head_sha: str | None = None
+    chat_model_id: str | None = None
+    chat_effort: str | None = None
+    chat_github_token: str | None = None
+
+    # Review-style analyzer
+    analyzer_mode: str | None = None
+    review_style_full_name: str | None = None
+    review_style_github_token: str | None = None
+    review_style_top_reviewers: list[str] | None = None
+    review_style_samples_text: str | None = None
+    review_style_reviews_sampled: Int | None = None
+    review_style_prs_sampled: Int | None = None
+
     # Eval harness
     eval: bool | None = None
     reviewer_eval: bool | None = None
-    # A shadow review, which records what it would publish (``openswe.review.shadow``).
-    review_shadow: bool | None = None
+    reviewer_eval_severity_threshold: str | None = None
 
     # Background jobs
-    reviewer_pick_wake_id: str | None = None
     watch_key: str | None = None
     schedule_id: str | None = None
-    automation_invocation_id: str | None = None
-    automation_slack_reply: AutomationSlackReply | None = None
     background_task_completion: bool | None = None
-    # A proactive check-in, which reads what others wrote and runs with nobody watching.
-    proactive_check_in: bool | None = None
-    background_requester_id: UUID | None = None
-    background_billed_user_id: UUID | None = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def legacy_auth_provider(cls, data: object) -> object:
-        if isinstance(data, Mapping) and "auth_provider" in data:
-            data = dict(data)
-            if data.pop("auth_provider") == "langsmith":
-                data["github_linked"] = False
-        return data
-
-    @staticmethod
-    def unlinked(configurable: Mapping[str, object]) -> bool:
-        """Whether a raw ``configurable`` is for a person with no linked GitHub account."""
-        return (
-            configurable.get("github_linked") is False
-            or configurable.get("auth_provider") == "langsmith"
-        )
-
-    @model_validator(mode="after")
-    def without_github(self) -> Self:
-        if not self.github_linked:
-            self.github_login = None
-            self.github_user_id = None
-            self.repo = None
-            self.repo_explicitly_none = True
-        return self
 
     @classmethod
     def parse(cls, raw: Any) -> Self:
@@ -336,12 +243,7 @@ class RunConfig(BaseModel):
     @classmethod
     def from_runtime(cls) -> Self:
         """Parse the running graph's own ``configurable``."""
-        return cls.from_config(cls.runtime_config())
-
-    @staticmethod
-    def runtime_config() -> Mapping[str, object]:
-        """The running graph's whole ``RunnableConfig``, its run metadata included."""
-        return get_config()
+        return cls.from_config(get_config())
 
     def dump(self) -> dict[str, Any]:
         """The JSON value to store, preserving exactly the keys that were set.
@@ -350,17 +252,15 @@ class RunConfig(BaseModel):
         extra can be any object; dropping it beats raising and losing the rest.
         """
         try:
-            encoded = self.model_dump(mode="json", exclude_unset=True)
+            return self.model_dump(mode="json", exclude_unset=True)
         except PydanticSerializationError:
             logger.warning("Dropping unserializable configurable keys", exc_info=True)
-            encoded = {}
-            for key, value in self.model_dump(exclude_unset=True).items():
-                try:
-                    encoded[key] = to_jsonable_python(value)
-                except PydanticSerializationError:
-                    continue
-        if not self.github_linked:
-            encoded["auth_provider"] = "langsmith"
+        encoded: dict[str, Any] = {}
+        for key, value in self.model_dump(exclude_unset=True).items():
+            try:
+                encoded[key] = to_jsonable_python(value)
+            except PydanticSerializationError:
+                continue
         return encoded
 
     def get(self, key: str) -> Any:
@@ -374,106 +274,12 @@ class RunConfig(BaseModel):
         return self.repo.full_name if self.repo else ""
 
     @property
-    def mcp_caller(self) -> str | None:
-        """The GitHub login of a person calling a tool over remote MCP, outside any thread.
-
-        Every graph run carries a thread id, so only the MCP server builds such a config;
-        the results go back to that person alone, as in a private thread they own.
-        """
-        if self.thread_id or self.source != "mcp" or not self.github_login:
-            return None
-        return self.github_login
-
-    @property
-    def sender_id(self) -> str | None:
-        """Who the run acts for, in the form ``Principal.sender_id`` records."""
-        if not self.github_linked and self.user_id:
-            return f"user:{self.user_id}"
-        if self.github_login:
-            return f"github:{self.github_login}"
-        if self.started_by_id:
-            return f"system:{self.started_by_id.replace(':', '/')}"
-        return None
-
-    @property
-    def unattended(self) -> bool:
-        """Whether an automation started the run, so no one waits on its start."""
-        return self.source == "schedule" or self.schedule_id is not None
-
-    @property
     def is_eval(self) -> bool:
         return self.eval is True or self.reviewer_eval is True
 
     @property
-    def posts_only_new_findings(self) -> bool:
-        """Whether a review run's ``publish_review`` posts only the findings first seen at its
-        head: a re-review, or a run for a newly deployed preview, which adds what its apps'
-        work turns up to the commit's review."""
-        return bool(self.re_review) or self.reviewer_event == "preview_ready"
-
-    @property
-    def review_destination(self) -> ReviewDestination:
-        """Where a review run's ``publish_review`` goes."""
-        if self.is_eval:
-            return "eval"
-        if self.review_shadow:
-            return "shadow"
-        return "github"
-
-    @property
-    def slack_ask_mode(self) -> bool:
-        """A one-off `/oswe` question (ephemeral answer, no Slack thread), until it continues on the web."""
-        return (
-            self.source == "slack"
-            and self.slack_ask is True
-            and self.slack_thread is not None
-            and bool(self.slack_thread.triggering_user_id.strip())
-        )
-
-    @property
-    def slack_context(self) -> bool:
-        """Whether the run has trusted Slack source context.
-
-        A web follow-up counts: its `slack_thread` is copied from the thread's own
-        metadata, never from the client, and keeping the tools registered across a
-        surface switch is what keeps the prompt prefix cacheable.
-        """
-        if self.source not in {"slack", "schedule", "incidents_agent", "github", "dashboard"}:
-            return False
-        if self.slack_thread is None:
-            return False
-        if self.slack_ask_mode:
-            return bool(self.slack_thread.channel_id.strip())
-        return bool(self.slack_thread.channel_id.strip() and self.slack_thread.thread_ts.strip())
-
-    async def github_requester(self) -> User | None:
-        """The person whose GitHub account this run acts for, if it acts for one."""
-        from openswe.users import User
-
-        if not self.github_linked or not self.github_login:
-            return None
-        return await User.for_login("github", self.github_login)
-
-    async def automation_creator(self) -> User | None:
-        """Resolve the saved personal automation creator for spend attribution."""
-        from openswe.schedules.store import get_agent_schedule, schedule_thread_metadata
-        from openswe.users import User
-
-        if not self.schedule_id:
-            return None
-        metadata = await schedule_thread_metadata(self)
-        if (
-            metadata is None
-            or metadata.get("schedule_id") != self.schedule_id
-            or metadata.get("automation_system") is True
-        ):
-            return None
-        if creator_id := metadata.get("automation_creator_user_id"):
-            try:
-                return await User.get(UUID(str(creator_id)))
-            except ValueError:
-                return None
-        record = await get_agent_schedule(self.schedule_id)
-        if record is None or record.get("system") is True:
-            return None
-        return await User.automation_creator(record)
+    def workspace_slug(self) -> str | None:
+        for value in (self.workspace, self.environment):
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None

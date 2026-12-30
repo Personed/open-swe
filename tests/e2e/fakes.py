@@ -5,9 +5,6 @@ These stores are the single source of truth that both the real agent code
 sees in the UI is exactly what the agent produced.
 """
 
-import asyncio
-import logging
-import os
 import shutil
 import subprocess
 import time
@@ -27,15 +24,15 @@ from e2e_env import (
     TMP,
 )
 
-logger = logging.getLogger(__name__)
-
 # --- Slack -----------------------------------------------------------------
 # (channel, thread_ts) -> list of {user, text, ts, blocks, is_bot}
 SLACK_MESSAGES: dict[tuple[str, str], list[dict[str, Any]]] = {}
 EPHEMERALS: list[dict[str, Any]] = []
 VIEWS: list[dict[str, Any]] = []
+CODE_CHANNELS: dict[str, dict[str, Any]] = {}
 _slack_seq = [1]
 _slack_epoch = int(time.time())
+_code_channel_seq = [0]
 
 
 def next_slack_ts() -> str:
@@ -136,6 +133,32 @@ def update_slack_message(
     return None
 
 
+def create_code_channel(payload: dict[str, Any]) -> dict[str, Any]:
+    _code_channel_seq[0] += 1
+    channel_id = f"C_CODE_{_code_channel_seq[0]}"
+    channel = {
+        "id": channel_id,
+        "name": str(payload.get("name") or "Open SWE task"),
+        "session_id": str(payload.get("session_id") or ""),
+        "origin_channel_id": str(payload.get("origin_channel_id") or ""),
+        "origin_message_ts": str(payload.get("origin_message_ts") or ""),
+        "status": "active",
+        "context_bar_items": [],
+        "commands": [],
+        "views": [],
+        "archived": False,
+    }
+    CODE_CHANNELS[channel_id] = channel
+    return channel
+
+
+def update_code_channel(channel_id: str, **values: Any) -> dict[str, Any] | None:
+    channel = CODE_CHANNELS.get(channel_id)
+    if channel is not None:
+        channel.update(values)
+    return channel
+
+
 # --- GitHub ----------------------------------------------------------------
 PULLS: list[dict[str, Any]] = []
 REPO_PRIVATE = [False]
@@ -157,68 +180,6 @@ def _git(*args: str, cwd: Path | None = None) -> str:
         check=True,
     )
     return result.stdout
-
-
-async def git_http(
-    owner: str,
-    repo: str,
-    path: str,
-    *,
-    method: str,
-    query: str,
-    headers: dict[str, str],
-    body: bytes,
-) -> tuple[int, dict[str, str], bytes] | None:
-    """A git smart HTTP request for ``owner/repo``'s remote, as GitHub answers clones and
-    pushes; None for a repository the fake GitHub doesn't have.
-
-    A real LangSmith sandbox can't open the remote's path on this machine, so it clones
-    and pushes over HTTP: ``git http-backend`` answers, with pushes allowed.
-    """
-    remote = _REMOTES.get((owner, repo))
-    if remote is None:
-        return None
-    env = {
-        "PATH": os.environ["PATH"],
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_PROJECT_ROOT": str(remote.parent),
-        "GIT_HTTP_EXPORT_ALL": "1",
-        "PATH_INFO": f"/{remote.name}/{path}",
-        "REQUEST_METHOD": method,
-        "QUERY_STRING": query,
-        "CONTENT_TYPE": headers.get("content-type", ""),
-        "CONTENT_LENGTH": str(len(body)),
-        "REMOTE_ADDR": "127.0.0.1",
-        # http-backend lets only an authenticated user push.
-        "REMOTE_USER": "e2e",
-        "GIT_PROTOCOL": headers.get("git-protocol", ""),
-        "HTTP_CONTENT_ENCODING": headers.get("content-encoding", ""),
-    }
-    # In a thread: uvloop's subprocess pipes fail writing a request body to a backend
-    # that already closed its stdin.
-    process = await asyncio.to_thread(
-        lambda: subprocess.run(
-            ["git", "http-backend"], env=env, input=body, capture_output=True, check=False
-        )
-    )
-    out, err = process.stdout, process.stderr
-    if process.returncode != 0 and not out:
-        raise RuntimeError(f"git http-backend failed: {err.decode(errors='replace')}")
-    if err:
-        logger.warning(
-            "git http-backend wrote to stderr", extra={"stderr": err.decode(errors="replace")}
-        )
-    head, _, content = out.partition(b"\r\n\r\n")
-    if not content and b"\r\n\r\n" not in out:
-        head, _, content = out.partition(b"\n\n")
-    status, answer_headers = 200, {}
-    for line in head.decode("latin-1").splitlines():
-        name, _, value = line.partition(":")
-        if name.lower() == "status":
-            status = int(value.strip().split()[0])
-        elif name:
-            answer_headers[name.strip()] = value.strip()
-    return status, answer_headers, content
 
 
 def seed_bare_remotes() -> None:
@@ -256,48 +217,42 @@ def seed_sandbox_repo() -> None:
     _git("clone", str(BARE_REMOTE), str(work / "repo"))
 
 
-_FILE_STATUSES = {"A": "added", "D": "removed", "M": "modified"}
-
-
 def _diff_files(owner: str, repo: str, base: str, head: str) -> list[dict[str, Any]]:
-    """Compute changed files for a PR from the pushed branch in the bare remote.
-
-    The three ``git diff`` runs list the files in the same order, so they zip together.
-    """
+    """Compute changed files for a PR from the pushed branch in the bare remote."""
     remote = _REMOTES.get((owner, repo))
     if remote is None:
         return []
-    diff = ["--git-dir", str(remote), "diff", "--no-renames", base, head]
     try:
-        numstat = _git(*diff, "--numstat").splitlines()
-        if not numstat:
-            return []
-        statuses = _git(*diff, "--name-status").splitlines()
-        patches = _git(*diff).split("\ndiff --git ")
+        out = _git("--git-dir", str(remote), "diff", "--numstat", base, head)
     except subprocess.CalledProcessError:
         return []
     files = []
-    for counts, status, patch in zip(numstat, statuses, patches, strict=True):
-        adds, dels, name = counts.split("\t", 2)
-        files.append(
-            {
-                "filename": name,
-                "status": _FILE_STATUSES.get(status.split("\t", 1)[0], "modified"),
-                "additions": int(adds) if adds.isdigit() else 0,
-                "deletions": int(dels) if dels.isdigit() else 0,
-                "patch": _hunks(patch),
-            }
-        )
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            adds, dels, name = parts
+            files.append(
+                {
+                    "filename": name,
+                    "additions": int(adds) if adds.isdigit() else 0,
+                    "deletions": int(dels) if dels.isdigit() else 0,
+                    "patch": _file_patch(remote, base, head, name),
+                }
+            )
     return files
 
 
-def _hunks(file_diff: str) -> str | None:
+def _file_patch(remote: Path, base: str, head: str, filename: str) -> str | None:
     """One file's unified diff, hunks only, as GitHub's ``patch`` field carries it.
 
     ``None`` for a blob git produced no textual hunks for (a binary file), which
     is how the real API reports one — and what callers key "no readable diff" on.
     """
-    lines = file_diff.splitlines()
+    try:
+        out = _git("--git-dir", str(remote), "diff", base, head, "--", filename)
+    except subprocess.CalledProcessError:
+        return None
+    lines = out.splitlines()
     start = next((index for index, line in enumerate(lines) if line.startswith("@@")), None)
     return "\n".join(lines[start:]) if start is not None else None
 
@@ -399,26 +354,6 @@ def file_at_ref(owner: str, repo: str, path: str, ref: str) -> str | None:
         return None
 
 
-def files_in_dir(owner: str, repo: str, path: str, ref: str) -> dict[str, str] | None:
-    """The text of each file directly in ``path`` at ``ref``, or ``None`` when it is absent."""
-    remote = _REMOTES.get((owner, repo))
-    if remote is None:
-        return None
-    revision = resolve_ref(owner, repo, BASE_BRANCH if ref == "HEAD" else ref)
-    try:
-        listing = _git("--git-dir", str(remote), "ls-tree", f"{revision}:{path}")
-    except subprocess.CalledProcessError:
-        return None
-    files: dict[str, str] = {}
-    for line in listing.splitlines():
-        meta, _, name = line.partition("\t")
-        if meta.split()[1] == "blob":
-            files[f"{path}/{name}"] = _git(
-                "--git-dir", str(remote), "show", f"{revision}:{path}/{name}"
-            )
-    return files
-
-
 def merge_base(owner: str, repo: str, base: str, head: str) -> str | None:
     remote = _REMOTES.get((owner, repo))
     if remote is None:
@@ -517,7 +452,7 @@ def create_pull(
         "review_comments": [],
         "standalone_comment_posts": [],
         "issue_comments": [],
-        "review_decision": None,
+        "review_decision": "REVIEW_REQUIRED",
         "requested_reviewers": [],
         "author": author,
         "merge_method": None,
@@ -642,39 +577,6 @@ def check_graphql(check: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def commit_ci_graphql(pull: dict[str, Any]) -> dict[str, Any]:
-    """The pull's head as ``COMMIT_CI_FRAGMENT`` reads it: one check suite per check run."""
-    suites = []
-    for index, check in enumerate(pull["check_runs"], start=1):
-        app = check.get("app") if isinstance(check.get("app"), dict) else {}
-        conclusion = check.get("conclusion")
-        suites.append(
-            {
-                "databaseId": index,
-                "app": {"databaseId": app.get("id"), "slug": app.get("slug")},
-                "workflowRun": None,
-                "checkRuns": {
-                    "pageInfo": {"hasNextPage": False},
-                    "nodes": [
-                        {
-                            "databaseId": check.get("id", index),
-                            "name": check.get("name", ""),
-                            "status": str(check.get("status", "completed")).upper(),
-                            "conclusion": str(conclusion).upper() if conclusion else None,
-                            "detailsUrl": check.get("details_url"),
-                            "url": check.get("html_url"),
-                        }
-                    ],
-                },
-            }
-        )
-    return {
-        "oid": pull["head_sha"],
-        "status": {"contexts": [status_graphql(status) for status in pull["statuses"]]},
-        "checkSuites": {"pageInfo": {"hasNextPage": False}, "nodes": suites},
-    }
-
-
 def status_graphql(status: dict[str, Any]) -> dict[str, Any]:
     return {
         "__typename": "StatusContext",
@@ -757,13 +659,10 @@ def repo_private() -> bool:
 
 
 # --- LangSmith snapshots ---------------------------------------------------
-# Captures the global image lifecycle asked for: {"snapshot_id", "name", "sandbox_id"}.
-# The E2E's sandboxes are stand-ins (sandbox_service.py), so there is no real snapshot service —
+# Captures the workspace tools asked for: {"snapshot_id", "name", "sandbox_id"}.
+# The E2E sandbox is the local provider, so there is no real snapshot service —
 # this store stands in for it and is what the specs assert on.
 SNAPSHOTS: list[dict[str, Any]] = []
-# Each time the backend planned a run: the thread, and the call it planned it for
-# (``start`` when it started the run).
-PLANS: list[dict[str, str]] = []
 DELETED_SNAPSHOTS: list[str] = []
 _snapshot_seq = [0]
 
@@ -1024,7 +923,6 @@ def review_threads_graphql(pull: dict[str, Any], viewer: str) -> list[dict[str, 
     """``reviewThreads`` with the comment ids and review links the pending-review read selects."""
     return [
         {
-            "id": f"PRRT_node_{comment['id']}",
             "path": comment["path"],
             "line": comment["line"],
             "startLine": comment["start_line"],
@@ -1108,11 +1006,11 @@ def reset() -> None:
     SLACK_MESSAGES.clear()
     EPHEMERALS.clear()
     VIEWS.clear()
+    CODE_CHANNELS.clear()
     PULLS.clear()
     REPO_MERGE_METHODS.clear()
     SNAPSHOTS.clear()
     DELETED_SNAPSHOTS.clear()
-    PLANS.clear()
     COLLABORATOR_PERMISSIONS.clear()
     REPO_PRIVATE[0] = False
     _pr_seq[0] = 0

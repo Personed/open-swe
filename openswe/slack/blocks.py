@@ -14,7 +14,7 @@ values around instead of raw dictionaries.
 """
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
 SECTION_TEXT_MAX_CHARS = 3000
@@ -45,15 +45,6 @@ type TextObject = PlainText | Mrkdwn
 class SectionBlock(TypedDict):
     type: Literal["section"]
     text: TextObject
-    expand: NotRequired[bool]
-
-
-class ContainerBlock(TypedDict):
-    type: Literal["container"]
-    title: PlainText
-    is_collapsible: bool
-    default_collapsed: bool
-    child_blocks: list[SectionBlock]
 
 
 class MarkdownBlock(TypedDict):
@@ -64,23 +55,6 @@ class MarkdownBlock(TypedDict):
 class ContextBlock(TypedDict):
     type: Literal["context"]
     elements: list[TextObject]
-
-
-class FeedbackButton(TypedDict):
-    text: PlainText
-    value: str
-
-
-class FeedbackButtons(TypedDict):
-    type: Literal["feedback_buttons"]
-    action_id: str
-    positive_button: FeedbackButton
-    negative_button: FeedbackButton
-
-
-class ContextActionsBlock(TypedDict):
-    type: Literal["context_actions"]
-    elements: list[FeedbackButtons]
 
 
 class DividerBlock(TypedDict):
@@ -160,6 +134,24 @@ class ActionsBlock(TypedDict):
     block_id: NotRequired[str]
 
 
+class FeedbackButton(TypedDict):
+    text: PlainText
+    value: str
+    accessibility_label: str
+
+
+class FeedbackButtons(TypedDict):
+    type: Literal["feedback_buttons"]
+    action_id: str
+    positive_button: FeedbackButton
+    negative_button: FeedbackButton
+
+
+class ContextActionsBlock(TypedDict):
+    type: Literal["context_actions"]
+    elements: list[FeedbackButtons]
+
+
 class PlainTextInput(TypedDict):
     type: Literal["plain_text_input"]
     action_id: str
@@ -178,14 +170,13 @@ class InputBlock(TypedDict):
 
 type Block = (
     SectionBlock
-    | ContainerBlock
     | MarkdownBlock
     | ContextBlock
-    | ContextActionsBlock
     | DividerBlock
     | ImageBlock
     | RichTextBlock
     | ActionsBlock
+    | ContextActionsBlock
     | InputBlock
 )
 
@@ -330,6 +321,34 @@ def conversation_input(
     }
 
 
+def text_input(
+    *,
+    block_id: str,
+    label: str,
+    action_id: str,
+    multiline: bool = False,
+    max_length: int | None = None,
+    placeholder: str | None = None,
+    optional: bool = False,
+) -> InputBlock:
+    element: PlainTextInput = {"type": "plain_text_input", "action_id": action_id}
+    if multiline:
+        element["multiline"] = True
+    if max_length is not None:
+        element["max_length"] = max_length
+    if placeholder is not None:
+        element["placeholder"] = plain_text(placeholder)
+    block: InputBlock = {
+        "type": "input",
+        "block_id": block_id,
+        "label": plain_text(label),
+        "element": element,
+    }
+    if optional:
+        block["optional"] = True
+    return block
+
+
 def modal(
     *,
     callback_id: str,
@@ -378,43 +397,25 @@ def block_payload(blocks: Sequence[Block]) -> list[dict[str, Any]]:
     return [cast(dict[str, Any], block) for block in blocks]
 
 
-def option_actions(
-    options: list[str] | None,
-    *,
-    user_id: str | None = None,
-    responses: Mapping[str, str] | None = None,
-) -> list[dict[str, Any]]:
-    """Build up to five buttons whose click responses can differ from their labels."""
-    labels = [option.strip() for option in options or [] if option.strip()][:5]
-    responses = responses or {}
-    if any(
-        labels.count(label) != 1 or not response.strip() for label, response in responses.items()
-    ):
-        raise ValueError(
-            "Each option response needs a unique displayed label and a non-empty value"
-        )
-    elements: list[dict[str, object]] = []
-    for index, label in enumerate(labels):
-        text = label[:75]
-        value = json.dumps(
-            {
-                "type": "open_swe_option",
-                "response": responses.get(label, label).strip(),
-                **({"label": text} if label in responses else {}),
-                **({"user_id": user_id} if user_id is not None else {}),
-            }
-        )
-        if len(value) > 2000:
-            raise ValueError("Slack option values must fit in 2000 characters")
-        elements.append(
-            {
-                "type": "button",
-                "text": {"type": "plain_text", "text": text, "emoji": True},
-                "value": value,
-                "action_id": f"open_swe_option_select_{index}",
-            }
-        )
-    return [{"type": "actions", "elements": elements}] if elements else []
+def option_actions(options: list[str] | None) -> list[dict[str, Any]]:
+    """Up to five option buttons; a click arrives as a message carrying the option's text."""
+    clean_options = [option.strip() for option in options or [] if option.strip()]
+    if not clean_options:
+        return []
+    return [
+        {
+            "type": "actions",
+            "elements": [
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": option[:75], "emoji": True},
+                    "value": json.dumps({"type": "open_swe_option", "response": option}),
+                    "action_id": f"open_swe_option_select_{index}",
+                }
+                for index, option in enumerate(clean_options[:5])
+            ],
+        }
+    ]
 
 
 def view_payload(view: ModalView) -> dict[str, Any]:

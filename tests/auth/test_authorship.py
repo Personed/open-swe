@@ -13,19 +13,11 @@ from openswe.utils.authorship import (
     resolve_triggering_user_identity,
 )
 
-pytestmark = pytest.mark.usefixtures("registry_db")
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source_slack_id", ["", "U_CURRENT"])
-@pytest.mark.parametrize(
-    ("run_login", "canonical_found"), [("mason", True), ("", True), ("mason", False)]
-)
-async def test_participant_context_resolves_canonical_identity(
-    monkeypatch: pytest.MonkeyPatch,
-    source_slack_id: str,
-    run_login: str,
-    canonical_found: bool,
+async def test_participant_context_includes_slack_identity(
+    monkeypatch: pytest.MonkeyPatch, source_slack_id: str
 ) -> None:
     from unittest.mock import AsyncMock
 
@@ -35,14 +27,9 @@ async def test_participant_context_resolves_canonical_identity(
 
     user = User(
         display_name="Mason",
-        identities=[
-            UserIdentity(provider="slack", external_id="U_LINKED"),
-            UserIdentity(provider="github", external_id="123", login="mason"),
-        ],
-        preferences={"progress_updates": "detailed"},
+        identities=[UserIdentity(provider="slack", external_id="U_LINKED")],
     )
-    monkeypatch.setattr(User, "get", AsyncMock(return_value=user if canonical_found else None))
-    monkeypatch.setattr(User, "for_login", AsyncMock(return_value=user))
+    monkeypatch.setattr("openswe.server._user_for_login", AsyncMock(return_value=user))
     monkeypatch.setattr("openswe.server.load_profile", AsyncMock(return_value={}))
     monkeypatch.setattr("openswe.server.participant_is_admin", AsyncMock(return_value=False))
     monkeypatch.setattr(
@@ -53,46 +40,13 @@ async def test_participant_context_resolves_canonical_identity(
             display_name="Mason",
             commit_name="Mason",
             commit_email="mason@example.com",
-            github_login=run_login,
+            github_login="mason",
         ),
         {},
-        person_id=f"user:{user.id}",
         slack_user_id=source_slack_id,
     )
     content = person_introduction(participant.as_person())["content"]
-    assert "open_swe_account: linked" in content
-    assert "github_login: mason" in content
-    assert "commit_email: mason@users.noreply.github.com" in content
     assert f"slack_user_id: {source_slack_id or 'U_LINKED'}" in content
-    assert "progress_updates: detailed" in content
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("stored_name", "shown_name"), [("Mason", "Mason"), ("", None)])
-async def test_sender_without_github_is_named_by_their_user(
-    monkeypatch: pytest.MonkeyPatch, stored_name: str, shown_name: str | None
-) -> None:
-    from unittest.mock import AsyncMock
-
-    from openswe.server import _thread_participant
-
-    user = User(display_name=stored_name, identities=[])
-    monkeypatch.setattr(User, "get", AsyncMock(return_value=user))
-    monkeypatch.setattr(
-        "openswe.server._resolve_user_custom_instructions", AsyncMock(return_value="")
-    )
-    load_profile = AsyncMock(return_value={"draft_prs": False})
-    monkeypatch.setattr("openswe.server.load_profile", load_profile)
-    participant = await _thread_participant(
-        authorship.CollaboratorIdentity.of_sender(f"user:{user.id}"),
-        {},
-        person_id=f"user:{user.id}",
-    )
-    person = participant.as_person()
-    assert person.get("display_name") == shown_name
-    assert "github_login" not in person
-    assert "commit_name" not in person
-    assert person["new_prs"] == "ready for review"
 
 
 async def test_participant_identity_ignores_users_table_email(
@@ -202,38 +156,3 @@ async def test_config_identity_without_trusted_slack_name_stays_blank(
     assert identity.analytics_display_name == ""
     assert identity.display_name_source is None
     assert identity.commit_name == "Linear Mason"
-
-
-async def test_installation_token_identity_skips_the_user_endpoint(
-    github_client: _FakeAsyncClient, installation_token: None
-) -> None:
-    github_client._responses.append(
-        _FakeResponse(200, {"id": 42, "login": "mason-gh", "name": "Mason"})
-    )
-    config = {"configurable": {"source": "slack", "github_login": "mason-gh"}}
-
-    identity = await resolve_triggering_user_identity(config, "ghs_workspacebot")
-
-    assert identity is not None
-    assert identity.github_login == "mason-gh"
-    assert [url for url, _ in github_client.requests] == ["https://api.github.com/users/mason-gh"]
-
-
-async def test_user_token_identity_is_shared_until_it_expires_but_failures_are_not(
-    github_client: _FakeAsyncClient,
-) -> None:
-    github_client._responses.extend(
-        [
-            _FakeResponse(401, {"message": "Bad credentials"}),
-            _FakeResponse(200, {"id": 7, "login": "mason-gh", "name": "Mason"}),
-        ]
-    )
-    no_login: dict[str, Any] = {"configurable": {}}
-
-    assert await resolve_triggering_user_identity(no_login, "gho_user") is None
-    first = await resolve_triggering_user_identity(no_login, "gho_user")
-    second = await resolve_triggering_user_identity(no_login, "gho_user")
-
-    assert first is not None and first.github_login == "mason-gh"
-    assert second == first
-    assert [url for url, _ in github_client.requests] == ["https://api.github.com/user"] * 2

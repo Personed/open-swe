@@ -1,18 +1,16 @@
 """PostgreSQL regressions for pull requests and their thread/review links."""
 
-import asyncio
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid7
 
+import httpx2
 import pytest
-from sqlalchemy import text
 
-from openswe.database import postgres
-from openswe.github import pull_request_dashboard_routes, pull_requests
+from openswe.github import pull_request_dashboard_routes, pull_requests, routes
 from openswe.github.pull_requests import PullRequest, PullRequestEvent
 from openswe.github.repositories import Repository
 from openswe.webhooks import common
-from tests.github_channel import deliver_github_event
+from scripts import sync_pull_request_descriptions
+from tests.conftest import post_signed_github_webhook
 
 pytestmark = pytest.mark.usefixtures("registry_db")
 
@@ -60,13 +58,19 @@ async def test_linking_never_overwrites_what_save_wrote() -> None:
     )
 
 
-async def test_save_from_a_later_event_updates_github_fields() -> None:
-    await PullRequest(owner="lc", repo="repo", number=7, title="Add widget").save()
+async def test_save_from_a_later_event_updates_github_fields_but_keeps_resolves_thread() -> None:
+    await PullRequest(
+        owner="lc", repo="repo", number=7, title="Add widget", resolves_thread=True
+    ).save()
     saved = await PullRequest(
         owner="lc", repo="repo", number=7, state="merged", title="Add widget (final)"
     ).save()
 
-    assert (saved.state, saved.title) == ("merged", "Add widget (final)")
+    assert (saved.state, saved.title, saved.resolves_thread) == (
+        "merged",
+        "Add widget (final)",
+        True,
+    )
     assert saved.created_at is not None and saved.updated_at is not None
 
 
@@ -148,77 +152,6 @@ async def test_entity_rows_get_synthetic_uuid7_ids_that_survive_resaves() -> Non
     assert repository is not None
     assert {repository.id.version, saved.id.version, saved.reviews[0].id.version} == {7}
     assert resaved.id == saved.id
-    assert [review.id for review in resaved.reviews] == [saved.reviews[0].id]
-
-
-async def test_ensure_reads_an_existing_pull_request_while_a_writer_holds_the_row() -> None:
-    created = await _pr().ensure()
-    linked = await _pr().link_thread("opener")
-    async with postgres.session() as writer:
-        await writer.execute(
-            text("SELECT id FROM pull_request WHERE id = :id FOR UPDATE"), {"id": created.id}
-        )
-        async with asyncio.timeout(2):
-            existing = await _pr().ensure()
-
-    assert existing.id == created.id
-    assert existing.updated_at == linked.updated_at
-    assert existing.thread_ids == ["opener"]
-
-
-async def test_blocked_pr_write_releases_repository_for_other_writers() -> None:
-    created = await _pr().save(repository_private=False)
-    async with asyncio.TaskGroup() as tasks, postgres.session() as blocker:
-        await blocker.execute(
-            text("SELECT id FROM pull_request WHERE id = :id FOR UPDATE"), {"id": created.id}
-        )
-        saving = tasks.create_task(_pr().save(repository_private=True))
-        async with asyncio.timeout(2):
-            while not await blocker.scalar(
-                text(
-                    "SELECT EXISTS (SELECT FROM pg_locks "
-                    "WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
-                )
-            ):
-                await asyncio.sleep(0.01)
-            repository = await Repository.get("lc/repo")
-            assert repository is not None and repository.private is True
-            await PullRequest(owner="lc", repo="repo", number=8).save(repository_private=False)
-            assert not saving.done()
-    assert saving.result().id == created.id
-
-
-async def test_review_queue_recency_tracks_approval_changes_and_new_requesters() -> None:
-    first = await _pr().link_review(reviewer_thread_id="first")
-    second = await PullRequest(owner="lc", repo="repo", number=8).link_review(
-        reviewer_thread_id="second"
-    )
-    user_id = uuid7()
-
-    async def most_recent() -> PullRequest:
-        (row,) = await PullRequest.review_candidates(["lc/repo"], user_id, limit=1)
-        return row
-
-    assert (await most_recent()).id == second.id
-    await PullRequest.record_auto_approval("lc", "repo", 7, "head")
-    assert (await most_recent()).id == first.id
-
-    async def record_check(note_id: int | None) -> None:
-        await PullRequest.record_approval_check(
-            "lc", "repo", 8, head_sha="head", verdict="success", note_id=note_id
-        )
-
-    await record_check(None)
-    await PullRequest.record_auto_approval("lc", "repo", 7, "head")
-    assert (await most_recent()).id == second.id
-
-    await first.add_requesters({"ada": None})
-    await record_check(None)
-    assert (await most_recent()).id == first.id
-
-    await record_check(42)
-    await first.add_requesters({"Ada": None})
-    assert (await most_recent()).id == second.id
 
 
 async def test_relinking_a_review_updates_the_row_with_the_same_github_id() -> None:
@@ -305,23 +238,14 @@ async def test_search_matches_ranked_titles_and_bodies_and_filters_before_pagina
         "widget", limit=1, offset=1, session={"sub": "ada"}
     )
     assert [row.number for row in next_page.pull_requests] == [3]
+    assert next_page.pull_requests[0].body == "Renders widgets"
     assert not next_page.has_more
-    await PullRequest(owner="lc", repo="repo", number=4, title="Widgtes").save()
-    assert [
-        row.number for row in await PullRequest.search("widget", repositories=["lc/repo"], offset=2)
-    ] == []
-    assert [
-        row.number for row in await PullRequest.search("widgtes", repositories=["lc/repo"])
-    ] == [4]
 
     body_match.body = ""
     await body_match.save()
     assert [row.number for row in await PullRequest.search("widget", repositories=["LC/REPO"])] == [
         2
     ]
-    assert [
-        row.number for row in await PullRequest.search("widgtes", repositories=["lc/repo"])
-    ] == [4]
     assert await PullRequest.search("widget", repositories=[]) == []
     assert await PullRequest.search("   ", repositories=["lc/repo"]) == []
 
@@ -332,7 +256,9 @@ async def test_webhooks_sync_descriptions_without_auto_review(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await PullRequest(owner="lc", repo="repo", number=7, body="Old description").save()
+    monkeypatch.setattr(common, "GITHUB_WEBHOOK_SECRET", "description-sync-secret")
     monkeypatch.setattr(common, "get_client", lambda **kwargs: _client_returning())
+    monkeypatch.setattr(routes, "repo_is_routable", AsyncMock(return_value=True))
     monkeypatch.setattr(common, "is_repo_auto_review_enabled", AsyncMock(return_value=False))
     monkeypatch.setattr(common, "update_agent_pr_usage_from_webhook", AsyncMock())
     payload = {
@@ -340,8 +266,10 @@ async def test_webhooks_sync_descriptions_without_auto_review(
         "repository": {"owner": {"login": "lc"}, "name": "repo", "full_name": "lc/repo"},
         "pull_request": {"number": 7, "title": "Retitled widgets", "body": "New description"},
     }
-    delivered = await deliver_github_event(monkeypatch, "pull_request", payload)
-    assert "track_pull_request_state" in delivered.work
+    response = await post_signed_github_webhook(
+        "pull_request", payload, secret="description-sync-secret"
+    )
+    assert response.status_code == 200
     saved = await PullRequest.get("lc", "repo", 7)
     assert saved is not None and (saved.title, saved.body) == (
         "Retitled widgets",
@@ -353,3 +281,43 @@ async def test_webhooks_sync_descriptions_without_auto_review(
     cleared = event.to_pull_request()
     assert cleared is not None
     assert (await cleared.save()).body == ""
+
+
+async def test_description_backfill_preserves_lifecycle_and_concurrent_edits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await PullRequest(owner="lc", repo="repo", number=7, state="merged").save()
+    await PullRequest(owner="lc", repo="repo", number=8).save()
+    monkeypatch.setattr(
+        sync_pull_request_descriptions,
+        "get_github_app_installation_id_for_repo",
+        AsyncMock(return_value=123),
+    )
+    monkeypatch.setattr(
+        sync_pull_request_descriptions,
+        "get_github_app_installation_token",
+        AsyncMock(return_value="token"),
+    )
+    monkeypatch.setattr(sync_pull_request_descriptions.postgres, "close", AsyncMock())
+
+    async def github_response(client: object, method: str, url: str) -> httpx2.Response:
+        number = int(url.rsplit("/", 1)[-1])
+        if number == 8:
+            await PullRequest(owner="lc", repo="repo", number=8, body="Webhook edit").save()
+        return httpx2.Response(
+            200,
+            json={"number": number, "title": "Searchable widgets", "body": "Render widgets"},
+            request=httpx2.Request(method, url),
+        )
+
+    monkeypatch.setattr(sync_pull_request_descriptions, "github_request", github_response)
+    assert await sync_pull_request_descriptions.sync() == 0
+    saved = await PullRequest.get("lc", "repo", 7)
+    assert saved is not None
+    assert (saved.title, saved.body, saved.state) == (
+        "Searchable widgets",
+        "Render widgets",
+        "merged",
+    )
+    newer = await PullRequest.get("lc", "repo", 8)
+    assert newer is not None and newer.body == "Webhook edit"

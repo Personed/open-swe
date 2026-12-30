@@ -14,15 +14,12 @@ from openswe.dashboard.profiles import (
     get_valid_access_token,
 )
 
-pytestmark = pytest.mark.usefixtures("registry_db")
-
 
 def test_expires_at_from_github_response() -> None:
     data = {"expires_in": 3600}
     expires = expires_at_from_github_response(data, field="expires_in")
     assert expires is not None
     exp = datetime.fromisoformat(expires)
-    assert exp.tzinfo is not None
     assert exp > datetime.now(UTC)
 
 

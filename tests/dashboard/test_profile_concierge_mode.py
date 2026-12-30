@@ -1,20 +1,11 @@
-"""PostgreSQL regressions for the dashboard profile endpoints."""
-
-from contextlib import AsyncExitStack
+"""PostgreSQL regressions for concierge mode on the dashboard profile endpoint."""
 
 import pytest
+from fastapi import HTTPException
 
-from openswe.dashboard.deps import DashboardRead
-from openswe.dashboard.principal import AuthorizedClaims, DashboardPrincipal
-from openswe.dashboard.profiles import (
-    ProfileUpdate,
-    get_my_profile,
-    patch_my_agent_preferences,
-    put_my_profile,
-)
-from openswe.database import postgres
+from openswe.dashboard.profiles import ProfileUpdate, get_my_profile, put_my_profile
 from openswe.users import User, UserPreferences
-from openswe.users.preferences import AgentPreferencesPatch
+from openswe.users.records import UnknownUser
 
 pytestmark = pytest.mark.usefixtures("registry_db")
 
@@ -27,54 +18,37 @@ def _authorized(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ALLOWED_GITHUB_ORGS", "")
 
 
-@pytest.fixture
-async def reader():
-    person = await User.sign_in("github", "1", login="ada")
-    async with AsyncExitStack() as scope:
-        db = await scope.enter_async_context(postgres.session())
-        yield DashboardRead(
-            DashboardPrincipal.from_session(_SESSION),
-            person,
-            AuthorizedClaims(_SESSION, person),
-            "ada@example.com",
-            db,
-            scope,
-        )
+def _update(concierge_mode: bool | None) -> ProfileUpdate:
+    return ProfileUpdate(
+        default_model="openai:gpt-6.1-sol", reasoning_effort="high", concierge_mode=concierge_mode
+    )
 
 
-async def test_turning_concierge_mode_on(reader: DashboardRead) -> None:
-    assert (await get_my_profile(reader))["concierge_mode"] is False
-    saved = await put_my_profile(ProfileUpdate(concierge_mode=True), reader)
+async def test_saving_a_profile_needs_a_users_row() -> None:
+    with pytest.raises(UnknownUser):
+        await put_my_profile(_update(False), _SESSION)
+
+
+async def test_turning_concierge_mode_on_needs_a_users_row() -> None:
+    with pytest.raises(HTTPException) as exc:
+        await put_my_profile(_update(True), _SESSION)
+    assert exc.value.status_code == 409
+
+    await User.sign_in("github", "1", login="ada")
+    saved = await put_my_profile(_update(True), _SESSION)
+
     assert saved["concierge_mode"] is True
-    await reader.close()
     assert await User.preferences_for_login("ada") == UserPreferences(concierge_mode=True)
 
 
-async def test_saving_agent_preferences_keeps_newer_profile_settings(
-    reader: DashboardRead,
-) -> None:
-    await put_my_profile(ProfileUpdate(default_repo="org/new"), reader)
-    saved = await patch_my_agent_preferences(
-        AgentPreferencesPatch(progress_updates="detailed"), reader
-    )
-    assert saved == {
-        "thread_title_instructions": "",
-        "default_thread_model": "",
-        "default_thread_effort": "",
-        "progress_updates": "detailed",
-        "personal_listening_channel_id": "",
-    }
-    assert (await get_my_profile(reader))["default_repo"] == "org/new"
-    await reader.close()
-    assert (await User.preferences_for_login("ada")).progress_updates == "detailed"
-
-
-async def test_only_explicit_null_clears_saved_effort(reader: DashboardRead) -> None:
-    await patch_my_agent_preferences(AgentPreferencesPatch(default_thread_effort="medium"), reader)
-    saved = await patch_my_agent_preferences(
-        AgentPreferencesPatch(progress_updates="quiet"), reader
-    )
-    assert saved["default_thread_effort"] == "medium"
-    await patch_my_agent_preferences(AgentPreferencesPatch(default_thread_effort=None), reader)
-    await reader.close()
-    assert (await User.preferences_for_login("ada")).default_thread_effort == ""
+async def test_task_coordination_opt_in_survives_unrelated_profile_saves() -> None:
+    await User.sign_in("github", "1", login="ada")
+    assert (await get_my_profile(_SESSION))["experimental_task_coordination"] is False
+    enabled = _update(None).model_copy(update={"experimental_task_coordination": True})
+    assert (await put_my_profile(enabled, _SESSION))["experimental_task_coordination"] is True
+    assert (await put_my_profile(_update(True), _SESSION))["experimental_task_coordination"] is True
+    assert not (await User.preferences_for_login("someone-else")).experimental_task_coordination
+    disabled = _update(None).model_copy(update={"experimental_task_coordination": False})
+    saved = await put_my_profile(disabled, _SESSION)
+    assert saved["experimental_task_coordination"] is False
+    assert saved["concierge_mode"] is True

@@ -19,16 +19,14 @@ import html
 import logging
 import re
 from collections.abc import Mapping
-from datetime import UTC, datetime
 from typing import Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field
-from runtime_api.provenance import Provenance
-from sqlalchemy import text
+from pydantic import BaseModel, ConfigDict
 
-from openswe.database import postgres
 from openswe.github.pull_requests import PullRequest
-from openswe.input_messages import input_message_text
+from openswe.input_messages import input_message_text, message_sender_id
+from openswe.review_guide.buttons import LABELS as BUTTON_LABELS
+from openswe.review_guide.sessions import ReviewGuideSession
 from openswe.utils.thread_ops import langgraph_client
 
 logger = logging.getLogger(__name__)
@@ -48,17 +46,6 @@ class _StateMessage(BaseModel):
     # Absent on a message written straight into state rather than through a run.
     id: str | None = None
     content: str | list[dict[str, Any]] = ""
-    additional_kwargs: dict[str, Any] = {}
-    response_metadata: dict[str, Any] = {}
-
-    @property
-    def sent_at(self) -> datetime | None:
-        """When it was sent, as the runtime stamped it."""
-        stamped = self.response_metadata.get("created_at")
-        try:
-            return datetime.fromisoformat(stamped) if isinstance(stamped, str) else None
-        except ValueError:
-            return None
 
 
 class HumanTurn(BaseModel):
@@ -68,8 +55,6 @@ class HumanTurn(BaseModel):
     message_id: str
     author: str
     text: str
-    # When it was sent, for ordering follow-ups across threads; not part of what is shown.
-    sent_at: datetime | None = Field(default=None, exclude=True)
 
 
 class SteeringHistory(BaseModel):
@@ -91,35 +76,16 @@ class SteeringHistory(BaseModel):
         turns = [turn for thread_id in thread_ids for turn in await cls._human_turns(thread_id)]
         if not turns:
             return None
-        async with postgres.session() as session:
-            guide_threads = list(
-                await session.scalars(
-                    text(
-                        "SELECT thread_id FROM review_guide_session "
-                        "WHERE pull_request_id = :pull_request_id AND mode = 'author' "
-                        "ORDER BY created_at"
-                    ),
-                    {"pull_request_id": pull_request.id},
-                )
-            )
+        # The author's feedback while being walked through what the agent did steers the PR
+        # too. A guide forked from the builder repeats the builder's turns under the same ids.
         seen = {turn.message_id for turn in turns if turn.message_id}
-        for thread_id in guide_threads:
+        for thread_id in await ReviewGuideSession.author_threads(pull_request.id):
             for turn in await cls._human_turns(thread_id):
-                if turn.text in {
-                    "Next",
-                    "Looks good",
-                    "Approve on GitHub",
-                    "Mark ready for review",
-                    "Continue",
-                } or (turn.message_id and turn.message_id in seen):
+                if turn.text in BUTTON_LABELS or (turn.message_id and turn.message_id in seen):
                     continue
-                if turn.message_id:
-                    seen.add(turn.message_id)
+                seen.add(turn.message_id)
                 turns.append(turn)
-        follow_ups = sorted(
-            turns[1:],
-            key=lambda turn: turn.sent_at or datetime.min.replace(tzinfo=UTC),
-        )
+        follow_ups = turns[1:]
         return cls(
             request=turns[0],
             follow_ups=follow_ups[-MAX_FOLLOW_UPS:],
@@ -156,10 +122,9 @@ class SteeringHistory(BaseModel):
             message = _StateMessage.model_validate(entry)
             if message.type != "human":
                 continue
-            provenance = Provenance.of(message.model_dump())
-            if provenance is None or not provenance.human:
+            sender = message_sender_id(message.content, kind="human")
+            if sender is None:
                 continue
-            sender = provenance.sender
             body = (input_message_text(message.content) or "").strip()
             if not body:
                 continue
@@ -169,21 +134,21 @@ class SteeringHistory(BaseModel):
                     message_id=message.id or "",
                     author=sender.split(":", 1)[-1] or "unknown",
                     text=body[:MAX_MESSAGE_CHARS],
-                    sent_at=message.sent_at,
                 )
             )
         return turns
 
     def messages_block(self) -> str:
-        """Every human message as a ``<message author="...">`` entry, oldest first."""
+        """Every human message as a ``<message author="..." turn="...">`` entry, oldest first."""
         entries = [
-            f'<message author="{html.escape(turn.author)}">\n'
+            f'<message author="{html.escape(turn.author)}" '
+            f'turn="{"opening request" if turn is self.request else "follow-up"}">\n'
             f"{_CLOSING_MESSAGE_TAG_RE.sub(lambda m: f'</{m.group(1)}_>', turn.text)}\n"
             "</message>"
             for turn in self.turns
         ]
         if self.omitted_follow_ups:
             entries.insert(
-                1, f"<omitted>{self.omitted_follow_ups} earlier messages are not shown.</omitted>"
+                1, f"<omitted>{self.omitted_follow_ups} earlier follow-ups are not shown.</omitted>"
             )
         return "\n".join(entries)

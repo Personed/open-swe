@@ -12,10 +12,8 @@ from deepagents.backends.protocol import ExecuteResponse
 from langsmith.sandbox import (
     CommandTimeoutError,
     SandboxConnectionError,
-    SandboxOperationError,
     SandboxRetryableConnectionError,
 )
-from runtime_api.sandbox_setup import GitIdentity
 
 from openswe.sandboxes.providers.langsmith import TimeoutLangSmithSandbox
 
@@ -50,18 +48,10 @@ class _FakeSandbox:
     def __init__(self, handle: _FakeHandle, *, run_raises: Exception | None = None):
         self._handle = handle
         self._run_raises = run_raises
-        self.stalled_starts = 0
         self.run_calls: list[dict[str, Any]] = []
 
-    async def run(
-        self, command: str, *, timeout: int, wait: bool, command_id: str | None = None
-    ) -> _FakeHandle:
-        self.run_calls.append(
-            {"command": command, "timeout": timeout, "wait": wait, "command_id": command_id}
-        )
-        if self.stalled_starts:
-            self.stalled_starts -= 1
-            await asyncio.sleep(60)
+    async def run(self, command: str, *, timeout: int, wait: bool) -> _FakeHandle:
+        self.run_calls.append({"command": command, "timeout": timeout, "wait": wait})
         if self._run_raises is not None:
             raise self._run_raises
         return self._handle
@@ -83,12 +73,9 @@ def _no_grace(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SANDBOX_EXECUTE_CLIENT_GRACE_SECONDS", "0")
 
 
-@pytest.mark.parametrize("reset", [False, True])
-async def test_aexecute_kills_on_client_timeout(reset: bool) -> None:
+async def test_aexecute_kills_on_client_timeout() -> None:
     handle = _FakeHandle(sleep=5.0)
     sb = _backend(handle)
-    if reset:
-        sb.reset_git_identity(GitIdentity())
     start = time.monotonic()
     resp = await sb.aexecute("sleep 999", timeout=1)
     assert time.monotonic() - start < 3.0
@@ -97,11 +84,6 @@ async def test_aexecute_kills_on_client_timeout(reset: bool) -> None:
     assert handle.killed_while_streaming
     sandbox = cast(_FakeSandbox, sb._async_sandbox)
     assert sandbox.run_calls[0]["wait"] is False
-    assert sb._git_identity_pending is None
-    handle._sleep = 0
-    handle._result = SimpleNamespace(stdout="next command", stderr="", exit_code=0)
-    assert (await sb.aexecute("echo next command", timeout=1)).output == "next command"
-    assert sandbox.run_calls[-1]["command"] == "echo next command"
 
 
 async def test_cancelling_aexecute_kills_the_running_command() -> None:
@@ -124,17 +106,13 @@ async def test_aexecute_success_combines_streams() -> None:
     assert not handle.killed
 
 
-@pytest.mark.parametrize("reset", [False, True])
-async def test_aexecute_server_timeout_not_killed(reset: bool) -> None:
+async def test_aexecute_server_timeout_not_killed() -> None:
     handle = _FakeHandle(raises=CommandTimeoutError("server enforced"))
     sb = _backend(handle)
-    if reset:
-        sb.reset_git_identity(GitIdentity())
     resp = await sb.aexecute("make hang", timeout=2)
     assert resp.exit_code == 124
     assert "on the sandbox" in resp.output
     assert not handle.killed
-    assert sb._git_identity_pending is None
 
 
 def _patch_base_execute(monkeypatch: pytest.MonkeyPatch, sink: dict[str, Any]) -> None:
@@ -160,39 +138,15 @@ async def test_aexecute_ws_connect_failure_falls_back_to_base(
     assert resp.output == "via-http"
 
 
-@pytest.mark.parametrize(
-    "retry_error",
-    [TimeoutError("start acknowledgement timed out"), SandboxRetryableConnectionError("503")],
-)
-async def test_aexecute_does_not_replay_after_unconfirmed_start(
-    monkeypatch: pytest.MonkeyPatch, retry_error: Exception
-) -> None:
-    monkeypatch.setattr("openswe.sandboxes.providers.langsmith._START_TIMEOUT_SECONDS", 0.05)
-    sb = _backend(_FakeHandle(), run_raises=retry_error)
-    sandbox = cast(_FakeSandbox, sb._async_sandbox)
-    sandbox.stalled_starts = 1
-    fallback_calls: dict[str, Any] = {}
-    _patch_base_execute(monkeypatch, fallback_calls)
-
-    with pytest.raises(RuntimeError, match="outcome is unknown"):
-        await sb.aexecute("echo piece >> request.json", timeout=5)
-
-    assert not fallback_calls
-    assert len(sandbox.run_calls) == 2
-    assert sandbox.run_calls[0]["command_id"] == sandbox.run_calls[1]["command_id"]
-
-
-async def test_aexecute_resends_a_stalled_start_under_the_same_command_id(
+async def test_aexecute_ws_connect_timeout_falls_back_to_base(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("openswe.sandboxes.providers.langsmith._START_TIMEOUT_SECONDS", 0.05)
-    sb = _backend(_FakeHandle(result=SimpleNamespace(stdout="ok", stderr="", exit_code=0)))
-    sandbox = cast(_FakeSandbox, sb._async_sandbox)
-    sandbox.stalled_starts = 1
-    resp = await sb.aexecute("cat SKILL.md", timeout=5)
-    assert resp.output == "ok"
-    assert len(sandbox.run_calls) == 2
-    assert sandbox.run_calls[0]["command_id"] == sandbox.run_calls[1]["command_id"]
+    sb = _backend(_FakeHandle(), run_raises=TimeoutError("connect timed out"))
+    called: dict[str, Any] = {}
+    _patch_base_execute(monkeypatch, called)
+    resp = await sb.aexecute("git status", timeout=5)
+    assert called["command"] == "git status"
+    assert resp.output == "via-http"
 
 
 async def test_aexecute_midstream_ws_drop_falls_back_to_base(
@@ -205,37 +159,6 @@ async def test_aexecute_midstream_ws_drop_falls_back_to_base(
     resp = await sb.aexecute("git status", timeout=5)
     assert called["command"] == "git status"
     assert resp.output == "via-http"
-
-
-@pytest.mark.parametrize(
-    ("error_type", "operation"),
-    [
-        ("CommandNotFound", "reconnect"),
-        ("CommandNotFound", "command"),
-        ("OtherFailure", "reconnect"),
-    ],
-)
-async def test_aexecute_operation_error_does_not_replay(
-    monkeypatch: pytest.MonkeyPatch, error_type: str, operation: str
-) -> None:
-    error = SandboxOperationError(
-        "Command not found: command-id", error_type=error_type, operation=operation
-    )
-    sb = _backend(_FakeHandle(raises=error))
-    fallback = AsyncMock()
-    monkeypatch.setattr(sb, "_afallback_execute", fallback)
-
-    if error_type == "CommandNotFound" and operation == "reconnect":
-        with pytest.raises(RuntimeError, match="outcome is unknown") as caught:
-            await sb.aexecute("git commit", timeout=5)
-        assert caught.value.__cause__ is error
-    else:
-        with pytest.raises(SandboxOperationError) as caught:
-            await sb.aexecute("git commit", timeout=5)
-        assert caught.value is error
-
-    assert len(cast(_FakeSandbox, sb._async_sandbox).run_calls) == 1
-    fallback.assert_not_awaited()
 
 
 def test_execute_is_async_only() -> None:
@@ -274,9 +197,7 @@ async def test_aexecute_retries_a_transient_rejection(monkeypatch: pytest.Monkey
     sandbox = cast(_FakeSandbox, sb._async_sandbox)
     attempts = 0
 
-    async def flaky_run(
-        command: str, *, timeout: int, wait: bool, command_id: str | None = None
-    ) -> _FakeHandle:
+    async def flaky_run(command: str, *, timeout: int, wait: bool) -> _FakeHandle:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
@@ -296,32 +217,3 @@ async def test_aexecute_retries_a_transient_rejection(monkeypatch: pytest.Monkey
 
     assert resp.exit_code == 0
     assert attempts == 2
-
-
-class _StatSandbox(_FakeSandbox):
-    def __init__(self, handle: _FakeHandle, *, size_bytes: int):
-        super().__init__(handle)
-        self._size_bytes = size_bytes
-
-    async def stat(self, path: str) -> SimpleNamespace:  # noqa: ARG002
-        return SimpleNamespace(size_bytes=self._size_bytes)
-
-
-async def test_aread_pages_a_large_file_inside_the_sandbox() -> None:
-    """The file API returns whole files, so a large one must not be pulled into the worker."""
-    handle = _FakeHandle(result=SimpleNamespace(stdout="", stderr="", exit_code=0))
-    sb = _backend(handle)
-    sandbox = _StatSandbox(handle, size_bytes=64 * 1024 * 1024)
-    object.__setattr__(sb, "_async_sandbox", sandbox)
-    downloads: list[str] = []
-
-    def read(path: str, **_: object) -> bytes:
-        downloads.append(path)
-        return b""
-
-    object.__setattr__(sb, "_sandbox", SimpleNamespace(name="sandbox-test", read=read))
-
-    await sb.aread("/workspace/build.log", limit=100)
-
-    assert downloads == []
-    assert sandbox.run_calls

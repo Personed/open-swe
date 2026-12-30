@@ -11,19 +11,14 @@ from starlette.datastructures import URL
 from starlette.requests import Request
 
 from openswe.database import postgres
-from openswe.human_review import offer as review_offer
 from openswe.slack import events as slack_events
 from openswe.slack import failures as slack_failures
 from openswe.slack import routes as slack_routes
 from openswe.slack import webhook as slack_service
 from openswe.slack.payloads import SlackChannelContext
 from openswe.slack.pr_links import SlackPullRequestLink
-from openswe.slack.records import SlackMessage
 from openswe.slack.request import SlackRequest
 from openswe.webhooks import common as webhook_common
-from tests.support.slack_api import SlackAPI
-
-pytestmark = pytest.mark.usefixtures("registry_db")
 
 
 class _FakeThreads:
@@ -107,31 +102,13 @@ def _message_update_payload(*, bot_message: bool = False) -> dict[str, Any]:
     }
 
 
-def _delivered(triggering_user_id: str = "U1", agent_thread_id: str = "t1") -> SlackMessage:
-    return SlackMessage(
-        channel_id="C1",
-        message_ts="1786573369.551099",
-        run_id="run-1",
-        thread_ts="1786573300.000000",
-        triggering_user_id=triggering_user_id,
-        agent_thread_id=agent_thread_id,
-    )
-
-
 @pytest.fixture(autouse=True)
 def _patch(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "langgraph_api.cache.cache_get",
-        AsyncMock(
-            side_effect=lambda key: False if key.startswith("openswe:slack-root-origin:") else None
-        ),
-    )
-    monkeypatch.setattr("langgraph_api.cache.cache_set", AsyncMock())
     slack_events.reset_slack_event_claims()
     monkeypatch.setattr(slack_routes, "allow_solo_thread_followup", AsyncMock(return_value=False))
-    monkeypatch.setattr(slack_routes, "is_listening_channel", AsyncMock(return_value=False))
+    monkeypatch.setattr(slack_routes, "is_kitchen_channel", AsyncMock(return_value=False))
     monkeypatch.setattr(
-        "openswe.routing.channel_rules.handle_slack_event", AsyncMock(return_value=None)
+        "openswe.incidents.channels.handle_slack_event", AsyncMock(return_value=None)
     )
 
     async def channel_context(_channel_id: str, *, use_cache: bool = True) -> SlackChannelContext:
@@ -140,14 +117,21 @@ def _patch(monkeypatch: pytest.MonkeyPatch) -> None:
     async def repo_config(*_args: Any, **_kwargs: Any) -> dict[str, str]:
         return {"owner": "langchain-ai", "name": "open-swe"}
 
-    monkeypatch.setattr(slack_events.event_claims, "claim", AsyncMock(return_value=True))
+    monkeypatch.setattr(slack_events, "get_client", lambda url: _FakeClient())
     monkeypatch.setattr(webhook_common, "verify_slack_signature", lambda **_kwargs: True)
     monkeypatch.setattr(webhook_common, "resolve_slack_thread_id", AsyncMock(return_value="t1"))
     monkeypatch.setattr(webhook_common, "lookup_slack_thread_id", AsyncMock(return_value="t1"))
     monkeypatch.setattr(
         webhook_common,
         "lookup_slack_run_mapping",
-        AsyncMock(return_value=_delivered()),
+        AsyncMock(
+            return_value={
+                "run_id": "run-1",
+                "thread_ts": "1786573300.000000",
+                "triggering_user_id": "U1",
+                "agent_thread_id": "t1",
+            }
+        ),
     )
     monkeypatch.setattr(webhook_common, "thread_exists", AsyncMock(return_value=True))
     monkeypatch.setattr(webhook_common, "resolve_slack_channel_context", channel_context)
@@ -160,9 +144,6 @@ def _patch(monkeypatch: pytest.MonkeyPatch) -> None:
     ("event_type", "text", "expected_status"),
     [
         ("message", "please ask @openswe about this", "ignored"),
-        ("message", "/model:perf do it", "ignored"),
-        ("message", "/btw why?", "ignored"),
-        ("message", "/breakout fix it", "ignored"),
         ("message", "<@BOT> help", "accepted"),
         ("app_mention", "help", "accepted"),
     ],
@@ -186,8 +167,6 @@ async def test_a_watched_channel_message_checks_automations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(slack_routes, "_slack_channel_watched", AsyncMock(return_value=True))
-    launch = AsyncMock()
-    monkeypatch.setattr("openswe.schedules.store.launch_slack_automations", launch)
     background_tasks = _FakeBackgroundTasks()
 
     response = await slack_routes.slack_webhook(
@@ -197,24 +176,22 @@ async def test_a_watched_channel_message_checks_automations(
 
     # Ignored as a conversation, still checked against Slack automations.
     assert response["status"] == "ignored"
-    [(task, args)] = background_tasks.tasks
-    await task(*args)
-    assert launch.await_args.args[0].event.text == "deploy failed"
+    assert [task for task, _ in background_tasks.tasks] == [slack_routes._launch_slack_automations]
 
 
 @pytest.mark.parametrize("reply", [False, True])
 @pytest.mark.parametrize("event_type", ["message", "app_mention"])
-async def test_listening_messages_preserve_explicit_mentions(
+async def test_kitchen_messages_preserve_explicit_mentions(
     monkeypatch: pytest.MonkeyPatch, reply: bool, event_type: str
 ) -> None:
     async def channel_context(_channel_id: str, *, use_cache: bool = True) -> SlackChannelContext:
         return SlackChannelContext(
-            name="team-listening", is_ext_shared=False, is_pending_ext_shared=False
+            name="team-kitchen", is_ext_shared=False, is_pending_ext_shared=False
         )
 
     monkeypatch.setattr(webhook_common, "resolve_slack_channel_context", channel_context)
-    monkeypatch.setattr(slack_routes, "is_listening_channel", AsyncMock(return_value=True))
-    payload = _message_payload("please fix this", f"Ev-listening-{reply}-{event_type}")
+    monkeypatch.setattr(slack_routes, "is_kitchen_channel", AsyncMock(return_value=True))
+    payload = _message_payload("please fix this", f"Ev-kitchen-{reply}-{event_type}")
     payload["event"]["type"] = event_type
     if not reply:
         del payload["event"]["thread_ts"]
@@ -228,60 +205,18 @@ async def test_listening_messages_preserve_explicit_mentions(
     request = cast(SlackRequest, background_tasks.tasks[0][1][0])
     assert request.thread_ts == ("1786573300.000000" if reply else "1786573369.551099")
     assert request.treat_all_messages_as_mentions is (event_type == "message")
-    assert request.listening_channel
+    assert request.kitchen_channel is (event_type == "message")
     assert request.explicit_mention is (event_type == "app_mention")
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-@pytest.mark.parametrize("unknown_origin", [False, True])
-async def test_other_robins_breakout_does_not_take_untagged_listening_replies(
-    monkeypatch: pytest.MonkeyPatch, slack_api: SlackAPI, explicit: bool, unknown_origin: bool
-) -> None:
-    monkeypatch.setattr(
-        "langgraph_api.cache.cache_get",
-        AsyncMock(return_value="unknown" if unknown_origin else None),
-    )
-    monkeypatch.setattr("langgraph_api.cache.cache_set", AsyncMock())
-    monkeypatch.setattr(slack_routes, "is_listening_channel", AsyncMock(return_value=True))
-    monkeypatch.setattr(slack_routes, "allow_solo_thread_followup", AsyncMock(return_value=True))
-    slack_api.respond(
-        {
-            "ok": True,
-            "messages": [
-                {
-                    "ts": "1786573300.000000",
-                    "user": "PROD_BOT",
-                    "bot_id": "BPROD",
-                    "text": "Breakout <https://robin.example.com/agents/thread-1|Open in Robin>",
-                }
-            ],
-        }
-    )
-    payload = _message_payload("<@BOT> help" if explicit else "please fix it", "Ev-breakout")
-    background_tasks = _FakeBackgroundTasks()
-
-    response = await slack_routes.slack_webhook(
-        cast(Request, _FakeRequest(payload)), cast(BackgroundTasks, background_tasks)
-    )
-
-    assert response["status"] == ("accepted" if explicit else "ignored")
-    assert bool(background_tasks.tasks) is explicit
-
-
-@pytest.mark.parametrize("listening", [False, True])
+@pytest.mark.parametrize("kitchen", [False, True])
 @pytest.mark.parametrize(
-    ("text", "expected_status"),
-    [
-        ("<@OTHER> shots fired", "ignored"),
-        ("  <@OTHER> shots fired", "ignored"),
-        ("<@OTHER> ask <@BOT> later", "accepted"),
-        ("<@OTHER> /model:perf do it", "ignored"),
-    ],
+    "text", ["<@OTHER> shots fired", "  <@OTHER> shots fired", "<@OTHER> ask <@BOT> later"]
 )
-async def test_leading_other_user_mention_requires_explicit_bot_mention(
-    monkeypatch: pytest.MonkeyPatch, listening: bool, text: str, expected_status: str
+async def test_leading_other_user_mention_does_not_trigger(
+    monkeypatch: pytest.MonkeyPatch, kitchen: bool, text: str
 ) -> None:
-    monkeypatch.setattr(slack_routes, "is_listening_channel", AsyncMock(return_value=listening))
+    monkeypatch.setattr(slack_routes, "is_kitchen_channel", AsyncMock(return_value=kitchen))
     monkeypatch.setattr(slack_routes, "allow_solo_thread_followup", AsyncMock(return_value=True))
     background_tasks = _FakeBackgroundTasks()
 
@@ -290,20 +225,20 @@ async def test_leading_other_user_mention_requires_explicit_bot_mention(
         cast(BackgroundTasks, background_tasks),
     )
 
-    assert response["status"] == expected_status
-    assert bool(background_tasks.tasks) == (expected_status == "accepted")
+    assert response["status"] == "ignored"
+    assert background_tasks.tasks == []
 
 
-async def test_channel_name_without_opt_in_does_not_trigger(
+async def test_kitchen_name_without_opt_in_does_not_trigger(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def channel_context(_channel_id: str, *, use_cache: bool = True) -> SlackChannelContext:
         return SlackChannelContext(
-            name="team-listening", is_ext_shared=False, is_pending_ext_shared=False
+            name="team-kitchen", is_ext_shared=False, is_pending_ext_shared=False
         )
 
     monkeypatch.setattr(webhook_common, "resolve_slack_channel_context", channel_context)
-    payload = _message_payload("just talking", "Ev-listening-no-opt-in")
+    payload = _message_payload("just talking", "Ev-kitchen-no-opt-in")
     del payload["event"]["thread_ts"]
     background_tasks = _FakeBackgroundTasks()
 
@@ -322,18 +257,11 @@ async def test_pr_links_are_recorded_without_starting_runs(
     message_kind: Literal["root", "reply", "bot", "edit", "blocks"],
 ) -> None:
     monkeypatch.setattr(slack_routes, "watch_post", AsyncMock())
-    monkeypatch.setenv("DASHBOARD_BASE_URL", "https://openswe.example.com")
-    monkeypatch.setenv("DASHBOARD_ALLOWED_ORIGINS", "")
     payload = _message_payload(
         "<http://www.github.com/Other/Repo/pull/12/files|PR> "
         "https://github.com/other/repo/pull/12#discussion "
         "https://github.com/other/repo/pull/13 "
-        "<https://openswe.example.com/agents/reviews/Other/Repo/12|review> "
-        "https://openswe.example.com/agents/reviews/other/repo/14?tab=files#diff "
-        "https://untrusted.example.com/agents/reviews/other/repo/98 "
-        "https://user@openswe.example.com/agents/reviews/other/repo/97 "
-        "https://github.com.evil/other/repo/pull/99 "
-        "https://[malformed",
+        "https://github.com.evil/other/repo/pull/99",
         "Ev-pr-link",
     )
     payload["team_id"] = "T1"
@@ -365,7 +293,6 @@ async def test_pr_links_are_recorded_without_starting_runs(
     assert {link.pr_url for link in links} == {
         "https://github.com/other/repo/pull/12",
         "https://github.com/other/repo/pull/13",
-        "https://github.com/other/repo/pull/14",
     }
     assert all(
         link.team_id == "T1"
@@ -381,54 +308,8 @@ async def test_pr_links_are_recorded_without_starting_runs(
     )
     async with postgres.session() as session:
         links = (await session.scalars(select(SlackPullRequestLink))).all()
-    assert len(links) == 6
+    assert len(links) == 4
     assert {link.team_id for link in links} == {"T1", "T2"}
-
-
-@pytest.mark.parametrize("handled_by", ["", "listening", "solo_followup"])
-@pytest.mark.parametrize(
-    "pr_url",
-    [
-        "https://github.com/lc/repo/pull/7",
-        "https://openswe.example.com/agents/reviews/lc/repo/7",
-    ],
-)
-async def test_a_newly_linked_pull_request_is_offered_for_review_once(
-    registry_db: None, monkeypatch: pytest.MonkeyPatch, handled_by: str, pr_url: str
-) -> None:
-    monkeypatch.setattr(slack_routes, "watch_post", AsyncMock())
-    monkeypatch.setattr(
-        slack_routes, "is_listening_channel", AsyncMock(return_value=handled_by == "listening")
-    )
-    monkeypatch.setattr(
-        slack_routes,
-        "allow_solo_thread_followup",
-        AsyncMock(return_value=handled_by == "solo_followup"),
-    )
-    monkeypatch.setenv("DASHBOARD_BASE_URL", "https://openswe.example.com")
-    payload = _message_payload(f"can someone look at {pr_url}", "Ev-pr")
-    payload["team_id"] = "T1"
-    background_tasks = _FakeBackgroundTasks()
-
-    for _ in range(2):
-        await slack_routes.slack_webhook(
-            cast(Request, _FakeRequest(payload)), cast(BackgroundTasks, background_tasks)
-        )
-
-    offers = [args for func, args in background_tasks.tasks if func is review_offer.offer_review]
-    # The agent already gets this message, so a suggestion would ask it twice.
-    if handled_by:
-        assert offers == []
-        return
-    assert len(offers) == 1
-    channel_id, thread_ts, reply_thread_ts, user_id, ref = offers[0]
-    assert (channel_id, thread_ts, reply_thread_ts, user_id) == (
-        "C1",
-        "1786573300.000000",
-        "1786573300.000000",
-        "U1",
-    )
-    assert ref.url == "https://github.com/lc/repo/pull/7"
 
 
 async def _run_message_update_task(background_tasks: _FakeBackgroundTasks) -> None:
@@ -446,7 +327,9 @@ async def test_message_update_background_task_rejects_mismatched_delivery_mappin
     value: str,
 ) -> None:
     lookup_run = cast(AsyncMock, webhook_common.lookup_slack_run_mapping)
-    lookup_run.return_value = _delivered(**{field: value})
+    delivered = dict(lookup_run.return_value)
+    delivered[field] = value
+    lookup_run.return_value = delivered
     process = AsyncMock()
     monkeypatch.setattr(slack_service, "process_slack_mention", process)
     background_tasks = _FakeBackgroundTasks()
@@ -548,7 +431,12 @@ async def test_message_update_retries_until_delivery_mapping_exists(
     lookup_run = AsyncMock(
         side_effect=[
             None,
-            _delivered(),
+            {
+                "run_id": "run-1",
+                "thread_ts": "1786573300.000000",
+                "triggering_user_id": "U1",
+                "agent_thread_id": "t1",
+            },
         ]
     )
     sleep = AsyncMock()

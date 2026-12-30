@@ -1,17 +1,34 @@
-"""Supported models and global defaults offered to the profile editor."""
+"""Selectable models and the defaults a workspace resolves to, offered to the profile editor."""
 
-from fastapi import APIRouter
+from typing import Any
 
-from openswe.dashboard.options import available_requested_models, gate_fable_model
-from openswe.dashboard.settings import get_settings
+from fastapi import APIRouter, HTTPException
+
+from openswe.dashboard.options import (
+    FABLE_MODEL_IDS,
+    SUPPORTED_MODELS,
+    gate_fable_model,
+    models_with_profile_context_windows,
+)
+from openswe.dashboard.workspace_settings import get_workspace_settings
+from openswe.workspaces.store import DEFAULT_WORKSPACE_SLUG, slugify
 
 router = APIRouter(tags=["options"])
 
 
 @router.get("/options")
-async def options() -> dict[str, object]:
-    """The supported models and effective global defaults."""
-    settings = await get_settings()
+async def options(workspace: str = DEFAULT_WORKSPACE_SLUG) -> dict[str, Any]:
+    """The models and defaults a composer may offer for ``workspace``.
+
+    Model defaults and the Fable flag resolve per workspace (the instance record
+    plus the workspace's overrides), so a picker that asked without one would
+    advertise the default workspace's values wherever the run will not land there.
+    """
+    try:
+        workspace = slugify(workspace)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    settings = await get_workspace_settings(workspace)
     agent_model, agent_effort = settings.default_model("agent")
     subagent_model, subagent_effort = settings.default_subagent_model("agent")
     fable_enabled = settings.fable_enabled
@@ -24,12 +41,13 @@ async def options() -> dict[str, object]:
     subagent_model, subagent_effort = gate_fable_model(
         subagent_model, subagent_effort, fable_enabled=fable_enabled
     )
+    models = (
+        SUPPORTED_MODELS
+        if fable_enabled
+        else [m for m in SUPPORTED_MODELS if m["id"] not in FABLE_MODEL_IDS]
+    )
     return {
-        "default_repo": settings.get("default_repo"),
-        "models": list(
-            available_requested_models(fable_enabled=fable_enabled, include_hidden=True).values()
-        ),
-        "model_selection_enabled": settings.get("model_selection_enabled") is True,
+        "models": models_with_profile_context_windows(models),
         "default_agent_model": agent_model,
         "default_agent_reasoning_effort": agent_effort,
         "default_agent_subagent_model": subagent_model,

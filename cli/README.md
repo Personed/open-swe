@@ -1,91 +1,94 @@
-# Robin CLI
+# oswe CLI
 
-`robin` starts a Robin thread on a remote deployment from the command line and waits for it to finish.
-The agent works in the thread's cloud sandbox, on the GitHub repository the current directory's `origin` names; nothing runs on the machine running `robin`.
+`oswe` starts a normal cloud Open SWE agent on a remote deployment and makes
+the current directory on the machine running it that agent's sandbox. The remote agent's
+shell commands, file uploads and file downloads all execute here.
+
+The deployment cannot dial that machine, so the CLI long-polls the backend for
+sandbox requests, runs them locally, and posts the results back.
+
+> The agent runs commands **unsandboxed**, as you, in whatever directory you
+> started it from. It can read, write and delete anything you can.
 
 ## Install
 
-On Apple Silicon Macs running macOS Ventura or later, you can install with Homebrew.
-It installs the desktop app and links the `robin` command, plus the legacy `oswe` alias, onto your `PATH`; the CLI updates with the app.
+Every desktop release, stable and nightly, ships `oswe` twice: inside the app
+at `Open SWE.app/Contents/Resources/bin/oswe`, and as standalone downloads for
+`darwin-arm64`, `darwin-x64`, `linux-arm64` and `linux-x64` with an
+`oswe-SHA256SUMS` file. The macOS binaries are signed and notarized.
 
 ```sh
-brew install --cask langchain-ai/tap/robin
+curl -fsSL https://github.com/langchain-ai/open-swe/releases/latest/download/oswe-darwin-arm64.tar.gz | tar -xz
+sudo mv oswe /usr/local/bin/
 ```
 
-The cask was renamed from `open-swe-desktop`, and Homebrew's tap trust doesn't follow a rename.
-If you installed it under the old name, run `brew trust --cask langchain-ai/tap/robin`, `brew update` and `brew migrate --cask langchain-ai/tap/open-swe-desktop` once, in that order.
-If `robin` isn't on your `PATH`, run `brew reinstall --cask robin` once (a plain `brew upgrade` skips auto-updating casks).
-
-For Intel Macs, Linux, or just the CLI, use a standalone download.
-Every desktop release, stable and nightly, ships `robin` and the compatible `oswe` command inside the app at `Robin.app/Contents/Resources/bin/` and as standalone downloads for `darwin-arm64`, `darwin-x64`, `linux-arm64` and `linux-x64` with a `robin-SHA256SUMS` file.
-The macOS binaries are signed and notarized.
-
-```sh
-curl -fsSL https://github.com/langchain-ai/open-swe/releases/latest/download/robin-darwin-arm64.tar.gz | tar -xz
-sudo mv robin /usr/local/bin/
-```
-
-`robin --version` prints the desktop release it came from.
-Legacy `oswe-*` downloads remain available; both commands use the same configuration, credentials, and thread history.
+`oswe --version` prints the desktop release it came from.
 
 ## Build
 
 ```sh
-make cli            # -> cli/dist/robin and cli/dist/oswe
+make cli            # -> cli/dist/oswe
 ```
 
-Requires [Bun](https://bun.com/docs/installation).
-The binary embeds its own runtime, so the machine that runs it needs neither Bun nor Node.
-Copy it anywhere on your `PATH`:
+Requires [Bun](https://bun.com/docs/installation). The binary embeds its own
+runtime, so the machine that runs it needs neither Bun nor Node. Copy it
+anywhere on your `PATH`:
 
 ```sh
-cp cli/dist/robin /usr/local/bin/
+cp cli/dist/oswe /usr/local/bin/
 ```
 
 ## Authenticate
 
 The CLI uses the first credential it finds:
 
-1. **`OPEN_SWE_API_KEY`** — a LangSmith API key from the LangSmith workspace Robin signs people in to (keys from any other workspace are refused).
-   A personal access token (`lsv2_pt_…`) acts as its person, whose Robin login must be live; a service key (`lsv2_sk_…`) with `workspaces:manage` (a Workspace Admin key) acts as the workspace's bot.
-1. **A person's session** — `OPEN_SWE_SESSION`, or the one `robin login` stored.
+1. **`OPEN_SWE_API_KEY`** — a workspace API key (`osk_…`) an admin minted.
+2. **GitHub Actions** — inside a job with `permissions: id-token: write`, the
+   job's own OIDC token, requested with the backend URL as its audience
+   (override with `OPEN_SWE_OIDC_AUDIENCE`). An admin must first let the
+   repository start threads in its workspace's settings.
+3. **A person's session** — `OPEN_SWE_SESSION`, or the one `oswe login`
+   stored.
 
-A service key is a machine: its threads are always `system` threads.
-A person's threads are always private.
+An API key and a workflow are machines: their threads are always `system`
+threads. A person's threads are `workspace` threads unless `--visibility
+private` is passed.
 
 ### Sign in as a person
 
 ```sh
-robin login --backend https://dev.open-swe.langchain.dev
+oswe login --backend https://dev.open-swe.langchain.dev
 ```
 
-This is the desktop app's sign-in: your browser opens the GitHub login the dashboard uses, a loopback port catches the handoff, and PKCE S256 exchanges it for the same session the desktop app stores.
-Requests then carry it as the dashboard's own `osw_session` cookie.
-The session is stored in `~/.open-swe/config.json` (mode 0600) under the backend that minted it, and `robin logout` forgets the current backend's session.
-`--backend` also makes that backend the shared one, so it repoints the desktop app too.
+This is the desktop app's sign-in: your browser opens the GitHub login the
+dashboard uses, a loopback port catches the handoff, and PKCE S256 exchanges it
+for the same session the desktop app stores. Requests then carry it as the
+dashboard's own `osw_session` cookie. The session is stored in
+`~/.open-swe/config.json` (mode 0600) under the backend that minted it, and
+`oswe logout` forgets the current backend's session. `--backend` also makes
+that backend the shared one, so it repoints the desktop app too.
 
 ### Check the credential
 
 ```sh
-robin auth status
+oswe auth status
 ```
 
-Prints the backend, which credential is in use and where it came from, then asks the server whether it accepts it: a session reports who it signs in as.
+Prints the backend, which credential is in use and where it came from, then
+asks the server whether it accepts it: a session reports who it signs in as.
 Exits 1 when there is no credential or the server rejects it.
 
 ### Run in GitHub Actions
 
-Use a Workspace Admin service key stored as a repository secret:
-
 ```yaml
 permissions:
   contents: read
+  id-token: write
 steps:
   - uses: actions/checkout@v4
-  - run: robin run "fix the flaky upload test and open a pull request"
+  - run: oswe run "is the test suite green?"
     env:
-      OPEN_SWE_BACKEND_URL: https://robin.example.com
-      OPEN_SWE_API_KEY: ${{ secrets.ROBIN_SERVICE_KEY }}
+      OPEN_SWE_BACKEND_URL: https://open-swe.example.com
 ```
 
 ### Backend
@@ -95,75 +98,132 @@ steps:
 | `OPEN_SWE_BACKEND_URL` | the backend to call |
 | `OPEN_SWE_DESKTOP_URL` | the same, checked second |
 
-With neither set, the backend is `backendUrl` in `~/.open-swe/config.json`, the one file the CLI and the desktop app share, then `http://localhost:2024` — the desktop app's own development default.
-Development builds of the desktop app keep a separate profile and never change the shared file.
+With neither set, the backend is `backendUrl` in `~/.open-swe/config.json`,
+the one file the CLI and the desktop app share, then `http://localhost:2024`
+— the desktop app's own development default. Development builds of the
+desktop app keep a separate profile and never change the shared file.
 
-The binary never reads a `.env`.
-It is compiled with `--no-compile-autoload-dotenv`, because it runs inside your repository and a `.env` there would otherwise enter its environment.
+The binary never reads a `.env`. It is compiled with
+`--no-compile-autoload-dotenv`, because it runs inside your repository and a
+`.env` there would otherwise enter both its environment and the agent's shell.
 
 ## Run
 
 ```sh
 cd ~/code/my-project
-robin run "add retries to the upload path"
+oswe run "add retries to the upload path"
 ```
 
 What happens:
 
-1. A thread is created on the deployment for the GitHub repository `git remote get-url origin` names, and its dashboard URL is printed to stdout, the only thing the CLI prints there.
-   Outside a checkout with a GitHub `origin`, the thread starts without a repository.
-   The agent clones the repository in its cloud sandbox, so commits you have not pushed are not there.
-1. The agent works.
-   Nothing it says or runs is printed; follow it on the dashboard.
-   The CLI asks the backend about once a second whether the thread has anything left to run.
-   If the backend can't answer, for example while it restarts, the CLI retries with backoff; it gives up after 10 retries in a row.
-1. Once the thread has nothing left to run, the CLI exits: 0 when the agent's last run completed, 1 when it failed, was cancelled, or stopped to wait for an answer, in which case it prints the run's status and the thread's URL to stderr.
-   A run that ends on Robin's own reply for a model call it could not make (the model gateway rejected the credential, the provider was down, or the provider refused) also exits 1, and prints that reply to stderr first: the run itself ends as `success`, so the person sees the reply, but the task wasn't done.
+1. A sandbox bridge is registered for the current directory and starts serving
+   the remote agent's requests. Every run gets its own bridge, so two runs in
+   one directory never serve each other's requests. The thread's bridge is
+   remembered in `~/.open-swe/bridges.json` for `--thread`.
+2. A thread is created on the deployment, with `origin` repo detected from
+   `git remote get-url origin`, and its dashboard URL is printed to stderr.
+3. The agent works. Nothing it says or runs is printed; follow it on the
+   dashboard. If the event stream drops, for example while the backend
+   restarts, the CLI reconnects with backoff; it gives up after 10 reconnects
+   in a row that each lasted under a minute.
+4. The agent ends the run by calling `cli_result` with `stdout` and an
+   `exit_code`. The CLI prints that `stdout` verbatim as its only output on
+   stdout, releases the bridge, and exits with that code.
 
-The agent may hand parts of the work to task workers.
-While any worker is still running, the CLI notes each worker's dashboard link and state on stderr as it changes, and waits through the runs that workers' reports wake the agent for.
+So a run composes like any other command:
 
-Ctrl-C once cancels the run and every worker still running, and exits with 130, as an interrupted command does.
-Ctrl-C twice exits immediately, also with 130.
+```sh
+oswe run "is the test suite green?" && echo passing
+git diff | oswe run "review this diff" > review.txt
+```
+
+The agent reports exit codes the way `grep` and `test` do: 0 when the task was
+done or the answer is yes, 1 when it failed or the answer is no, 2 when it could
+not tell. A run that fails, or ends without calling `cli_result`, prints the
+reason to stderr and exits 1. The server re-prompts the agent twice before giving up on a
+missing result.
+
+Ctrl-C once cancels the run, releases the bridge and exits. Ctrl-C twice exits
+immediately.
 
 Options:
 
 | Flag | Meaning |
 | --- | --- |
-| `--thread <id>` | Continue an existing thread you can post to. |
-| `--model <id>` | Agent model id, with `--effort`; the backend refuses a model or effort it does not support. |
+| `--thread <id>` | Continue a thread oswe started on this machine, from the directory it serves. Refused while another oswe process is serving it. |
+| `--model <id>` | Agent model id. The backend only honors it together with `--effort`. |
 | `--effort <name>` | Reasoning effort for `--model`. |
-| `--metadata <key=value>` | Tag the run with `key=value`, which its traces carry; repeat it for more than one. |
+| `--visibility private` | Start a private thread instead of a workspace one. People only. |
 
-Piped input is attached below the prompt inside `<stdin>` tags, or is the whole prompt when no arguments are given.
-Stdin is only read when it is a pipe or a redirected file, so a CI runner's open stdin never blocks a run.
+Piped input is attached below the prompt inside `<stdin>` tags, or is the whole
+prompt when no arguments are given. Stdin is only read when it is a pipe or a
+redirected file, so a CI runner's open stdin never blocks a run.
 
-## Use Robin from an ACP client
+## Tool subcommands
 
-`robin acp` serves Robin to an [Agent Client Protocol](https://agentclientprotocol.com) client, such as an editor or T3 Code, over stdio.
-Add it to the client as a custom agent whose command is `robin` with the argument `acp`.
+Every MCP tool is accessible through `oswe tool NAME`, using the same session,
+validation, authorization and implementation as the MCP server. Use the tool's
+underscore name or its hyphenated spelling. Backend-provided tools appear
+without rebuilding the CLI.
 
-Each of your Robin threads is a session: the client lists your threads, opens one with its history, and shows each run as it streams, with its messages, reasoning, plan and tool calls.
-A prompt sends a message on the thread; one sent while a run is going on is taken into that run, as the dashboard takes it.
-Robin works in the thread's cloud sandbox, so the client's files and terminal are never used, and edits show as diffs of the sandbox's files.
-Threads that run on a sandbox deployment can't be opened as sessions yet, and neither can new ones while yours are set to run there.
+```sh
+oswe tools
+oswe tool list-threads --help
+oswe tool list-threads --json '{"limit":5,"include_archived":true}'
+printf '%s' '{"limit":5}' | oswe tool list_threads
+oswe tool request-human-review --json '{"pr_url":"https://github.com/org/repo/pull/1","inline_summary":"Fix retry handling."}'
+```
 
-A new session offers these options before its first prompt:
+`oswe tools` prints the complete catalog, descriptions and JSON input schemas.
+`oswe tool NAME --help` shows the selected tool's schema. Arguments are a JSON
+object passed with `--json` or on stdin; omitting both uses `{}`. Results are
+printed on stdout, errors on stderr, and tool failures exit 1. These commands
+require a person's session, just like MCP; machine credentials cannot act for
+someone. Tool discovery and help require access to the backend.
 
-| Option | Meaning |
-| --- | --- |
-| Repository | The GitHub repository the thread works on, or none. |
-| Visibility | Private, or shared with your workspace. |
-| Model | Auto, which leaves the model to Robin, or, while the deployment's model picker is on, one of its models. |
-| Effort | The model's reasoning effort, for a model you pick. |
+## MCP server
 
-The repository and visibility are fixed by the first prompt; the model and effort can change before any prompt.
+`oswe mcp` serves a [Model Context Protocol](https://modelcontextprotocol.io)
+server on stdio, signed in with the same credential as the rest of the CLI:
 
-`robin acp` uses the same credentials as `robin run`, but only a person's: a personal access token or a `robin login` session.
-Signed out, it offers the client a sign-in method that runs `robin login`.
-It opens a WebSocket on the URL the backend names as `acp_url` in `/dashboard/api/desktop/environments`, the LangGraph server's own, since a backend's public origin may be a proxy that forwards no WebSockets.
-The socket carries your credential, so it must be `wss`, except to a backend on this machine.
-If the connection to the backend drops, it reconnects and loads your sessions again, showing only what they missed meanwhile; a prompt whose answer was lost fails, while its run goes on.
+```json
+{ "mcpServers": { "oswe": { "command": "oswe", "args": ["mcp"] } } }
+```
+
+Every tool needs a person's session; API keys and CI tokens cannot use them.
+
+`list_threads` lists your threads newest first with the dashboard sidebar's
+filters: `repo` (owner/name) or `no_repo`, `include_archived`,
+`include_automations`, `sort` (`created` or `updated`), plus `status`, `unread`,
+`source`, `query`, `limit` and `offset`. Archived threads and automation runs
+are left out unless asked for.
+
+`upload_session` moves a local coding session into a new Open SWE thread. It
+takes `type` (`claude`), `transcript_path` (the session's JSONL, sent verbatim),
+where the working directory was pushed — `repo` and `branch`, or `pr_url` — and
+`visibility` (`workspace` by default, or `private`). Commit and push the whole
+working directory first: the cloud agent sees only the pushed branch. No run
+starts; continue the thread from the dashboard. A Claude Code transcript lives
+at `~/.claude/projects/<cwd with non-alphanumerics as ->/$CLAUDE_CODE_SESSION_ID.jsonl`.
+
+`request_human_review` posts a pull request's review card in its repository's
+Slack review channel (or `channel`), with `inline_summary` as the card's
+summary. It needs **Request human reviews in Slack** turned on for you on the
+dashboard's Feature Flags page. Asking again for a pull request you already
+asked about replaces the open card's summary.
+
+`dismiss_human_review_request` takes a pull request's open review request down,
+as the card's Dismiss button does, with an optional `reason` shown on the card.
+
+## Environment the agent gets
+
+The child shell inherits your environment minus anything whose name ends in
+`_API_KEY`, `_TOKEN`, `_SECRET` or `PASSWORD` — except `GITHUB_TOKEN` and
+`GH_TOKEN`, so `gh` and `git` keep working. `GIT_TERMINAL_PROMPT=0`, `CI=1` and
+`PAGER=GIT_PAGER=cat` are set so nothing waits on a terminal.
+
+Commands time out after 300 s (killed with `SIGTERM`, then `SIGKILL`), and
+output is capped at 1 MiB, keeping the first and last 512 KiB.
 
 ## Development
 

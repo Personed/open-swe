@@ -1,39 +1,33 @@
 """Tool: ``publish_review``. Post the findings list to GitHub as a PR Review."""
 
-import asyncio
-import json
 import logging
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from typing import Annotated, Any
-from uuid import uuid7
 
-import httpx2
 from langgraph.config import get_config
-from pydantic import JsonValue, TypeAdapter
+from langgraph.prebuilt import InjectedState
 
-from openswe.agent_api.tool_state import StateKeys
 from openswe.analytics.usage import record_reviewer_publication
 from openswe.audit_logs.tools import audit_tool
-from openswe.dashboard.settings import get_settings
-from openswe.github.approval_policy import PullRequestApproval
+from openswe.dashboard.workspace_settings import get_workspace_settings
 from openswe.github.checks import review_check_conclusion
-from openswe.github.http import GitHubClient, GitHubError
 from openswe.github.pull_requests import PullRequest
 from openswe.github.thread_token import (
     GitHubAuthError,
     invalidate_cached_github_token,
     resolve_thread_github_token,
 )
-from openswe.review.approval_withdrawal import ApprovalWithdrawal
-from openswe.review.approvals import ApprovalPolicy, approval_mode_for
-from openswe.review.assessment_feedback import PublishedAssessment
+from openswe.review.approvals import approval_mode_for
+from openswe.review.assessment_feedback import ASSESSMENTS, PublishedAssessment
 from openswe.review.diff import compute_diff_line_set, fetch_pr_diff, is_range_in_diff
-from openswe.review.events import ReviewEvents
 from openswe.review.findings import (
     REVIEWER_EVAL_PUBLICATION_KEY,
+    SEVERITY_ORDER,
     Finding,
     ReviewerThreadMissingError,
+    Severity,
     comment_ids_for_finding,
+    filter_findings_for_publish,
     get_thread_id_from_runtime,
     get_thread_last_reviewed_sha,
     get_thread_metadata,
@@ -54,9 +48,8 @@ from openswe.review.findings import (
     list_findings as list_findings_async,
 )
 from openswe.review.publish import (
-    PublishSelection,
     ReviewAssessment,
-    approval_allowed_for_diff,
+    approval_allowed_for_head,
     clear_review_started_comment,
     fetch_pr_review_threads,
     fetch_review_comments,
@@ -64,145 +57,20 @@ from openswe.review.publish import (
     open_swe_review_exists,
     parse_review_comment_marker,
     post_pull_request_review,
-    render_failed_status_comment,
     render_inline_comment_payload,
     render_resolution_comment,
     render_review_body,
-    replace_status_comment,
     reply_to_review_comment,
     resolve_review_thread,
     settle_review_check_run,
 )
 from openswe.review.reconcile import reconcile_findings_with_review_threads
-from openswe.review.reviews import PendingReview
-from openswe.review.shadow import ReviewShadow
-from openswe.review.team_publication import TeamPublication
-from openswe.review_apps.apps import ReviewAppResult, ReviewApps
 from openswe.run_config import RunConfig
 from openswe.slack.client import post_slack_thread_reply
 from openswe.utils.dashboard_links import dashboard_review_url
 from openswe.utils.langsmith import get_langsmith_trace_url
 
 logger = logging.getLogger(__name__)
-
-
-class ReviewNotPublished(Exception):
-    """GitHub refused the review, so the call failed; its message is the tool's result."""
-
-    def __init__(self, result: Mapping[str, object]) -> None:
-        super().__init__(json.dumps(result))
-
-
-class PendingReviewBlock(Exception):
-    """A failed attempt to recover from a pending review owned by Robin."""
-
-    def __init__(
-        self, error: str, pending_review_id: int | None = None, *, draft_cleared: bool = False
-    ) -> None:
-        super().__init__(error)
-        self.error = error
-        self.pending_review_id = pending_review_id
-        self.draft_cleared = draft_cleared
-
-    @staticmethod
-    def _why(exc: Exception) -> str:
-        return exc.message if isinstance(exc, GitHubError) else f"{type(exc).__name__}: {exc}"
-
-    @classmethod
-    async def clear(cls, *, owner: str, repo: str, pr_number: int, token: str) -> int:
-        """Delete the pending review ``token`` holds on the pull request; its id."""
-        try:
-            async with GitHubClient.connect(token=token) as github:
-                pull = github.repo(owner, repo).pull_request(pr_number)
-                pending_review_id = await PendingReview.own_id(pull)
-                if pending_review_id is None:
-                    raise cls(
-                        "GitHub refused the review because of a pending review, "
-                        "but listing the pull request's reviews found none",
-                        None,
-                    )
-                try:
-                    await pull.delete_review(pending_review_id)
-                except httpx2.HTTPError as exc:
-                    raise cls(
-                        f"Could not delete pending review {pending_review_id}: {cls._why(exc)}",
-                        pending_review_id,
-                    ) from exc
-        except (httpx2.HTTPError, ValueError) as exc:
-            raise cls(
-                f"Could not list the pull request's reviews to find the pending one: "
-                f"{cls._why(exc)}",
-                None,
-            ) from exc
-        logger.warning(
-            "Deleted a pending review that blocked Robin's review",
-            extra={
-                "pending_review_id": pending_review_id,
-                "repository": f"{owner}/{repo}",
-                "pr_number": pr_number,
-            },
-        )
-        return pending_review_id
-
-    async def report(
-        self, *, thread_id: str, owner: str, repo: str, pr_number: int, token: str
-    ) -> dict[str, Any]:
-        """Leave a notice on the pull request; the tool's result, saying how to resolve it."""
-        review_id = self.pending_review_id
-        named = f"pending review {review_id}" if review_id else "a pending review"
-        if self.draft_cleared:
-            reason = "the retry failed after Robin deleted its draft review"
-            follow_up = "Check the error in Robin before requesting another review."
-            hint = (
-                "Robin deleted its draft review, but the retry failed. Do not call "
-                "publish_review again in this run. Report the GitHub error to the requester."
-            )
-        else:
-            reason = (
-                f"Robin's GitHub account holds {named} on this PR, and GitHub accepts no "
-                "other review from it until that one is submitted or deleted"
-            )
-            follow_up = (
-                "Robin couldn't clear it. Once it's gone, push a commit or re-request "
-                "a review from Robin."
-            )
-            reviews = f"repos/{owner}/{repo}/pulls/{pr_number}/reviews"
-            hint = (
-                f"Robin already tried to delete {named} once; do not call publish_review "
-                "again. Report the review as blocked: someone with access to Robin's GitHub "
-                f"identity must submit or delete it (DELETE {reviews}/{review_id or '<id>'}), "
-                "then re-request a review."
-            )
-        body = render_failed_status_comment(
-            pr_number=pr_number,
-            thread_id=thread_id,
-            reason=reason,
-            follow_up=follow_up,
-            reviewed=True,
-        )
-        try:
-            await replace_status_comment(
-                thread_id=thread_id,
-                owner=owner,
-                repo=repo,
-                pr_number=pr_number,
-                body=body,
-                token=token,
-            )
-        except Exception:
-            logger.warning(
-                "Could not leave the review recovery failure notice on the pull request",
-                exc_info=True,
-                extra={"pending_review_id": review_id, "pr_number": pr_number},
-            )
-        return {
-            "success": False,
-            "published": False,
-            "error": self.error,
-            "error_kind": "publish_retry_failed" if self.draft_cleared else "pending_review",
-            "pending_review_id": review_id,
-            "hint": hint,
-        }
 
 
 async def _record_reviewer_usage(**kwargs: Any) -> None:
@@ -215,27 +83,27 @@ async def _record_reviewer_usage(**kwargs: Any) -> None:
 @audit_tool()
 async def publish_review(
     ranking: list[str],
-    state: Annotated[
-        dict[str, object] | None,
-        StateKeys(
-            "diff_text",
-            "diff_line_set",
-            "review_earlier_finding_ids",
-            "review_approval_errors",
-            "review_config_errors",
-            "review_skills_unavailable",
-            "review_approval_policy",
-        ),
-    ] = None,
+    severity_threshold: Severity = "medium",
+    state: Annotated[dict[str, Any] | None, InjectedState] = None,
     assessment: ReviewAssessment | None = None,
 ) -> dict[str, Any]:
     """Implement the `publish_review` tool."""
+    if _has_sibling_tool_calls(state):
+        return {
+            "success": False,
+            "error": (
+                "publish_review must be the only tool call in its turn. Wait for your other "
+                "tool calls to return, then call publish_review alone. Nothing was published."
+            ),
+        }
+    if severity_threshold not in {"low", "medium", "high", "critical"}:
+        return {"success": False, "error": f"Invalid severity_threshold: {severity_threshold}"}
+
     config = get_config()
     cfg = RunConfig.from_config(config)
-    apps_only = cfg.reviewer_event == "preview_ready"
     pr_number = cfg.pr_number
     head_sha = cfg.head_sha
-    is_re_review = cfg.posts_only_new_findings
+    is_re_review = bool(cfg.re_review)
 
     if not cfg.repo:
         return {"success": False, "error": "Missing repo info in run config"}
@@ -244,85 +112,41 @@ async def publish_review(
     if not head_sha:
         return {"success": False, "error": "Missing head_sha in run config"}
 
-    token: str | None = None
-    carried_over: frozenset[str] = frozenset()
     try:
-        if is_re_review and not apps_only and not cfg.review_shadow and not cfg.is_eval:
-            thread_id = get_thread_id_from_runtime()
-            findings = await list_findings_async(thread_id)
-            resolved_head = await resolve_review_head_sha(thread_id, cfg)
-            if PublishSelection.carried_over_candidates(findings, head_sha=resolved_head):
-                token = await resolve_thread_github_token()
-                if token:
-                    carried_over = await PublishSelection.carried_over_ids(
-                        findings,
-                        head_sha=resolved_head,
-                        owner=cfg.repo.owner,
-                        repo=cfg.repo.name,
-                        token=token,
-                    )
-        if ranking_error := await _record_ranking(ranking, cfg, state, carried_over=carried_over):
+        if ranking_error := await _record_ranking(ranking, cfg):
             return ranking_error
     except ReviewerThreadMissingError as exc:
         return thread_missing_tool_result(exc)
 
-    if cfg.review_shadow:
-        return await ReviewShadow.publish(
-            get_thread_id_from_runtime(),
-            head_sha=head_sha,
-            re_review=is_re_review,
-            assessment=assessment,
-        )
-
     if cfg.is_eval:
+        if cfg.reviewer_eval_severity_threshold in {"low", "medium", "high", "critical"}:
+            severity_threshold = cfg.reviewer_eval_severity_threshold
         try:
             return await _publish_review_eval_dry_run_async(
                 head_sha=head_sha,
-                base_sha=cfg.base_sha or "",
+                severity_threshold=severity_threshold,
             )
         except ReviewerThreadMissingError as exc:
             return thread_missing_tool_result(exc)
 
-    if not token:
-        token = await resolve_thread_github_token()
+    token = await resolve_thread_github_token()
     if not token:
         return {"success": False, "error": "No GitHub token available"}
 
     try:
-        try:
-            apps = await ReviewApps.of(cfg) if cfg.run_id else None
-            app_results = await apps.results(cfg.run_id, head_sha) if apps and cfg.run_id else ()
-        except Exception:
-            logger.warning("Could not load saved app results", exc_info=True)
-            app_results = ()
-        result = await _publish_review_async(
+        return await _publish_review_async(
             owner=cfg.repo.owner,
             repo=cfg.repo.name,
             pr_number=pr_number,
             head_sha=head_sha,
             token=token,
-            base_sha=cfg.base_sha or "",
+            severity_threshold=severity_threshold,
             is_re_review=is_re_review,
             langgraph_run_id=_current_run_id(config),
-            reviewer_run_id=cfg.run_id,
             trace_link_config_override=cfg.review_trace_link_enabled,
             state=state,
             assessment=assessment,
-            apps_only=apps_only,
-            app_results=app_results,
-            carried_over=carried_over,
         )
-        events = ReviewEvents.from_config(cfg)
-        if events is not None:
-            await events.append(
-                "review.published" if result.get("success") else "review.publish_failed",
-                run_id=cfg.invocation_id,
-                head_sha=head_sha,
-                result=TypeAdapter(dict[str, JsonValue]).validate_python(result),
-            )
-        if result.get("published") is False:
-            raise ReviewNotPublished(result)
-        return result
     except ReviewerThreadMissingError as exc:
         return thread_missing_tool_result(exc)
     except GitHubAuthError as exc:
@@ -339,31 +163,30 @@ async def publish_review(
         }
 
 
-async def _record_ranking(
-    ranking: list[str],
-    cfg: RunConfig,
-    state: dict[str, Any] | None = None,
-    *,
-    carried_over: Collection[str] = (),
-) -> dict[str, Any] | None:
+def _has_sibling_tool_calls(state: dict[str, Any] | None) -> bool:
+    messages = (state or {}).get("messages") or []
+    return bool(messages) and len(getattr(messages[-1], "tool_calls", None) or []) > 1
+
+
+async def _record_ranking(ranking: list[str], cfg: RunConfig) -> dict[str, Any] | None:
     """Store the reviewer's best-first order over the findings this publish would post.
 
     Returns a tool error instead when ``ranking`` is not exactly that set, once each.
     """
     thread_id = get_thread_id_from_runtime()
     findings = await list_findings_async(thread_id)
-    head_sha = await resolve_review_head_sha(thread_id, cfg) if cfg.posts_only_new_findings else ""
-    selection = PublishSelection(
-        findings,
-        destination=cfg.review_destination,
-        re_review=cfg.posts_only_new_findings,
-        head_sha=head_sha,
-        earlier=_state_errors(state, "review_earlier_finding_ids")
-        if cfg.reviewer_event == "preview_ready"
-        else (),
-        carried_over=carried_over,
-    )
-    expected = [finding["id"] for finding in selection.rankable]
+    head_sha = await resolve_review_head_sha(thread_id, cfg) if cfg.re_review else ""
+
+    def is_candidate(finding: Finding) -> bool:
+        if finding.get("status", "open") != "open" or not finding.get("in_diff", True):
+            return False
+        if cfg.is_eval:
+            return not _has_publication_identity(finding)
+        if comment_ids_for_finding(finding):
+            return False
+        return not cfg.re_review or finding.get("first_seen_sha") == head_sha
+
+    expected = [finding["id"] for finding in findings if is_candidate(finding)]
     known = {finding["id"] for finding in findings}
     duplicates = sorted({finding_id for finding_id in ranking if ranking.count(finding_id) > 1})
     unknown = [finding_id for finding_id in ranking if finding_id not in known]
@@ -406,7 +229,7 @@ async def _record_ranking(
 async def _resolve_review_trace_url(thread_id: str, config_override: bool | None) -> str | None:
     if config_override is False:
         return None
-    if not (await get_settings()).review_trace_links_enabled:
+    if not (await get_workspace_settings()).review_trace_links_enabled:
         return None
     if not thread_id:
         return None
@@ -416,18 +239,24 @@ async def _resolve_review_trace_url(thread_id: str, config_override: bool | None
 async def _publish_review_eval_dry_run_async(
     *,
     head_sha: str,
-    base_sha: str = "",
+    severity_threshold: Severity,
 ) -> dict[str, Any]:
     """Simulate publish_review for benchmark runs without posting to GitHub."""
     thread_id = get_thread_id_from_runtime()
     findings = await list_findings_async(thread_id)
-    selection = PublishSelection(
-        findings,
-        destination="eval",
-        re_review=False,
-        head_sha=head_sha,
+    unpublished_findings = [f for f in findings if not _has_publication_identity(f)]
+    open_unpublished = [f for f in unpublished_findings if f.get("status", "open") == "open"]
+    # Out-of-diff findings are disabled: only in-diff findings are surfaced.
+    in_diff_unpublished = [f for f in unpublished_findings if f.get("in_diff", True)]
+    eligible = filter_findings_for_publish(
+        in_diff_unpublished,
+        severity_threshold=severity_threshold,
     )
-    eligible_with_payload = selection.postable
+    eligible_with_payload = [
+        (finding, payload)
+        for finding in eligible
+        if (payload := render_inline_comment_payload(finding)) is not None
+    ]
     finding_ids = [
         finding["id"]
         for finding, _payload in eligible_with_payload
@@ -436,12 +265,12 @@ async def _publish_review_eval_dry_run_async(
     publication = {
         "finding_ids": finding_ids,
         "findings": [finding for finding, _payload in eligible_with_payload],
+        "severity_threshold": severity_threshold,
     }
 
     await set_reviewer_thread_metadata(
         thread_id,
         last_reviewed_sha=head_sha,
-        last_reviewed_base_sha=base_sha,
         extra={REVIEWER_EVAL_PUBLICATION_KEY: publication},
     )
 
@@ -450,7 +279,7 @@ async def _publish_review_eval_dry_run_async(
         "dry_run": True,
         "review_id": None,
         "surfaced_count": len(eligible_with_payload),
-        "hidden_count": max(len(selection.open) - len(eligible_with_payload), 0),
+        "hidden_count": max(len(open_unpublished) - len(eligible_with_payload), 0),
         "resolved_thread_count": 0,
     }
 
@@ -462,30 +291,15 @@ async def _publish_review_async(
     pr_number: int,
     head_sha: str,
     token: str,
+    severity_threshold: Severity,
     is_re_review: bool,
     langgraph_run_id: str | None = None,
-    reviewer_run_id: str | None = None,
     trace_link_config_override: bool | None = None,
     state: dict[str, Any] | None = None,
     assessment: ReviewAssessment | None = None,
-    base_sha: str = "",
-    apps_only: bool = False,
-    app_results: tuple[ReviewAppResult, ...] = (),
-    carried_over: Collection[str] | None = None,
 ) -> dict[str, Any]:
-    """Publish findings and verified app results without changing the code verdict for apps-only runs."""
     thread_id = get_thread_id_from_runtime()
     dry_run = True
-    policy: object = None
-    approval_errors = _state_errors(state, "review_approval_errors")
-    config_errors = _state_errors(state, "review_config_errors")
-    skills_unavailable = not apps_only and (state or {}).get("review_skills_unavailable") is True
-    gives_verdict = assessment is not None
-    if apps_only:
-        approval_errors = config_errors = []
-        assessment = None
-    if config_errors:
-        assessment = None
     if assessment is not None:
         # The policy was read at the base commit when the run started; the mode is
         # read now so an admin switching a repository off or to dry run wins mid-review.
@@ -498,53 +312,12 @@ async def _publish_review_async(
     # mid-run updated the live head in thread metadata. Prefer that so the
     # review anchors to (and last_reviewed_sha advances to) the commit actually
     # reviewed, not the stale one this run was created for.
-    reviewed_head_sha = (
-        head_sha
-        if apps_only
-        else await resolve_review_head_sha(thread_id, RunConfig(head_sha=head_sha))
-    )
-    if assessment is not None and assessment.head_sha != reviewed_head_sha:
+    head_sha = await resolve_review_head_sha(thread_id, RunConfig(head_sha=head_sha))
+    if assessment is not None and assessment.head_sha != head_sha:
         return {
             "success": False,
             "error": "Assessment commit differs from the current review head. Review it again.",
         }
-    if reviewed_head_sha != head_sha:
-        metadata = await get_thread_metadata(thread_id)
-        live_base_sha = metadata.get("review_base_sha")
-        base_sha = live_base_sha if isinstance(live_base_sha, str) else ""
-    head_sha = reviewed_head_sha
-    if assessment is not None and assessment.decision != "needs_human_review":
-        async with GitHubClient.connect(token=token) as github:
-            requires_human = await ApprovalPolicy.requires_human_review(
-                github.repo(owner, repo), pr_number
-            )
-        if requires_human:
-            assessment = assessment.model_copy(
-                update={
-                    "decision": "needs_human_review",
-                    "approval_condition": None,
-                    "auto_approved": None,
-                    "explanation": (
-                        "Robin cannot auto-approve changes to its prompts, bundled skills, or "
-                        "approval logic and policy, or changes whose file list could not be verified."
-                    ),
-                }
-            )
-    app_results = tuple(result for result in app_results if result.head_sha == head_sha)
-    if app_results:
-        try:
-            async with GitHubClient.connect(token=token) as github:
-                repository = github.repo(owner, repo)
-                pull = repository.pull_request(pr_number)
-                published = await pull.published_app_results(
-                    head_sha, {result.marker for result in app_results}
-                )
-                app_results = tuple(
-                    result for result in app_results if result.marker not in published
-                )
-        except httpx2.HTTPError, ValueError:
-            logger.warning("Could not verify app result publication", exc_info=True)
-            app_results = ()
     review_trace_url = await _resolve_review_trace_url(thread_id, trace_link_config_override)
     review_ui_url = dashboard_review_url(owner, repo, pr_number)
     findings = await _backfill_findings_from_pr_threads(
@@ -554,36 +327,45 @@ async def _publish_review_async(
         pr_number=pr_number,
         token=token,
     )
-    if assessment is not None:
-        assessment = assessment.settled(findings)
+    if (
+        assessment is not None
+        and assessment.decision == "would_approve"
+        and any(f.get("status", "open") == "open" for f in findings)
+    ):
+        assessment = assessment.model_copy(
+            update={
+                "decision": "needs_human_review",
+                "explanation": f"Unresolved findings remain. {assessment.explanation}",
+            }
+        )
 
     # Re-reviews only post NEW findings. Anything with a recorded review comment
     # id already lives on GitHub from a prior publish — reposting would create
     # duplicate inline comments and break the resolve-on-fix flow (only
     # whichever duplicate id we'd cache last would resolve later).
-    resolved_carried_over = (
-        carried_over
-        if carried_over is not None
-        else await PublishSelection.carried_over_ids(
-            findings,
-            head_sha=head_sha,
-            owner=owner,
-            repo=repo,
-            token=token,
-        )
-        if is_re_review and not apps_only
-        else ()
+    unpublished_findings = [f for f in findings if not comment_ids_for_finding(f)]
+    if is_re_review:
+        unpublished_findings = [
+            f for f in unpublished_findings if f.get("first_seen_sha") == head_sha
+        ]
+    open_unpublished = [f for f in unpublished_findings if f.get("status", "open") == "open"]
+    # In-diff findings become inline comments. Out-of-diff findings are disabled:
+    # they are never surfaced on the PR (any legacy in-state ones are treated as
+    # hidden).
+    in_diff_unpublished = [f for f in unpublished_findings if f.get("in_diff", True)]
+    eligible = filter_findings_for_publish(
+        in_diff_unpublished, severity_threshold=severity_threshold
     )
-    selection = PublishSelection(
-        findings,
-        destination="github",
-        re_review=is_re_review,
-        head_sha=head_sha,
-        earlier=_state_errors(state, "review_earlier_finding_ids") if apps_only else (),
-        carried_over=resolved_carried_over,
+
+    severity_rank = SEVERITY_ORDER[severity_threshold]
+    eligible_ids = {f.get("id") for f in eligible}
+    additional_findings_count = sum(
+        1
+        for f in in_diff_unpublished
+        if f.get("id") not in eligible_ids
+        and f.get("status", "open") == "open"
+        and SEVERITY_ORDER.get(f.get("severity", "low"), 0) < severity_rank
     )
-    open_unpublished = selection.open
-    eligible = selection.eligible
 
     inline_comments: list[dict[str, Any]] = []
     eligible_with_payload: list[tuple[Finding, dict[str, Any]]] = []
@@ -593,18 +375,6 @@ async def _publish_review_async(
             continue
         inline_comments.append(payload)
         eligible_with_payload.append((finding, payload))
-
-    if apps_only and not inline_comments and not app_results:
-        return {
-            "success": True,
-            "review_id": None,
-            "surfaced_count": 0,
-            "skipped_empty_re_review": True,
-        }
-
-    keeps_verdict = (
-        not gives_verdict and not open_unpublished and not approval_errors and not config_errors
-    )
 
     # With nothing new to surface, skip the "no issues found" summary if Open
     # SWE has already reviewed this PR — the user already saw the previous
@@ -619,10 +389,6 @@ async def _publish_review_async(
     if (
         assessment is None
         and not inline_comments
-        and not app_results
-        and not approval_errors
-        and not config_errors
-        and not skills_unavailable
         and await _open_swe_already_reviewed(
             thread_id=thread_id,
             owner=owner,
@@ -642,12 +408,7 @@ async def _publish_review_async(
         await PullRequest(owner=owner, repo=repo, number=pr_number).link_review(
             reviewer_thread_id=thread_id, head_sha=head_sha, finding_count=0
         )
-        await set_reviewer_thread_metadata(
-            thread_id,
-            last_reviewed_sha=head_sha,
-            last_reviewed_base_sha=base_sha,
-            last_reviewed_run_id=reviewer_run_id,
-        )
+        await set_reviewer_thread_metadata(thread_id, last_reviewed_sha=head_sha)
         await _record_reviewer_usage(
             thread_id=thread_id,
             owner=owner,
@@ -656,17 +417,6 @@ async def _publish_review_async(
             head_sha=head_sha,
             findings=await list_findings_async(thread_id),
         )
-        withdrawal = ApprovalWithdrawal(
-            owner=owner, repo=repo, number=pr_number, keep_head=keeps_verdict
-        )
-        await withdrawal.attempt(token=token)
-        if not keeps_verdict:
-            await PullRequestApproval.record_auto_approval(owner, repo, pr_number, "")
-        # The withdrawal's read of the reviews spares listing them again when Robin has none.
-        if not withdrawal.found_no_change_requests:
-            await _withdraw_open_swe_change_requests(
-                owner=owner, repo=repo, pr_number=pr_number, token=token
-            )
         await clear_review_started_comment(thread_id=thread_id, owner=owner, repo=repo, token=token)
         conclusion, check_title, check_summary = review_check_conclusion(0)
         await settle_review_check_run(
@@ -685,125 +435,45 @@ async def _publish_review_async(
             "hidden_count": max(len(open_unpublished), 0),
             "resolved_thread_count": resolved_thread_count,
             "skipped_empty_re_review": True,
-            "reviewed_head_sha": head_sha,
         }
 
     approved = (
         not dry_run
         and assessment is not None
         and assessment.decision == "would_approve"
-        and await approval_allowed_for_diff(
-            owner=owner,
-            repo=repo,
-            pr_number=pr_number,
-            base_sha=base_sha,
-            head_sha=head_sha,
-            token=token,
+        and await approval_allowed_for_head(
+            owner=owner, repo=repo, pr_number=pr_number, head_sha=head_sha, token=token
         )
     )
-    # Withdraws an approval of a head that moved if this publish stops before its own withdrawal.
-    publication = (
-        ApprovalWithdrawal(
-            owner=owner,
-            repo=repo,
-            number=pr_number,
-            expected_base_sha=base_sha,
-            publication_id=uuid7(),
-            publication_head_sha=head_sha,
-        )
-        if approved
-        else None
-    )
-    publication_guard = await publication.queue() if publication is not None else None
-    # Robin can't approve a pull request it authored; its decision stands in for the approval.
-    self_approved = False
-    request_changes = bool(config_errors)
-    # The pending review deleted to make way for this one, once one was.
-    cleared_pending_review: int | None = None
-    team_review_marker = (
-        TeamPublication.marker(thread_id, reviewer_run_id)
-        if not apps_only and reviewer_run_id
-        else None
-    )
-    # GitHub forbids approving or requesting changes on your own pull request; comment instead.
+    # GitHub forbids self-approval; publish the assessment as an advisory comment instead.
     for _ in range(2):
         review_body = render_review_body(
             pr_number=pr_number,
             surfaced_count=len(inline_comments),
             trace_url=review_trace_url,
             ui_url=review_ui_url,
+            additional_findings_count=additional_findings_count,
             assessment=assessment,
             approved=approved,
             dry_run=dry_run,
-            approval_errors=approval_errors,
-            config_errors=config_errors,
-            skills_unavailable=skills_unavailable,
-            app_results=app_results,
-            apps_only=apps_only,
-            team_review_marker=team_review_marker,
         )
-        if approved and publication is not None:
-            review_body = f"{review_body}\n\n{publication.publication_marker}"
-        review_request: dict[str, Any] = {
-            "owner": owner,
-            "repo": repo,
-            "pr_number": pr_number,
-            "head_sha": head_sha,
-            "body": review_body,
-            "inline_comments": inline_comments,
-            "token": token,
-            "event": "APPROVE" if approved else "REQUEST_CHANGES" if request_changes else "COMMENT",
-        }
-        try:
-            review_response = await post_pull_request_review(**review_request)
-        except GitHubAuthError:
-            await ApprovalWithdrawal.cancel_guard(publication_guard)
-            raise
+
+        review_response = await post_pull_request_review(
+            owner=owner,
+            repo=repo,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            body=review_body,
+            inline_comments=inline_comments,
+            token=token,
+            event="APPROVE" if approved else "COMMENT",
+        )
         if (
-            cleared_pending_review is None
+            approved
             and isinstance(review_response, dict)
-            and review_response.get("_error_kind") == "pending_review"
+            and review_response.get("_error_kind") == "self_approval"
         ):
-            # A pending review of Robin's own blocks every review it posts until it's gone.
-            try:
-                cleared_pending_review = await PendingReviewBlock.clear(
-                    owner=owner, repo=repo, pr_number=pr_number, token=token
-                )
-                try:
-                    review_response = await post_pull_request_review(**review_request)
-                except GitHubAuthError:
-                    await ApprovalWithdrawal.cancel_guard(publication_guard)
-                    raise
-                if (
-                    isinstance(review_response, dict)
-                    and "_error" in review_response
-                    and review_response.get("_error_kind")
-                    not in {"self_review", "unresolved_anchor"}
-                ):
-                    raise PendingReviewBlock(
-                        f"Failed to POST PR review after deleting pending review "
-                        f"{cleared_pending_review}: {review_response['_error']}",
-                        draft_cleared=True,
-                    )
-            except PendingReviewBlock as block:
-                if isinstance(review_response, dict):
-                    await ApprovalWithdrawal.cancel_rejected_guard(
-                        publication_guard, review_response.get("_status")
-                    )
-                return await block.report(
-                    thread_id=thread_id, owner=owner, repo=repo, pr_number=pr_number, token=token
-                )
-        if isinstance(review_response, dict):
-            publication_guard = await ApprovalWithdrawal.cancel_rejected_guard(
-                publication_guard, review_response.get("_status")
-            )
-        if (
-            (approved or request_changes)
-            and isinstance(review_response, dict)
-            and review_response.get("_error_kind") == "self_review"
-        ):
-            self_approved = approved
-            approved = request_changes = False
+            approved = False
         else:
             break
     # If GitHub rejected the batch because one or more inline comments anchor
@@ -815,16 +485,6 @@ async def _publish_review_async(
         isinstance(review_response, dict)
         and review_response.get("_error_kind") == "unresolved_anchor"
     ):
-        live_head: str | None = None
-        try:
-            async with GitHubClient.connect(token=token) as github:
-                live_head = await github.repo(owner, repo).pull_request(pr_number).head_sha()
-        except httpx2.HTTPError, ValueError:
-            logger.warning(
-                "Could not read live PR head after 422 unresolved_anchor",
-                extra={"repository": f"{owner}/{repo}", "pr_number": pr_number},
-                exc_info=True,
-            )
         valid_with_payload, dropped_ids = await _filter_against_pr_diff(
             eligible_with_payload,
             owner=owner,
@@ -833,25 +493,6 @@ async def _publish_review_async(
             token=token,
             state=state,
         )
-        if live_head and live_head != head_sha:
-            return {
-                "success": False,
-                "published": False,
-                "error_kind": "head_superseded",
-                "reviewed_head_sha": head_sha,
-                "live_head_sha": live_head,
-                "error": (
-                    f"Failed to POST PR review: PR head moved from {head_sha[:12]} to "
-                    f"{live_head[:12]} while reviewing, so GitHub rejected inline comments "
-                    f"for {head_sha[:12]} ({review_response['_error']})"
-                ),
-                "unresolvable_findings": dropped_ids,
-                "hint": (
-                    f"The pull request is now at {live_head[:12]}, not {head_sha[:12]}. "
-                    "Do not retry against the superseded commit. "
-                    "Wait for or run a re-review on the new head."
-                ),
-            }
         if dropped_ids and valid_with_payload:
             retry_inline = [p for _, p in valid_with_payload]
             retry_body = render_review_body(
@@ -859,12 +500,7 @@ async def _publish_review_async(
                 surfaced_count=len(retry_inline),
                 trace_url=review_trace_url,
                 ui_url=review_ui_url,
-                approval_errors=approval_errors,
-                config_errors=config_errors,
-                skills_unavailable=skills_unavailable,
-                app_results=app_results,
-                apps_only=apps_only,
-                team_review_marker=team_review_marker,
+                additional_findings_count=additional_findings_count,
             )
             retry_response = await post_pull_request_review(
                 owner=owner,
@@ -874,7 +510,6 @@ async def _publish_review_async(
                 body=retry_body,
                 inline_comments=retry_inline,
                 token=token,
-                event="REQUEST_CHANGES" if request_changes else "COMMENT",
             )
             if isinstance(retry_response, dict) and "_error" not in retry_response:
                 review_response = retry_response
@@ -889,7 +524,6 @@ async def _publish_review_async(
                 )
                 return {
                     "success": False,
-                    "published": False,
                     "error": f"Failed to POST PR review: {retry_error}",
                     "unresolvable_findings": dropped_ids,
                     "hint": (
@@ -904,7 +538,6 @@ async def _publish_review_async(
             # agent stops retrying with the same args.
             return {
                 "success": False,
-                "published": False,
                 "error": f"Failed to POST PR review: {review_response['_error']}",
                 "unresolvable_findings": dropped_ids,
                 "hint": (
@@ -915,7 +548,6 @@ async def _publish_review_async(
     if isinstance(review_response, dict) and "_error" in review_response:
         return {
             "success": False,
-            "published": False,
             "error": f"Failed to POST PR review: {review_response['_error']}",
         }
     if review_response is None:
@@ -923,45 +555,9 @@ async def _publish_review_async(
         # but keep a clear signal if it does so the agent doesn't retry blindly.
         return {
             "success": False,
-            "published": False,
             "error": "Failed to POST PR review: no response from GitHub",
         }
     review_id = review_response.get("id") if isinstance(review_response, dict) else None
-    if approved and not unresolvable_findings and not isinstance(review_id, int):
-        return {"success": False, "published": False, "error": "GitHub did not return a review ID"}
-    # The anchor retry above posts a plain comment, so only the first post can be an approval.
-    approval_id = (
-        review_id if approved and not unresolvable_findings and isinstance(review_id, int) else None
-    )
-    if not apps_only:
-        withdrawal = ApprovalWithdrawal(
-            owner=owner,
-            repo=repo,
-            number=pr_number,
-            keep_head=approval_id is not None or keeps_verdict,
-            expected_base_sha=base_sha if approval_id is not None or self_approved else None,
-            review_id=review_id if isinstance(review_id, int) else None,
-        )
-        live_head = await withdrawal.attempt(token=token)
-        await ApprovalWithdrawal.cancel_guard(publication_guard)
-        if live_head != head_sha:
-            approval_id = None
-            approved = False
-        kept = approval_id is not None or (
-            self_approved
-            and live_head == head_sha
-            and not unresolvable_findings
-            and isinstance(review_id, int)
-        )
-        if not keeps_verdict:
-            await PullRequestApproval.record_auto_approval(
-                owner, repo, pr_number, head_sha if kept else ""
-            )
-        # The withdrawal's read of the reviews spares listing them again when Robin has none.
-        if not config_errors and not withdrawal.found_no_change_requests:
-            await _withdraw_open_swe_change_requests(
-                owner=owner, repo=repo, pr_number=pr_number, token=token
-            )
 
     if assessment is not None and isinstance(review_id, int) and not unresolvable_findings:
         # GitHub already accepted the review; a storage failure must not prompt a duplicate post.
@@ -972,21 +568,19 @@ async def _publish_review_async(
                 )
                 if isinstance(current_run_id, str) and current_run_id:
                     langgraph_run_id = current_run_id
-            await PublishedAssessment(
-                **assessment.model_dump(),
-                review_id=review_id,
-                owner=owner,
-                repo=repo,
-                pr_number=pr_number,
-                approved=approved,
-                dry_run=dry_run,
-                run_id=langgraph_run_id,
-                thread_id=thread_id,
-                policy_sha256=PublishedAssessment.policy_digest(
-                    policy if isinstance(policy, str) else None
+            await ASSESSMENTS.put(
+                str(review_id),
+                PublishedAssessment(
+                    **assessment.model_dump(),
+                    review_id=review_id,
+                    owner=owner,
+                    repo=repo,
+                    pr_number=pr_number,
+                    approved=approved,
+                    dry_run=dry_run,
+                    run_id=langgraph_run_id,
                 ),
-                skills_unavailable=skills_unavailable,
-            ).save()
+            )
             await set_reviewer_thread_metadata(thread_id, extra={"review_assessment_id": review_id})
         except Exception:
             logger.exception("Failed to save published assessment", extra={"review_id": review_id})
@@ -1018,7 +612,6 @@ async def _publish_review_async(
             inline_with_payload=eligible_with_payload,
             comment_records=comment_records,
             langgraph_run_id=langgraph_run_id,
-            unresolvable_ids=unresolvable_findings,
         )
 
     if review_id is not None and inline_comments:
@@ -1046,17 +639,6 @@ async def _publish_review_async(
         token=token,
         findings=await list_findings_async(thread_id),
     )
-
-    if apps_only:
-        added: dict[str, Any] = {
-            "success": True,
-            "review_id": review_id,
-            "surfaced_count": len(inline_comments),
-            "resolved_thread_count": resolved_thread_count,
-        }
-        if unresolvable_findings:
-            added["unresolvable_findings"] = unresolvable_findings
-        return added
 
     try:
         await PullRequest(owner=owner, repo=repo, number=pr_number).link_review(
@@ -1090,12 +672,7 @@ async def _publish_review_async(
             surfaced_count=len(inline_comments),
         )
 
-    await set_reviewer_thread_metadata(
-        thread_id,
-        last_reviewed_sha=head_sha,
-        last_reviewed_base_sha=base_sha,
-        last_reviewed_run_id=reviewer_run_id,
-    )
+    await set_reviewer_thread_metadata(thread_id, last_reviewed_sha=head_sha)
     await _record_reviewer_usage(
         thread_id=thread_id,
         owner=owner,
@@ -1120,7 +697,6 @@ async def _publish_review_async(
         "success": True,
         "review_id": review_id,
         "surfaced_count": len(inline_comments),
-        "reviewed_head_sha": head_sha,
         "hidden_count": max(len(open_unpublished) - len(inline_comments), 0),
         "resolved_thread_count": resolved_thread_count,
     }
@@ -1131,43 +707,6 @@ async def _publish_review_async(
             "call update_finding to fix or resolve them."
         )
     return result
-
-
-async def _withdraw_open_swe_change_requests(
-    *, owner: str, repo: str, pr_number: int, token: str
-) -> None:
-    """Dismiss Robin's change requests once the configuration they flagged is valid."""
-    try:
-        async with GitHubClient.connect(token=token) as github:
-            refused = await (
-                github.repo(owner, repo)
-                .pull_request(pr_number)
-                .withdraw_open_swe_approvals(
-                    reason="The Robin configuration in this pull request is valid now.",
-                    state="changes_requested",
-                )
-            )
-    except httpx2.HTTPError, ValueError:
-        logger.warning(
-            "Could not list Open SWE change requests to withdraw",
-            extra={"repository": f"{owner}/{repo}", "pr_number": pr_number},
-            exc_info=True,
-        )
-        return
-    if refused:
-        logger.error(
-            "Open SWE change requests for valid configuration are still standing",
-            extra={
-                "repository": f"{owner}/{repo}",
-                "pr_number": pr_number,
-                "github_review_ids": refused,
-            },
-        )
-
-
-def _state_errors(state: dict[str, Any] | None, key: str) -> list[str]:
-    errors = state.get(key) if state else None
-    return [error for error in errors if isinstance(error, str)] if isinstance(errors, list) else []
 
 
 async def _open_swe_already_reviewed(
@@ -1181,7 +720,7 @@ async def _open_swe_already_reviewed(
 ) -> bool:
     """Decide whether to suppress a duplicate empty "no issues found" summary.
 
-    Suppress only when we are *certain* a prior Robin review exists, so a
+    Suppress only when we are *certain* a prior Open SWE review exists, so a
     transient GitHub failure never causes a double-post:
 
     - ``is_re_review`` is a durable signal (the dispatching webhook set it from
@@ -1201,6 +740,10 @@ async def _open_swe_already_reviewed(
         return True
     exists = await open_swe_review_exists(owner=owner, repo=repo, pr_number=pr_number, token=token)
     return exists is True
+
+
+def _has_publication_identity(finding: Finding) -> bool:
+    return bool(comment_ids_for_finding(finding)) or review_id_for_finding(finding) is not None
 
 
 async def _backfill_findings_from_pr_threads(
@@ -1286,7 +829,7 @@ def _comment_id_by_finding_id(
 ) -> dict[str, int]:
     """Map each surfaced finding id to its GitHub comment id via the marker.
 
-    The embedded Robin marker is the *only* source of truth. Every comment
+    The embedded Open SWE marker is the *only* source of truth. Every comment
     this reviewer posts carries a ``<!-- open-swe-review-comment {...} -->``
     marker keyed by finding id (see ``render_inline_comment_body``), so the
     match is exact. The old ``(path, line, body)`` fallback collided whenever
@@ -1320,7 +863,6 @@ async def _record_review_publication(
     inline_with_payload: list[tuple[Finding, dict[str, Any]]],
     comment_records: list[dict[str, Any]],
     langgraph_run_id: str | None,
-    unresolvable_ids: Collection[str] = (),
 ) -> None:
     """Stamp the review id and inline comment ids onto findings in one write.
 
@@ -1350,11 +892,6 @@ async def _record_review_publication(
         )
         or changed
     )
-    dropped = set(unresolvable_ids)
-    for finding in latest:
-        if finding.get("id") in dropped and finding.get("in_diff", True):
-            finding["in_diff"] = False
-            changed = True
     if changed:
         await replace_findings(thread_id, latest)
 
@@ -1367,15 +904,27 @@ async def _resolve_diff_line_set(
     token: str,
     state: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, set[int]]] | None:
-    """Fetch the live PR diff line set, falling back to cached state only if the fetch fails."""
-    diff_text = await fetch_pr_diff(owner=owner, repo=repo, pr_number=pr_number, token=token)
-    if diff_text is not None:
-        return await asyncio.to_thread(compute_diff_line_set, diff_text)
+    """Return the new-side line set for the PR diff, fetching it if needed.
+
+    Reviewer runs clear ``configurable['diff_line_set']`` before the agent
+    starts (so ``add_finding`` trusts the agent's anchors), which means the
+    publish-time retry path can't rely on it being populated. Fetch the PR's
+    unified diff from the GitHub REST API and recompute the line set on the
+    fly. Returns ``None`` if the fetch fails — caller treats that as "we
+    can't tell which finding is bad, don't retry blindly".
+    """
     if isinstance(state, dict):
         state_cached = state.get("diff_line_set")
         if isinstance(state_cached, dict):
             return state_cached
-    return RunConfig.from_runtime().diff_line_set
+    cached = RunConfig.from_runtime().diff_line_set
+    if cached is not None:
+        return cached
+
+    diff_text = await fetch_pr_diff(owner=owner, repo=repo, pr_number=pr_number, token=token)
+    if diff_text is None:
+        return None
+    return compute_diff_line_set(diff_text)
 
 
 async def _filter_against_pr_diff(
@@ -1450,10 +999,10 @@ async def _maybe_post_slack_completion_reply(
         return
 
     if surfaced_count == 0:
-        headline = "*Robin Review*: No issues found."
+        headline = "*Open SWE Review*: No issues found."
     else:
         issue_word = "issue" if surfaced_count == 1 else "issues"
-        headline = f"*Robin Review* found {surfaced_count} potential {issue_word}."
+        headline = f"*Open SWE Review* found {surfaced_count} potential {issue_word}."
 
     review_url = f"https://github.com/{owner}/{repo}/pull/{pr_number}"
     if isinstance(review_id, int):

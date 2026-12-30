@@ -1,24 +1,21 @@
-"""One-off questions: the "Explain This" message shortcut and `@Robin /btw`.
+"""One-off questions: the `/oswe` slash command and `@Open SWE /btw`.
 
 Each invocation gets an agent thread of its own, private to the asker and stamped
-``unlisted`` so one-off questions never fill anyone's thread list. "Explain This"
-answers ephemerally with the usual `Open in Robin` link, and continuing it on the web
-clears that stamp. `/btw` answers in the Slack thread for everyone, without a link, and
+``unlisted`` so one-off questions never fill anyone's thread list. `/oswe` answers
+ephemerally with the usual `Open in Web` link, and continuing it on the web clears
+that stamp. `/btw` answers in the Slack thread for everyone, without a link, and
 never touches the agent thread that Slack thread already maps to.
 """
 
 import logging
 import re
 import uuid
-from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel
 
-from openswe.dispatch import dispatch_agent_run, dispatch_input
-from openswe.input_messages import RunInput
+from openswe.dispatch import dispatch_agent_run
 from openswe.prompts import prompt
-from openswe.slack import forks
 from openswe.slack.channels import SlackChannel
 from openswe.slack.client import (
     acknowledge_slack_command,
@@ -32,18 +29,19 @@ from openswe.slack.client import (
     remove_slack_reaction,
     replace_slack_command_message,
 )
-from openswe.slack.parsed_message import SlackAction
 from openswe.slack.payloads import SlackChannelContext, SlackMessage
-from openswe.slack.request import SlackRequest
 from openswe.slack.thinking import settle_slack_thread_status
-from openswe.slack.webhook import SlackAuthorization
+from openswe.slack.webhook import workspace_scoped_default_repo
 from openswe.source_context import SlackThreadRef, SourceContext
+from openswe.users import User
+from openswe.utils.message_commands import parse_mention_command
 from openswe.webhooks import common
+from openswe.workspaces.routing import resolve_workspace
 
 logger = logging.getLogger(__name__)
 
-ASK_COMMAND = "/robin"
-BY_THE_WAY_COMMAND = SlackAction.BY_THE_WAY.value
+ASK_COMMAND = "/oswe"
+BY_THE_WAY_COMMAND = "/btw"
 _CONTEXT_FENCE_RE = re.compile(r"<(\s*/?\s*untrusted_slack_context)", re.IGNORECASE)
 MAX_QUESTION_CHARS = 2000
 CHANNEL_CONTEXT_MESSAGE_LIMIT = 30
@@ -53,13 +51,12 @@ CHANNEL_CONTEXT_MAX_TOKENS = 5000
 _CHANNEL_CONTEXT_MAX_CHARS = CHANNEL_CONTEXT_MAX_TOKENS * 4
 _CHANNEL_CONTEXT_TRIMMED = "[earlier messages omitted to stay inside the context budget]"
 _NO_CHANNEL_CONTEXT = "(unavailable — this is not a public channel, or it has no messages)"
-_CHANNEL_REFUSAL = "Robin cannot answer questions in this channel."
-_START_FAILURE = "Robin could not start that request. Try again in a moment."
-_SHORTCUT_ACKNOWLEDGEMENT = "Working on it — I’ll send a separate reply, visible only to you."
+_CHANNEL_REFUSAL = "Open SWE cannot answer questions in this channel."
+_START_FAILURE = "Open SWE could not start that request. Try again in a moment."
 _ACKNOWLEDGEMENT = "Working on it — the answer will replace this message, visible only to you."
-_BY_THE_WAY_USAGE = "Ask a question after it: `@Robin /btw how does thread routing work?`"
+_BY_THE_WAY_USAGE = "Ask a question after it: `@Open SWE /btw how does thread routing work?`"
 _BY_THE_WAY_TOO_LONG = (
-    "That question is too long for `/btw`. Tag Robin without `/btw` to start a thread instead."
+    "That question is too long for `/btw`. Tag Open SWE without `/btw` to start a thread instead."
 )
 
 
@@ -71,12 +68,17 @@ class SlackAskRequest(BaseModel):
     command: str = ASK_COMMAND
     team_id: str = ""
     response_url: str = ""
-    selected_message: str = ""
     # `/btw` only: the Slack thread the public answer goes to, and the mention's own ts.
     reply_thread_ts: str = ""
     message_ts: str = ""
-    # The thread this question's thread starts with, whose Slack messages it holds.
-    held_thread_id: str = ""
+
+    @staticmethod
+    def by_the_way_question(text: str, bot_user_id: str) -> str | None:
+        """The question in an `@Open SWE /btw ...` mention; None when it is not one."""
+        parsed = parse_mention_command(
+            text, BY_THE_WAY_COMMAND, bot_user_id, common.SLACK_BOT_USERNAME
+        )
+        return parsed[0] if parsed is not None else None
 
     @property
     def by_the_way(self) -> bool:
@@ -86,34 +88,6 @@ class SlackAskRequest(BaseModel):
     def in_slack_thread(self) -> bool:
         """Whether `/btw` was sent as a reply, so the thread rather than the channel is context."""
         return self.by_the_way and self.reply_thread_ts != self.message_ts
-
-
-@dataclass(frozen=True)
-class AskChannelRun:
-    """A `/btw` run, prepared for MDA's Slack channel to start on the question's own thread."""
-
-    input: RunInput
-    configurable: dict[str, Any]
-
-
-@dataclass
-class _AskRunCapture:
-    run: AskChannelRun | None = None
-
-
-def by_the_way_request(request: SlackRequest) -> SlackAskRequest:
-    """The `/btw` question a request handed to MDA's Slack channel asks, on its own thread."""
-    return SlackAskRequest(
-        channel_id=request.channel_id,
-        user_id=request.user_id,
-        question=request.by_the_way or "",
-        thread_id=request.thread_id or "",
-        command=BY_THE_WAY_COMMAND,
-        team_id=request.team_id,
-        reply_thread_ts=request.thread_ts,
-        message_ts=request.original_message_ts,
-        held_thread_id=request.held_thread_id,
-    )
 
 
 def ask_thread_id(channel_id: str, user_id: str, invocation: str) -> str:
@@ -152,28 +126,20 @@ async def _channel_context(channel_id: str) -> str:
     return await _budgeted_transcript(messages)
 
 
-async def _thread_context(channel_id: str, thread_ts: str, held: set[str]) -> str:
-    """The Slack thread `/btw` was sent in, oldest trimmed away until it fits the budget.
-
-    A question forked from the thread's conversation has the messages the agent got
-    there (``held``), so only the rest are quoted.
-    """
+async def _thread_context(channel_id: str, thread_ts: str) -> str:
+    """The Slack thread `/btw` was sent in, oldest trimmed away until it fits the budget."""
     raw = await fetch_slack_thread_messages(channel_id, thread_ts)
     messages = [
         message
         for item in raw
-        if (message := SlackMessage.parse(item)) is not None
-        and not message.is_noise
-        and message.ts not in held
+        if (message := SlackMessage.parse(item)) is not None and not message.is_noise
     ]
     return await _budgeted_transcript(messages)
 
 
 async def _request_context(request: SlackAskRequest) -> str:
     if request.in_slack_thread:
-        holder = request.held_thread_id or request.thread_id
-        held = await forks.held_timestamps(holder) if holder else set()
-        context = await _thread_context(request.channel_id, request.reply_thread_ts, held)
+        context = await _thread_context(request.channel_id, request.reply_thread_ts)
     else:
         context = await _channel_context(request.channel_id)
     return _CONTEXT_FENCE_RE.sub(r"&lt;\1", context)
@@ -215,20 +181,39 @@ async def _refuse(request: SlackAskRequest, text: str) -> None:
     )
 
 
-async def _process_slack_ask(
-    request: SlackAskRequest, *, channel_run: _AskRunCapture | None = None
-) -> None:
+async def _runnable_login(request: SlackAskRequest, login: str | None, email: str) -> str | None:
+    """The GitHub login to run as, or None once the asker has been asked to link one."""
+    if login:
+        try:
+            if await common.get_valid_access_token(login):
+                return login
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not resolve a GitHub token for %s", login, exc_info=True)
+    has_record = False
+    if login:
+        try:
+            has_record = await common.has_access_token_record(login)
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not check the GitHub token record for %s", login, exc_info=True)
+    await _settle_thinking_status(request)
+    await common.post_account_link_prompt(
+        request.channel_id,
+        request.reply_thread_ts,
+        request.user_id,
+        email or None,
+        reason="revoked" if has_record else "unlinked",
+        ephemeral=True,
+    )
     if request.response_url:
-        await acknowledge_slack_command(
-            request.response_url,
-            _SHORTCUT_ACKNOWLEDGEMENT if request.selected_message else _ACKNOWLEDGEMENT,
-        )
+        await clear_slack_command_message(request.response_url)
+    return None
+
+
+async def _process_slack_ask(request: SlackAskRequest) -> None:
+    if request.response_url:
+        await acknowledge_slack_command(request.response_url, _ACKNOWLEDGEMENT)
     if request.by_the_way:
-        # MDA's Slack channel shows a run it starts as working itself.
-        if channel_run is None:
-            await add_slack_reaction(
-                request.channel_id, request.message_ts, "hourglass_flowing_sand"
-            )
+        await add_slack_reaction(request.channel_id, request.message_ts, "hourglass_flowing_sand")
         if not request.question:
             await _refuse(request, _BY_THE_WAY_USAGE)
             return
@@ -241,36 +226,35 @@ async def _process_slack_ask(
         return
 
     user_name, user_email = await _slack_user_profile(request.user_id)
-    authorization = await SlackAuthorization.resolve(request.user_id)
-    if (needed := authorization.needed) is not None:
-        await _settle_thinking_status(request)
-        await common.post_account_link_prompt(
-            request.channel_id,
-            request.reply_thread_ts,
-            request.user_id,
-            user_email or None,
-            reason=needed.reason,
-            langsmith=True,
-        )
-        if request.response_url:
-            await clear_slack_command_message(request.response_url)
+    login = await _runnable_login(
+        request,
+        await User.login_for_slack(request.user_id)
+        or (await User.login_for_email(user_email) if user_email else None),
+        user_email,
+    )
+    if login is None:
         return
-    identity = authorization.identity
-    login = authorization.github_login
 
     thread_id = request.thread_id
-    resolution = (
-        common.SlackRepoResolution()
-        if not login
-        else await common.get_slack_repo_config(
-            request.channel_id,
-            "",
-            slack_user_id=request.user_id,
-            channel_context=channel_context,
-            thread_id=thread_id,
-        )
+    # A repository the channel names owns the routing decision, so it has to be
+    # resolved before the workspace is.
+    resolution = await common.get_slack_repo_config(
+        request.channel_id,
+        "",
+        slack_user_id=request.user_id,
+        channel_context=channel_context,
+        thread_id=thread_id,
     )
+    workspace = (
+        await resolve_workspace(
+            repo=resolution.routing_repo,
+            slack_channel_id=request.channel_id,
+            login=login,
+        )
+    ).slug
     resolved_repo = resolution.repo
+    if resolved_repo is not None and not resolution.explicit:
+        resolved_repo = await workspace_scoped_default_repo(resolved_repo, workspace)
     repo = resolved_repo.model_dump() if resolved_repo else None
     slack_thread = SlackThreadRef(
         channel_id=request.channel_id,
@@ -294,13 +278,13 @@ async def _process_slack_ask(
         thread_id,
         source="slack",
         repo_config=repo,
-        github_login=login or "",
+        github_login=login,
         user_email=user_email,
         title=request.question,
         source_context=source_context,
+        workspace=workspace,
         visibility="private",
-        owner_login=identity.subject if identity else "",
-        identity=identity,
+        owner_login=login,
         unlisted=True,
     )
     if not persisted:
@@ -311,31 +295,21 @@ async def _process_slack_ask(
         **source_context.dump(),
         "repo": repo,
         "source": "slack",
+        "github_login": login,
         "user_email": user_email,
+        "workspace": workspace,
+        "environment": workspace,
     }
-    authorization.configure(configurable)
     run_prompt = prompt(
-        "runs/slack-explain"
-        if request.selected_message
-        else "runs/slack-by-the-way"
-        if request.by_the_way
-        else "runs/slack-ask",
+        "runs/slack-by-the-way" if request.by_the_way else "runs/slack-ask",
         command=request.command,
         asked_by=user_name or f"<@{request.user_id}>",
         request=request.question,
-        selected_message=_CONTEXT_FENCE_RE.sub(r"&lt;\1", request.selected_message),
-        message_ts=request.message_ts,
         channel_id=request.channel_id,
         channel_name=_channel_label(channel_context),
         in_slack_thread=request.in_slack_thread,
         channel_context=await _request_context(request) or _NO_CHANNEL_CONTEXT,
     )
-    if channel_run is not None:
-        channel_run.run = AskChannelRun(
-            input=await dispatch_input(run_prompt, "slack", configurable),
-            configurable=configurable,
-        )
-        return
     await dispatch_agent_run(thread_id, run_prompt, configurable, source="slack", thread_title=None)
     logger.info(
         "Started a one-off Slack question run",
@@ -345,18 +319,6 @@ async def _process_slack_ask(
             "by_the_way": request.by_the_way,
         },
     )
-
-
-async def prepare_ask_channel_run(request: SlackAskRequest) -> AskChannelRun | None:
-    """The run a `/btw` question starts, without starting it; ``None`` when it starts none.
-
-    Everything else happens as for the backend's own: the asker hears a refusal or the
-    prompt to connect an account privately, and the question's thread gets its metadata.
-    MDA's Slack channel starts the run (``openswe.slack.channel``).
-    """
-    capture = _AskRunCapture()
-    await _process_slack_ask(request, channel_run=capture)
-    return capture.run
 
 
 async def process_slack_ask(request: SlackAskRequest) -> None:

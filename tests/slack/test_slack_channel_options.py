@@ -1,19 +1,17 @@
 """The channel directory behind the workspace Slack picker."""
 
+import asyncio
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import HTTPException
 from slack_sdk.errors import SlackApiError
 
-from openswe.jobs import queue
-from openswe.slack import channel_options, channels, dashboard_routes
-from openswe.slack.channels import ChannelLookupUnavailable, SlackChannel
-from openswe.users import User, UserPreferencesPatch
-from openswe.users.preferences import InvalidPersonalListeningChannel
+from openswe.slack import channel_options, dashboard_routes
+from openswe.utils import ttl_cache
 
 
 def _rate_limited(retry_after: str) -> SlackApiError:
@@ -36,7 +34,6 @@ class _FakeClient:
             "users_conversations": [],
             "conversations_list": [],
         }
-        self.info: dict[str, dict[str, Any]] = {}
 
     async def _page(self, method: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         self.calls[method].append(kwargs)
@@ -51,22 +48,24 @@ class _FakeClient:
     async def conversations_list(self, **kwargs: Any) -> dict[str, Any]:
         return await self._page("conversations_list", kwargs)
 
-    async def conversations_info(self, *, channel: str) -> dict[str, Any]:
-        return {"channel": self.info[channel]}
-
 
 def _install(monkeypatch: pytest.MonkeyPatch, client: _FakeClient) -> list[float]:
     @asynccontextmanager
     async def fake_slack_client(**_kwargs: Any):
         yield client
 
-    monkeypatch.setattr(channels.SlackClient, "bot", fake_slack_client)
+    monkeypatch.setattr(channel_options.SlackClient, "bot", fake_slack_client)
     slept: list[float] = []
+    real_sleep = asyncio.sleep
 
     async def fake_sleep(seconds: float) -> None:
+        # Record the wait but still yield once: the module patches the asyncio
+        # module itself, and tests rely on a zero sleep to let deferred
+        # callbacks run.
         slept.append(seconds)
+        await real_sleep(0)
 
-    monkeypatch.setattr(channels.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(channel_options.asyncio, "sleep", fake_sleep)
     return slept
 
 
@@ -78,11 +77,9 @@ _MEMBER_PAGE = {
 }
 
 
-@pytest.mark.usefixtures("registry_db")
-async def test_a_walk_lists_what_slack_shows_and_unlists_what_it_no_longer_does(
+async def test_merges_the_bots_channels_with_the_public_directory_and_caches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    await SlackChannel.save_all({"id": "C0GONE", "name": "deleted-since", "is_member": True})
     client = _FakeClient(
         [_MEMBER_PAGE],
         [
@@ -95,211 +92,88 @@ async def test_a_walk_lists_what_slack_shows_and_unlists_what_it_no_longer_does(
                 ],
                 "response_metadata": {"next_cursor": "page-2"},
             },
-            _rate_limited("30"),
             {
                 "channels": [
-                    {"id": "C3", "name": "Community", "is_member": False, "num_members": True},
+                    {"id": "C3", "name": "community", "is_member": False, "num_members": True},
                 ],
                 "response_metadata": {"next_cursor": ""},
             },
         ],
     )
-    slept = _install(monkeypatch, client)
-
-    await channel_options.sync_directory()
+    _install(monkeypatch, client)
 
     directory = await channel_options.list_slack_channels()
+
+    assert directory.partial is False
     assert [option.id for option in directory.channels] == ["C3", "C2", "G1"]
-    assert slept == [30.0]
-    assert client.calls["conversations_list"][2]["cursor"] == "page-2"
     # users.conversations does not say is_member; membership is what it lists.
     assert directory.channels[2].is_member is True and directory.channels[2].is_private is True
     assert directory.channels[1].num_members == 2310
-    # Slack's own spelling is shown; a boolean where Slack promised a count is not a count.
-    assert directory.channels[0].name == "Community"
+    # A boolean where Slack promised a count is not a count.
     assert directory.channels[0].num_members is None and directory.channels[0].is_member is False
-    # The gone channel keeps its row for the records that reference it.
-    assert (await SlackChannel._row("C0GONE")) is not None
+    assert client.calls["conversations_list"][0]["limit"] == 1000
+    assert client.calls["conversations_list"][0]["exclude_archived"] is True
+    assert client.calls["conversations_list"][1]["cursor"] == "page-2"
 
+    # A second browse within the TTL is served from cache.
+    assert await channel_options.list_slack_channels() == directory
+    assert len(client.calls["conversations_list"]) == 2
+    assert len(client.calls["users_conversations"]) == 1
 
-@pytest.mark.usefixtures("registry_db")
-async def test_a_walk_cut_short_unlists_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    await SlackChannel.save_all({"id": "C1", "name": "kept"})
-    _install(
-        monkeypatch,
-        _FakeClient(
-            [],
-            [
-                SlackApiError(
-                    "boom",
-                    SimpleNamespace(
-                        status_code=200, data={"ok": False, "error": "internal_error"}, headers={}
-                    ),
-                )
-            ],
-        ),
+    client.pages["users_conversations"].append(_MEMBER_PAGE)
+    client.pages["conversations_list"].append(
+        {"channels": [{"id": "C4", "name": "new-channel", "is_member": False}]}
     )
-
-    with pytest.raises(SlackApiError):
-        await channel_options.sync_directory()
-
-    assert [option.id for option in (await channel_options.list_slack_channels()).channels] == [
-        "C1"
-    ]
+    refreshed = await channel_options.list_slack_channels(refresh=True)
+    assert [option.id for option in refreshed.channels] == ["C4", "G1"]
+    assert await channel_options.list_slack_channels() == refreshed
+    assert len(client.calls["conversations_list"]) == 3
 
 
-@pytest.mark.usefixtures("registry_db")
-async def test_channel_events_keep_the_directory_current(monkeypatch: pytest.MonkeyPatch) -> None:
-    client = _FakeClient([], [])
-    _install(monkeypatch, client)
-    await SlackChannel.save_all({"id": "C1", "name": "old-name"}, {"id": "C2", "name": "doomed"})
-
-    client.info["C1"] = {"id": "C1", "name": "new-name", "is_member": True}
-    await SlackChannel.observe("channel_rename", "C1")
-    await SlackChannel.observe("channel_archive", "C2")
-
-    directory = await channel_options.list_slack_channels()
-    assert [(option.id, option.name) for option in directory.channels] == [("C1", "new-name")]
-    assert (await SlackChannel.resolve("#new-name")) is not None
-
-
-async def test_cached_display_name_survives_metadata_expiry(
+async def test_a_partial_directory_is_retried_on_schedule_however_often_it_is_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    known = SlackChannel.from_payload({"id": "C1", "name": "engineering"})
-    assert known is not None
-    known.fetched_at = datetime.fromtimestamp(0, UTC)
-    monkeypatch.setattr(SlackChannel, "_row", AsyncMock(return_value=known))
-    _install(monkeypatch, _FakeClient([], []))
-
-    assert await SlackChannel.name_for("C1") == "engineering"
-
-
-@pytest.mark.parametrize("reference", ["C12345678", "#reviews", "#stale-reviews"])
-@pytest.mark.parametrize("failure", ["rate_limited", "timeout", "not_found"])
-async def test_channel_resolution_distinguishes_transient_failures(
-    monkeypatch: pytest.MonkeyPatch, reference: str, failure: str
-) -> None:
-    known = SlackChannel.from_payload({"id": "C12345678", "name": "stale-reviews"})
-    assert known is not None
-    known.fetched_at = datetime.fromtimestamp(0, UTC)
-    monkeypatch.setattr(SlackChannel, "cached", AsyncMock(return_value=None))
-    monkeypatch.setattr(
-        SlackChannel,
-        "_row_named",
-        AsyncMock(return_value=known if reference == "#stale-reviews" else None),
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(ttl_cache, "_now", lambda: clock["now"])
+    client = _FakeClient(
+        [_MEMBER_PAGE, _MEMBER_PAGE],
+        [
+            _rate_limited("30"),
+            {
+                "channels": [{"id": "C2", "name": "oss-help", "is_member": False}],
+                "response_metadata": {"next_cursor": ""},
+            },
+        ],
     )
-    error = (
-        _rate_limited("30")
-        if failure == "rate_limited"
-        else TimeoutError()
-        if failure == "timeout"
-        else SlackApiError(
-            "channel_not_found",
-            SimpleNamespace(status_code=200, data={"error": "channel_not_found"}, headers={}),
-        )
-    )
-    client = _FakeClient([], [error])
-    client.conversations_info = AsyncMock(side_effect=error)
     _install(monkeypatch, client)
 
-    if failure == "not_found":
-        assert await SlackChannel.resolve(reference, raise_unavailable=True) is None
-    else:
-        with pytest.raises(ChannelLookupUnavailable) as raised:
-            await SlackChannel.resolve(reference, raise_unavailable=True)
-        assert raised.value.retry_after == (30 if failure == "rate_limited" else 60)
+    assert (await channel_options.list_slack_channels()).partial is True
+    await asyncio.sleep(0)  # the shorter expiry lands on the next loop iteration
+
+    clock["now"] += 30
+    assert (await channel_options.list_slack_channels()).partial is True
+    assert len(client.calls["conversations_list"]) == 1
+
+    # Past the short expiry the stale directory is served once more while a
+    # refresh runs in the background; the next read has the full list.
+    clock["now"] += 40
+    assert (await channel_options.list_slack_channels()).partial is True
+    await asyncio.gather(*ttl_cache._REFRESH_TASKS.values())
+    assert len(client.calls["conversations_list"]) == 2
+    directory = await channel_options.list_slack_channels()
+
+    assert [option.id for option in directory.channels] == ["C2", "G1"]
+    assert directory.partial is False
 
 
-@pytest.mark.usefixtures("registry_db")
-async def test_directory_search_filters_ranks_and_caps_results() -> None:
-    from sqlalchemy import update
+async def test_a_repeating_cursor_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = {"channels": [], "response_metadata": {"next_cursor": "loop"}}
+    _install(monkeypatch, _FakeClient([page, page, page], []))
 
-    from openswe.database import postgres
+    with pytest.raises(HTTPException) as excinfo:
+        await channel_options.list_slack_channels()
 
-    public = {
-        "is_channel": True,
-        "is_private": False,
-        "is_archived": False,
-        "is_ext_shared": False,
-        "is_pending_ext_shared": False,
-        "is_im": False,
-        "is_mpim": False,
-    }
-    await SlackChannel.save_all(
-        {**public, "id": "CNAME", "name": "database-help", "num_members": 1},
-        {
-            **public,
-            "id": "CDESC",
-            "name": "help",
-            "purpose": {"value": "Database"},
-            "num_members": 100,
-        },
-        {**public, "id": "CTOPIC", "name": "questions", "topic": "DATABASE", "num_members": 30},
-        {**public, "id": "CPRIVATE", "name": "database-private", "is_private": True},
-        {**public, "id": "CARCHIVE", "name": "database-old", "is_archived": True},
-        {**public, "id": "CEXT", "name": "database-external", "is_ext_shared": True},
-        {**public, "id": "CPENDING", "name": "database-pending", "is_pending_ext_shared": True},
-        {**public, "id": "CUNKNOWN", "name": "database-unknown", "is_private": "false"},
-        {**public, "id": "CMISSING", "name": "database-missing", "is_ext_shared": None},
-        {**public, "id": "CDM", "name": "database-dm", "is_im": True},
-        {**public, "id": "CMPIM", "name": "database-mpim", "is_mpim": True},
-        {**public, "id": "CUNLISTED", "name": "database-unlisted"},
-    )
-    async with postgres.session() as session:
-        await session.execute(
-            update(SlackChannel).where(SlackChannel.id == "CUNLISTED").values(listed=False)
-        )
-
-    results = await SlackChannel.search_directory("DaTaBaSe unrelated")
-    assert [channel.id for channel in results] == ["CNAME", "CDESC", "CTOPIC"]
-    assert len(await SlackChannel.search_directory("database", limit=0)) == 1
-    assert not await SlackChannel.search_directory("   ")
-    assert not await SlackChannel.search_directory("%")
-    assert not await SlackChannel.search_directory("_")
-    await SlackChannel.save_all(
-        {**public, "id": "CBOTH", "name": "database", "purpose": "help", "num_members": 1},
-        {
-            **public,
-            "id": "CTWO",
-            "name": "questions",
-            "purpose": "database help",
-            "num_members": 100,
-        },
-    )
-    assert [
-        channel.id for channel in (await SlackChannel.search_directory("database help"))[:3]
-    ] == [
-        "CNAME",
-        "CDESC",
-        "CBOTH",
-    ]
-    assert [
-        channel.id for channel in (await SlackChannel.search_directory("database questions"))[:2]
-    ] == [
-        "CTWO",
-        "CTOPIC",
-    ]
-
-    await SlackChannel.save_all(
-        *({**public, "id": f"C{i}", "name": f"database-{i}", "num_members": i} for i in range(30))
-    )
-    assert len(await SlackChannel.search_directory("database", limit=1000)) == 25
-
-
-@pytest.mark.usefixtures("registry_db")
-async def test_refreshing_brings_the_next_walk_forward(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
-    await channel_options.ensure_directory_sync()
-    assert (await channel_options.list_slack_channels()).refreshing is True
-
-    [walk] = await queue.claim_due(1)
-    await walk.finish()
-    assert (await channel_options.list_slack_channels()).refreshing is False
-
-    await channel_options.refresh_directory(by=None)
-    assert (await channel_options.list_slack_channels()).refreshing is True
-    assert [job.id for job in await queue.claim_due(1)] == [walk.id]
+    assert excinfo.value.status_code == 502
 
 
 @pytest.mark.parametrize("admin", [True, False])
@@ -326,62 +200,3 @@ async def test_private_channels_are_listed_for_admins_only(
     assert [channel.id for channel in listed.channels] == (
         ["C0PUBLIC", "G0PRIVATE"] if admin else ["C0PUBLIC"]
     )
-
-
-@pytest.mark.usefixtures("registry_db")
-async def test_personal_listening_picker_and_save_use_the_same_eligibility(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "openswe.users.models.is_authorized_github_login", AsyncMock(return_value=True)
-    )
-    user = await User.sign_in("github", "42", login="ada")
-    user = await user.link("slack", "UADA", team_id="T1")
-    base = {
-        "name": "personal",
-        "creator": "UADA",
-        "is_archived": False,
-        "is_ext_shared": False,
-        "is_pending_ext_shared": False,
-        "is_private": True,
-        "is_im": False,
-        "is_mpim": False,
-    }
-    page = {
-        "channels": [
-            {**base, "id": "C123OWNED"},
-            {**base, "id": "C123OTHER", "creator": "UOTHER"},
-            {**base, "id": "C123EXT", "is_ext_shared": True},
-            {**base, "id": "C123PENDING", "is_pending_ext_shared": True},
-            {**base, "id": "C123UNKNOWN", "is_ext_shared": None},
-        ],
-    }
-    user_page = {
-        "channels": [
-            *page["channels"],
-            {**base, "id": "C123UNJOINED", "is_private": False, "is_channel": True},
-        ],
-    }
-    client = _FakeClient([user_page, page] * 8, [])
-    _install(monkeypatch, client)
-
-    offered = [
-        channel.id async for channel in SlackChannel.personal_listening_channels(user.slack_user_id)
-    ]
-    assert offered == ["C123OWNED"]
-    for channel_id in (
-        "C123OTHER",
-        "C123EXT",
-        "C123PENDING",
-        "C123UNKNOWN",
-        "C123LEFT",
-        "C123UNJOINED",
-    ):
-        with pytest.raises(InvalidPersonalListeningChannel):
-            await user.merge_preferences(
-                UserPreferencesPatch(personal_listening_channel_id=channel_id)
-            )
-    await user.merge_preferences(UserPreferencesPatch(personal_listening_channel_id="C123OWNED"))
-    assert await User.personally_listens_in("UADA", "C123OWNED")
-    await user.merge_preferences(UserPreferencesPatch(personal_listening_channel_id=""))
-    assert not await User.personally_listens_in("UADA", "C123OWNED")

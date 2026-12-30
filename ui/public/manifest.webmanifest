@@ -1,7 +1,7 @@
 {
   "id": "./",
-  "name": "Robin",
-  "short_name": "Robin",
+  "name": "Open SWE",
+  "short_name": "Open SWE",
   "description": "Open-source coding agents for Slack, Linear, and GitHub.",
   "start_url": "./",
   "scope": "./",

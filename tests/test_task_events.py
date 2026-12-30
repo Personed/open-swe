@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -9,17 +9,18 @@ from uuid import uuid4
 from xml.etree import ElementTree
 
 import pytest
-from runtime_api.catalog import InboxSpec
-from sqlalchemy import text, update
+from langchain.agents.middleware.types import AgentState, ModelRequest, ModelResponse
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph.runtime import Runtime
+from sqlalchemy import delete, func, select, update
 
 from openswe import completion
 from openswe.database import postgres
-from openswe.jobs import queue
 from openswe.tasks import events, presentation, store
 from openswe.tasks import messages as task_messages
 from openswe.tasks.messages import TaskMessage
 from openswe.tasks.presentation import TaskEventMetadata
-from openswe.threads.inbox import ThreadInbox
 
 _WORKER = "86186b55-1999-52e2-bf4b-ca3de907043e"
 _COORDINATOR = "3b8f4848-78b4-45d5-a617-3f4610feff4d"
@@ -91,10 +92,6 @@ def worker_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     monkeypatch.setattr(events.EventSubscription, "deliver_to", AsyncMock())
     monkeypatch.setattr(TaskMessage, "deliver", AsyncMock())
-    # No run in these tests stopped for a person.
-    client = SimpleNamespace(threads=AsyncMock(), runs=AsyncMock())
-    client.threads.get_history.return_value = []
-    monkeypatch.setattr(events, "langgraph_client", lambda: client)
     return context
 
 
@@ -128,11 +125,9 @@ async def test_result_uses_completed_payload_and_invocation_not_newer_thread_sta
     client.threads.get_state.assert_not_awaited()
 
 
-@pytest.mark.parametrize("unreadable", [False, True])
 async def test_worker_failure_details_return_to_its_task_coordinator(
     worker_context: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
-    unreadable: bool,
 ) -> None:
     from openswe.tasks import service
 
@@ -142,24 +137,14 @@ async def test_worker_failure_details_return_to_its_task_coordinator(
         _WORKER,
         "run",
         "error",
-        {
-            "metadata": None,
-            "kwargs": {"context": {"origin": "github"}},
-            "error": {"error": "SandboxGoneError", "message": "Shared sandbox deleted"},
-            **({"values": "unreadable checkpoint"} if unreadable else {}),
-        },
+        {"error": {"error": "SandboxGoneError", "message": "Shared sandbox deleted"}},
     )
     task, recipient, delivery_id, content = notify.await_args.args
     display = notify.await_args.kwargs["task_event"]
     assert isinstance(display, TaskEventMetadata)
     assert recipient == _COORDINATOR
     assert delivery_id == f"finished:{_WORKER}:run"
-    assert notify.await_args.kwargs["origin"] == "github"
-    assert display.content == (
-        "The worker finished, but its final answer could not be read. Inspect the worker thread."
-        if unreadable
-        else "SandboxGoneError: Shared sandbox deleted"
-    )
+    assert display.content == "SandboxGoneError: Shared sandbox deleted"
     assert display.kind == "completion"
     assert display.status == "error"
     assert display.sender_role == "worker"
@@ -227,13 +212,15 @@ async def test_worker_text_cannot_close_its_untrusted_boundary(
     assert len(enclosed) == 0
 
 
-async def test_persistence_failure_fails_webhook_after_usage_telemetry(
+async def test_persistence_failure_fails_webhook_after_usage_and_transcript_settlement(
     worker_context: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from openswe.tasks import service
 
     finalized = AsyncMock()
+    settled = AsyncMock()
     monkeypatch.setattr(completion, "_finalize_agent_usage_telemetry", finalized)
+    monkeypatch.setattr(completion, "_settle_transcript_turn", settled)
     monkeypatch.setattr(service, "notify", AsyncMock(side_effect=ConnectionError("database down")))
     with pytest.raises(ConnectionError, match="database down"):
         await completion.handle_run_completion(
@@ -245,35 +232,7 @@ async def test_persistence_failure_fails_webhook_after_usage_telemetry(
             }
         )
     finalized.assert_awaited_once()
-
-
-async def test_a_worker_run_paused_for_a_person_is_not_reported_as_finished(
-    worker_context: SimpleNamespace,  # noqa: ARG001
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from openswe.tasks import service
-
-    paused = {"run-paused": True, "run-done": False}
-
-    async def history(
-        thread_id: str, *, limit: int, metadata: dict[str, str]
-    ) -> list[dict[str, object]]:
-        waiting = paused[metadata["run_id"]]
-        # LangGraph reports a pending interrupt on the checkpoint's task.
-        return [{"tasks": [{"interrupts": [{"value": "Approve the push?"}] if waiting else []}]}]
-
-    client = SimpleNamespace(threads=AsyncMock(), runs=AsyncMock())
-    client.threads.get_history.side_effect = history
-    monkeypatch.setattr(events, "langgraph_client", lambda: client)
-    notify = AsyncMock()
-    monkeypatch.setattr(service, "notify", notify)
-
-    # The server reports a run stopped on interrupt() as a success, like a finished one.
-    answered = {"values": {"messages": [{"type": "ai", "content": "Login passes"}]}}
-    assert await events.worker_finished(_WORKER, "run-paused", "success", answered)
-    notify.assert_not_awaited()
-    assert await events.worker_finished(_WORKER, "run-done", "success", answered)
-    assert notify.await_args.kwargs["task_event"].content == "Login passes"
+    settled.assert_awaited_once()
 
 
 @pytest.mark.parametrize("status", ["interrupted", "error"])
@@ -283,13 +242,12 @@ async def test_cancelled_worker_only_reports_interruption_without_restarting_owe
     from openswe.tasks import service
 
     monkeypatch.setattr(
-        store.TaskDelegation,
-        "get",
-        AsyncMock(return_value=SimpleNamespace(cancelled=True, silenced=False)),
+        store.TaskDelegation, "get", AsyncMock(return_value=SimpleNamespace(cancelled=True))
     )
     notify = AsyncMock()
     monkeypatch.setattr(service, "notify", notify)
     monkeypatch.setattr(completion, "_finalize_agent_usage_telemetry", AsyncMock())
+    monkeypatch.setattr(completion, "_settle_transcript_turn", AsyncMock())
     result = await completion.handle_run_completion(
         {"thread_id": _WORKER, "run_id": "run", "status": status, "error": "Cancelled"}
     )
@@ -302,9 +260,8 @@ async def test_cancelled_worker_only_reports_interruption_without_restarting_owe
 
 
 @pytest.mark.parametrize("busy", [False, True])
-@pytest.mark.parametrize("native_worker", [False, True])
 async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_coordinator(
-    registry_db: None, monkeypatch: pytest.MonkeyPatch, busy: bool, native_worker: bool
+    registry_db: None, monkeypatch: pytest.MonkeyPatch, busy: bool
 ) -> None:
     from openswe.tasks import service
 
@@ -312,6 +269,7 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
         _COORDINATOR,
         _WORKER,
         title="Repair login",
+        workspace="default",
         instructions="Fix login",
         model="openai:gpt-5.5",
         effort="high",
@@ -319,9 +277,9 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
     client = SimpleNamespace(threads=AsyncMock())
     client.threads.get.return_value = {"status": "busy" if busy else "idle"}
     client.threads.get_state.return_value = {"values": {"messages": []}}
-    client.threads.get_history.return_value = []
-    monkeypatch.setattr(events, "langgraph_client", lambda: client)
     dispatched: list[dict[str, object]] = []
+    attempted_turns: list[object] = []
+    inherited_turn = str(uuid4())
     fail_first_wake = not busy
 
     async def dispatch(thread_id: str, assistant_id: str, **kwargs: object) -> dict[str, str]:
@@ -330,8 +288,7 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
         assert kwargs["multitask_strategy"] == "enqueue"
         config = kwargs["config"]
         assert isinstance(config, dict)
-        assert config["configurable"]["origin"] == "github"
-        assert config["configurable"]["source"] == "slack"
+        attempted_turns.append(config["configurable"]["transcript_turn_id"])
         if fail_first_wake:
             fail_first_wake = False
             raise ConnectionError("temporary dispatch failure")
@@ -342,32 +299,17 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
     monkeypatch.setattr(task_messages, "dispatch_client", lambda: client)
     monkeypatch.setattr(task_messages, "create_durable_run", dispatch)
     monkeypatch.setattr(
-        service,
-        "recipient_config",
-        AsyncMock(
-            return_value={
-                "source": "slack",
-                "origin": "slack",
-            }
-        ),
+        service, "recipient_config", AsyncMock(return_value={"transcript_turn_id": inherited_turn})
     )
     monkeypatch.setattr(events.EventSubscription, "deliver_to", AsyncMock())
-    payload = {
-        **(
-            {"kwargs": {"context": {"origin": "github"}}}
-            if native_worker
-            else {"metadata": {"origin": "github"}}
-        ),
-        "values": {"messages": [{"type": "ai", "content": _RESULT}]},
-    }
+    payload = {"values": {"messages": [{"type": "ai", "content": _RESULT}]}}
     if not busy:
         with pytest.raises(ConnectionError, match="temporary dispatch failure"):
             await events.worker_finished(_WORKER, "run", "success", payload)
-        assert len(await TaskMessage.owed(_COORDINATOR)) == 1
+        assert len(await TaskMessage.owed(_COORDINATOR, [])) == 1
     assert await events.worker_finished(_WORKER, "run", "success", payload)
-    (original,) = await TaskMessage.owed(_COORDINATOR)
+    (original,) = await TaskMessage.owed(_COORDINATOR, [])
     assert "Login passes" in original.content
-    assert original.run_config["origin"] == "github"
     assert len(dispatched) == (0 if busy else 1)
 
     async with postgres.session() as session:
@@ -377,14 +319,15 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
             .values(matched_at=datetime.now(UTC) - timedelta(days=3))
         )
     assert await events.worker_finished(_WORKER, "run", "success", payload)
-    (retried,) = await TaskMessage.owed(_COORDINATOR)
+    (retried,) = await TaskMessage.owed(_COORDINATOR, [])
     assert retried.id == original.id
-    assert retried.run_config["origin"] == "github"
     assert len(dispatched) == (0 if busy else 1)
 
     if busy:
         client.threads.get.return_value = {"status": "idle"}
         monkeypatch.setattr(completion, "_finalize_agent_usage_telemetry", AsyncMock())
+        monkeypatch.setattr(completion, "_settle_transcript_turn", AsyncMock())
+        monkeypatch.setattr(completion, "_start_run_for_pending_follow_ups", AsyncMock())
         monkeypatch.setattr(completion, "_handle_successful_run", AsyncMock())
         subscriptions = AsyncMock()
         monkeypatch.setattr(events.EventSubscription, "deliver_to", subscriptions)
@@ -393,6 +336,8 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
         )
         subscriptions.assert_awaited_once_with(_COORDINATOR, "enqueue")
     assert len(dispatched) == 1
+    assert inherited_turn not in attempted_turns
+    assert len(set(attempted_turns)) == len(attempted_turns)
     display = TaskEventMetadata.model_validate(retried.task_event)
     assert display.content == _RESULT
     assert display.status == "success"
@@ -402,71 +347,14 @@ async def test_duplicate_completion_delivers_one_durable_result_to_idle_or_busy_
     assert isinstance(envelope, str)
     serialized = ElementTree.fromstring(envelope)
     assert TaskEventMetadata.model_validate_json(serialized.attrib["task_event"]) == display
-    await TaskMessage.received(_COORDINATOR, [retried.id])
-    assert await TaskMessage.owed(_COORDINATOR) == []
+    assert await TaskMessage.owed(_COORDINATOR, messages) == []
+    client.threads.get_state.return_value = {"values": {"messages": messages}}
     client.threads.get.return_value = {"status": "idle"}
     assert await events.worker_finished(_WORKER, "run", "success", payload)
     assert len(dispatched) == 1
     assert await events.worker_finished(_WORKER, "next-run", "success", payload)
     assert len(dispatched) == 2
-
-
-@pytest.mark.parametrize("failure", ["lookup", "dispatch"])
-async def test_failed_task_message_retries_settle_without_abandoning_later_messages(
-    registry_db: None, monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
-    from openswe.jobs.kinds import WORKER
-
-    task, _ = await store.Task.reserve_worker(
-        _COORDINATOR,
-        _WORKER,
-        title="Repair login",
-        instructions="Fix login",
-        model="openai:gpt-5.5",
-        effort="high",
-    )
-    message = TaskMessage(
-        task_id=task.id,
-        thread_id=_WORKER,
-        delivery_id="follow-up",
-        content="Check logout too",
-        run_config={},
-    )
-    async with postgres.session() as session:
-        await message.record(session)
-    client = SimpleNamespace(threads=AsyncMock())
-    client.threads.get.return_value = {"status": "idle"}
-    if failure == "lookup":
-        client.threads.get.side_effect = ConnectionError("runtime unavailable")
-    monkeypatch.setattr(task_messages, "dispatch_client", lambda: client)
-    monkeypatch.setattr(
-        task_messages,
-        "create_durable_run",
-        AsyncMock(side_effect=ConnectionError("runtime unavailable")),
-    )
-    with pytest.raises(ConnectionError, match="runtime unavailable"):
-        await TaskMessage.deliver(_WORKER, "enqueue")
-    (retry,) = await queue.find({"kind": task_messages.RETRY_JOB_KIND})
-    assert retry.key is not None
-    later = TaskMessage(
-        task_id=task.id,
-        thread_id=_WORKER,
-        delivery_id="later-follow-up",
-        content="Check password reset too",
-        run_config={},
-    )
-    async with postgres.session() as session:
-        await later.record(session)
-    for _ in range(queue.MAX_ATTEMPTS):
-        if await queue.get(retry.key) is None:
-            break
-        await queue.run_now(retry.key)
-        assert await WORKER.run_due() == 1
-    assert await queue.find({"kind": task_messages.RETRY_JOB_KIND}) == []
-    assert await TaskMessage.pending_threads([_WORKER]) == {_WORKER}
-    await TaskMessage.received(_WORKER, [later.id])
-    assert await TaskMessage.pending_threads([_WORKER]) == set()
-    assert [owed.id for owed in await TaskMessage.owed(_WORKER)] == [message.id]
+    assert attempted_turns[-1] != attempted_turns[-2]
 
 
 async def test_task_message_retention_preserves_owed_work_and_deduplicates_pruned_results(
@@ -476,6 +364,7 @@ async def test_task_message_retention_preserves_owed_work_and_deduplicates_prune
         _COORDINATOR,
         _WORKER,
         title="Repair login",
+        workspace="default",
         instructions="Fix login",
         model="openai:gpt-5.5",
         effort="high",
@@ -496,16 +385,17 @@ async def test_task_message_retention_preserves_owed_work_and_deduplicates_prune
         await session.execute(
             update(TaskMessage).values(matched_at=datetime.now(UTC) - timedelta(days=30))
         )
-    await TaskMessage.received(_COORDINATOR, [delivered.id])
-    assert await TaskMessage.owed(_COORDINATOR) == []
+    checkpoint = TaskMessage.messages([delivered])
+    assert await TaskMessage.owed(_COORDINATOR, checkpoint) == []
     async with postgres.session() as session:
         await session.execute(
             update(TaskMessage)
             .where(TaskMessage.id == delivered.id)
             .values(delivered_at=datetime.now(UTC) - timedelta(days=30))
         )
-    assert [message.id for message in await TaskMessage.owed(_WORKER)] == [pending.id]
+    assert [message.id for message in await TaskMessage.owed(_WORKER, [])] == [pending.id]
     async with postgres.session() as session:
+        assert await session.get(TaskMessage, delivered.id) is None
         replay = TaskMessage(
             task_id=task.id,
             thread_id=_COORDINATOR,
@@ -513,22 +403,22 @@ async def test_task_message_retention_preserves_owed_work_and_deduplicates_prune
             content="Done",
             run_config={},
         )
-        assert await replay.record(session)
+        await replay.record(session)
     assert replay.id == delivered.id
+    assert await TaskMessage.owed(_COORDINATOR, checkpoint) == []
 
 
-@pytest.mark.parametrize(
-    ("thread_id", "missing_task_message"), [(_COORDINATOR, False), (_WORKER, True)]
-)
-async def test_repaired_task_thread_checkpoints_owed_messages_once(
-    registry_db: None,
-    thread_id: str,
-    missing_task_message: bool,
+@pytest.mark.parametrize("thread_id", [_COORDINATOR, _WORKER])
+async def test_running_task_thread_checkpoints_owed_messages_once(
+    registry_db: None, monkeypatch: pytest.MonkeyPatch, thread_id: str
 ) -> None:
+    from openswe.middleware import task_coordination
+
     task, _ = await store.Task.reserve_worker(
         _COORDINATOR,
         _WORKER,
         title="Repair login",
+        workspace="default",
         instructions="Fix login",
         model="openai:gpt-5.5",
         effort="high",
@@ -540,35 +430,94 @@ async def test_repaired_task_thread_checkpoints_owed_messages_once(
         content="Check logout too",
         run_config={},
     )
-    if not missing_task_message:
-        async with postgres.session() as session:
-            await message.record(session)
-    async with postgres.transaction() as conn:
-        if missing_task_message:
-            await conn.execute(text("DROP TABLE task_message"))
-        await conn.execute(text("DELETE FROM alembic_version"))
-        await conn.execute(
-            text(
-                "INSERT INTO alembic_version (version_num) VALUES ('6f06bbadfc02'), ('a823229a905f')"
-            )
-        )
-        await conn.run_sync(
-            postgres.upgrade, postgres.load_migrations(), postgres.SCHEMA, "7d34d8e5b6a3"
-        )
-    if missing_task_message:
-        async with postgres.session() as session:
-            await message.record(session)
-    inbox = ThreadInbox(thread_id)
-    spec = InboxSpec(events=True)
+    async with postgres.session() as session:
+        await message.record(session)
+    context = await store.TaskMembership.context_for_thread(thread_id)
+    middleware = task_coordination.TaskCoordinationMiddleware(thread_id, "owner", True, context)
+    monkeypatch.setattr(task_coordination, "maybe_refresh_proxy_token", AsyncMock())
 
-    taken = await inbox.read(spec)
-    assert taken.messages[-1]["id"] == f"event-match:{message.id}"
-    assert "Check logout too" in taken.messages[-1]["content"]
-    await inbox.receive(events=taken.events)
-    assert (await inbox.read(spec)).messages == []
+    delivered = await middleware.abefore_model({"messages": []}, Runtime())
+    assert delivered is not None
+    assert delivered["messages"][-1]["id"] == f"event-match:{message.id}"
+    assert "Check logout too" in delivered["messages"][-1]["content"]
+    checkpoint: AgentState = {"messages": []}
+    for entry in delivered["messages"]:
+        content = entry["content"]
+        assert isinstance(content, str)
+        checkpoint["messages"].append(HumanMessage(content=content, id=entry.get("id")))
+    assert await middleware.abefore_model(checkpoint, Runtime()) is None
     async with postgres.session() as session:
         saved = await session.get_one(TaskMessage, message.id)
         assert saved.delivered_at is not None
+
+
+async def test_first_spawn_adds_task_context_without_changing_system_prompt(
+    registry_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openswe.middleware import task_coordination
+
+    middleware = task_coordination.TaskCoordinationMiddleware(_COORDINATOR, "owner", True, None)
+    lookup = AsyncMock(
+        side_effect=AssertionError("Run preference must not be reread per model call")
+    )
+    monkeypatch.setattr(task_coordination, "task_coordination_enabled", lookup)
+    request = ModelRequest(
+        model=FakeListChatModel(responses=["ok"]),
+        messages=[HumanMessage(content="Repair login")],
+        system_message=SystemMessage(content="Existing instructions"),
+    )
+    received: list[ModelRequest] = []
+
+    async def handler(request: ModelRequest) -> ModelResponse:
+        received.append(request)
+        return ModelResponse(result=[AIMessage(content="ok")])
+
+    await middleware.awrap_model_call(request, handler)
+    task, _ = await store.Task.reserve_worker(
+        _COORDINATOR,
+        _WORKER,
+        title="Repair login",
+        workspace="default",
+        instructions="Fix login",
+        model="openai:gpt-5.5",
+        effort="high",
+    )
+    await middleware.awrap_model_call(request, handler)
+    assert received[0].system_message == received[1].system_message
+    assert received[1].system_message is not None
+    assert str(task.id) not in received[1].system_message.text
+    assert str(task.id) in received[1].messages[-1].text
+    assert _COORDINATOR in received[1].messages[-1].text
+    assert len(received[0].messages) + 1 == len(received[1].messages)
+
+
+async def test_workspace_deletion_cascades_through_tasks_and_messages(registry_db: None) -> None:
+    from openswe.workspaces.rows import WorkspaceRow
+
+    workspace = WorkspaceRow(slug="task-cascade", name="Task cascade")
+    async with postgres.session() as session:
+        session.add(workspace)
+    task, _ = await store.Task.reserve_worker(
+        _COORDINATOR,
+        _WORKER,
+        title="Repair login",
+        workspace=workspace.slug,
+        instructions="Fix login",
+        model="openai:gpt-5.5",
+        effort="high",
+    )
+    async with postgres.session() as session:
+        await TaskMessage(
+            task_id=task.id,
+            thread_id=_WORKER,
+            delivery_id="assignment",
+            content="Fix login",
+            run_config={},
+        ).record(session)
+        await session.execute(delete(WorkspaceRow).where(WorkspaceRow.id == workspace.id))
+    async with postgres.session() as session:
+        for model in (store.Task, store.TaskMembership, store.TaskDelegation, TaskMessage):
+            assert await session.scalar(select(func.count()).select_from(model)) == 0
 
 
 @pytest.mark.parametrize("strategy", ["enqueue", "interrupt"])
@@ -580,18 +529,19 @@ async def test_subscription_delivery_waiting_on_worker_cancel_cannot_launch(
     from openswe.webhooks.event_log import LoggedEvent
     from openswe.webhooks.event_matches import EventMatch
     from openswe.webhooks.event_subscriptions import EventSubscription, EventSummary
-    from tests.conftest import serve_threads_from
 
     task, delegation = await store.Task.reserve_worker(
         _COORDINATOR,
         _WORKER,
         title="Repair login",
+        workspace="default",
         instructions="Fix login",
         model="openai:gpt-5.5",
         effort="high",
     )
     subscription = await EventSubscription(
         thread_id=_WORKER,
+        workspace_id=task.workspace_id,
         multitask_strategy=strategy,
         run_config={"thread_id": _WORKER},
         expires_at=datetime.now(UTC) + timedelta(hours=1),
@@ -602,6 +552,7 @@ async def test_subscription_delivery_waiting_on_worker_cancel_cannot_launch(
         delivery_id="finished-ci",
         received_at=datetime.now(UTC),
         user_id=None,
+        workspace_id=task.workspace_id,
         repository_id=None,
         pull_request_id=None,
         payload={"check_suite": {"conclusion": "success"}},
@@ -623,13 +574,12 @@ async def test_subscription_delivery_waiting_on_worker_cancel_cannot_launch(
         return []
 
     dispatch = AsyncMock()
-    monkeypatch.setattr(event_matches.EventAudience, "allows", AsyncMock(return_value=True))
     monkeypatch.setattr(event_matches, "dispatch_client", dispatch_client)
-    serve_threads_from(monkeypatch, client.threads.get)
     monkeypatch.setattr(event_matches, "create_durable_run", dispatch)
     monkeypatch.setattr(service, "owned_worker", AsyncMock(return_value=(task, delegation)))
-    monkeypatch.setattr(service, "live_runs", live_runs)
+    monkeypatch.setattr(service, "live_worker_runs", live_runs)
     monkeypatch.setattr(service, "worker_status", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "interrupt_transcript_turns", AsyncMock())
     monkeypatch.setattr(service, "cancel_thread_wakeups", AsyncMock())
 
     await service.control_worker(service.Actor(_COORDINATOR, "owner"), _WORKER, "cancel")
@@ -637,152 +587,5 @@ async def test_subscription_delivery_waiting_on_worker_cancel_cannot_launch(
     dispatch.assert_not_awaited()
     event.delivery_id = "late-ci"
     assert not await subscription.match(event, EventSummary.of(event))
-    assert await EventMatch.owed(_WORKER) == []
+    assert await EventMatch.owed(_WORKER, []) == []
     assert await EventSubscription.for_thread(_WORKER) == []
-
-
-@pytest.mark.parametrize("scoped, wake_budget", [(False, True), (True, True), (True, False)])
-async def test_event_match_run_records_what_woke_the_thread(
-    monkeypatch: pytest.MonkeyPatch, scoped: bool, wake_budget: bool
-) -> None:
-    from openswe.webhooks import event_matches
-    from openswe.webhooks.event_matches import EventMatch
-
-    @asynccontextmanager
-    async def transaction() -> AsyncIterator[AsyncMock]:
-        yield AsyncMock()
-
-    client = SimpleNamespace(threads=AsyncMock())
-    client.threads.get.return_value = {"status": "idle"}
-    owed = [
-        EventMatch(
-            thread_id=_WORKER,
-            source=source,
-            delivery_id=delivery_id,
-            content="CI finished",
-            run_config={"thread_id": _WORKER},
-        )
-        for source, delivery_id in [("sandbox", "monitor-1"), ("github", "ci-done")]
-    ]
-    bob, carol = str(uuid4()), str(uuid4())
-    if scoped:
-        owed[0].run_config["background_requester_id"] = bob
-        owed.extend(
-            EventMatch(
-                thread_id=_WORKER,
-                source="sandbox",
-                delivery_id=f"monitor-{number}",
-                content="Command finished",
-                run_config={"thread_id": _WORKER, "background_requester_id": requester},
-            )
-            for number, requester in [(2, carol), (3, bob)]
-        )
-    for match in owed:
-        match.delivery_attempts = 0
-    dispatch = AsyncMock()
-    monkeypatch.setattr(postgres, "transaction", transaction)
-    monkeypatch.setattr(postgres, "session", transaction)
-    monkeypatch.setattr(event_matches, "dispatch_client", lambda: client)
-    monkeypatch.setattr(EventMatch, "owed", AsyncMock(return_value=owed))
-    monkeypatch.setattr(EventMatch, "_pending", AsyncMock(return_value=owed))
-    monkeypatch.setattr(event_matches, "create_durable_run", dispatch)
-    monkeypatch.setattr(
-        event_matches.MONITOR_WAKES,
-        "used",
-        AsyncMock(return_value=("human-turn", 0 if wake_budget else 10)),
-    )
-    monkeypatch.setattr(event_matches.MONITOR_WAKES, "record", AsyncMock())
-
-    scopes = [bob, None, carol] if scoped and wake_budget else [None]
-    for scope in scopes:
-        expected = [m for m in owed if m.run_config.get("background_requester_id") == scope]
-        assert await EventMatch.deliver(_WORKER, "enqueue") is True
-        delivered = dispatch.await_args.kwargs
-        metadata = delivered["metadata"]
-        assert metadata["kind"] == "event_match"
-        assert metadata["event_source"] == expected[-1].source
-        assert metadata["event_match_ids"] == [str(match.id) for match in expected]
-        assert delivered["input"]["messages"] == EventMatch.messages(expected)
-        assert delivered["config"]["configurable"].get("background_requester_id") == scope
-        owed[:] = [match for match in owed if match not in expected]
-    assert await EventMatch.deliver(_WORKER, "enqueue") is False
-
-
-@pytest.mark.parametrize("case", ["interrupt", "refused", "uncertain"])
-async def test_event_match_delivery_starts_the_scope_that_can_run(
-    monkeypatch: pytest.MonkeyPatch, case: Literal["interrupt", "refused", "uncertain"]
-) -> None:
-    """An interrupt starts the scope whose event asked for it, not an older one; a scope
-    whose requester is refused does not strand the scopes behind it."""
-    from fastapi import HTTPException
-
-    from openswe.webhooks import event_matches
-    from openswe.webhooks.event_matches import EventMatch
-
-    @asynccontextmanager
-    async def transaction() -> AsyncGenerator[AsyncMock]:
-        yield AsyncMock()
-
-    client = SimpleNamespace(threads=AsyncMock())
-    metadata = {"monitor_wake_generation": "human-turn", "monitor_wake_count": 9}
-    client.threads.get.return_value = {
-        "status": "busy" if case == "interrupt" else "idle",
-        "metadata": metadata,
-    }
-    client.threads.update.side_effect = lambda **kwargs: metadata.update(kwargs["metadata"])
-    monkeypatch.setattr(
-        "openswe.threads.wake_budget.OsweThreadState.get",
-        AsyncMock(return_value=SimpleNamespace(latest_human_message_key="human-turn")),
-    )
-    bob, carol = str(uuid4()), str(uuid4())
-    # Bob's monitor output has waited longest; then Carol's, then a PR that closed.
-    owed = [
-        EventMatch(
-            thread_id=_WORKER,
-            source=source,
-            delivery_id=delivery_id,
-            content="happened",
-            run_config={"thread_id": _WORKER}
-            | ({"background_requester_id": requester} if requester else {}),
-        )
-        for source, delivery_id, requester in [
-            ("sandbox", "monitor-bob", bob),
-            ("sandbox", "monitor-carol", carol),
-            ("github", "pr-closed", None),
-        ]
-    ]
-    for match in owed:
-        match.delivery_attempts = 0
-    started: list[str] = []
-
-    async def dispatch(*_: object, **kwargs: object) -> None:
-        metadata = kwargs["metadata"]
-        assert isinstance(metadata, dict)
-        [match_id] = metadata["event_match_ids"]
-        delivery = next(match.delivery_id for match in owed if str(match.id) == match_id)
-        if delivery == "monitor-bob":
-            if case == "refused":
-                raise HTTPException(403, "your GitHub account is not authorized")
-            if case == "uncertain":
-                raise TimeoutError("Run creation response lost")
-        started.append(delivery)
-
-    monkeypatch.setattr(postgres, "transaction", transaction)
-    monkeypatch.setattr(postgres, "session", transaction)
-    monkeypatch.setattr(event_matches, "dispatch_client", lambda: client)
-    monkeypatch.setattr(EventMatch, "owed", AsyncMock(return_value=owed))
-    monkeypatch.setattr(EventMatch, "_pending", AsyncMock(return_value=owed))
-    monkeypatch.setattr(event_matches, "create_durable_run", dispatch)
-
-    if case == "interrupt":
-        assert await EventMatch.deliver(_WORKER, "interrupt", interrupting={None}) is True
-        assert started == ["pr-closed"]
-    elif case == "uncertain":
-        with pytest.raises(TimeoutError, match="Run creation response lost"):
-            await EventMatch.deliver(_WORKER, "enqueue")
-        assert started == []
-        assert (await event_matches.MONITOR_WAKES.used(client, _WORKER))[1] == 10
-    else:
-        assert await EventMatch.deliver(_WORKER, "enqueue") is True
-        assert started == ["monitor-carol"]
-        assert (await event_matches.MONITOR_WAKES.used(client, _WORKER))[1] == 10

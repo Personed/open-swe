@@ -1,44 +1,33 @@
 """Slack webhook HTTP routes."""
 
 import asyncio
-import functools
+import hashlib
 import re
-from collections.abc import Awaitable, Callable
-from typing import cast
+from time import time_ns
+from typing import Literal, TypedDict, cast
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Response
+from langgraph_sdk.client import LangGraphClient
 
+from openswe.act_as import slack as act_as
 from openswe.expedited_review import slack as expedited_review
-from openswe.human_review import offer as review_offer
 from openswe.human_review import slack as human_review
 from openswe.human_review.posted import watch_post
-from openswe.routing.store import is_listening_channel
-from openswe.slack import (
-    app_modals,
-    mcp_choices,
-    mda_forwarding,
-    pr_handoff,
-    retry,
-    suggested_actions,
-    thread_reply,
-    workflow_approval,
-)
+from openswe.review_guide.advance import advance
+from openswe.review_guide.buttons import LOOKS_GOOD
+from openswe.review_guide.launch import close_guide_for_channel
+from openswe.review_guide.sessions import ReviewGuideSession
 from openswe.slack import webhook as service
 from openswe.slack.allowed_bots import resolve_allowed_slack_bot
 from openswe.slack.ask import (
+    ASK_COMMAND,
     BY_THE_WAY_COMMAND,
+    MAX_QUESTION_CHARS,
     SlackAskRequest,
     ask_thread_id,
     process_slack_ask,
 )
-from openswe.slack.ask_messages import AskChannelMessage
-from openswe.slack.bot_triggers import BotTriggers
-from openswe.slack.breakout import (
-    BreakoutCommand,
-    process_slack_breakout,
-    process_slack_web,
-)
-from openswe.slack.channels import DIRECTORY_EVENTS, SlackChannel
+from openswe.slack.breakout import BreakoutCommand, process_slack_breakout, process_slack_web
 from openswe.slack.dm import CONCIERGE_TS, is_dm_channel
 from openswe.slack.failures import (
     SlackRequestError,
@@ -46,8 +35,6 @@ from openswe.slack.failures import (
     answer_slack_request,
     run_slack_task,
 )
-from openswe.slack.human_first import SlackHumanFirst
-from openswe.slack.parsed_message import ParsedSlackMessage, SlackAction
 from openswe.slack.payloads import (
     SlackBlockAction,
     SlackButtonValue,
@@ -64,20 +51,31 @@ from openswe.slack.responses import (
     ChallengeResponse,
     FeedbackResponse,
     HealthResponse,
+    SlashCommandResponse,
     WebhookResponse,
     accepted,
+    ephemeral,
     ignored,
 )
 from openswe.slack.run_feedback import FEEDBACK_ACTION, process_feedback
-from openswe.slack.solo_threads import allow_solo_thread_followup, track_explicit_mention
-from openswe.slack.summon import SUMMON_REACTION, process_slack_summon_reaction
-from openswe.slack.thread_mentions import SlackThreadMention
+from openswe.slack.solo_threads import allow_solo_thread_followup
+from openswe.slack.thread_feedback import (
+    handle_slack_feedback_interaction,
+    is_slack_feedback_payload,
+)
 from openswe.users import User
 from openswe.utils.json_types import JsonObject
+from openswe.utils.message_commands import PERFORMANCE_COMMAND, find_message_command
+from openswe.utils.thread_ops import langgraph_client as get_langgraph_client
 from openswe.webhooks import common
 from openswe.webhooks.event_log import EventLog, EventRefs
+from openswe.workspaces.routing import is_kitchen_channel
 
 router = APIRouter()
+
+
+class DuplicateIncidentResponse(TypedDict):
+    status: Literal["duplicate"]
 
 
 _MESSAGE_UPDATE_RETRY_DELAYS = (0.1, 0.2, 0.5, 1, 2, 4, 8, 14)
@@ -94,12 +92,18 @@ _MEMBERSHIP_SUBTYPES = frozenset(
         "channel_unarchive",
     }
 )
-_EXTERNAL_CHANNEL_REFUSAL = "Robin does not operate in channels with external participants."
-_THREAD_CONFLICT = (
-    "Robin found conflicting state for this Slack thread and will not guess "
-    "which agent thread to use."
-)
+_EXTERNAL_CHANNEL_REFUSAL = "Open SWE does not operate in channels with external participants."
 _OPTION_ACTION_ID = "open_swe_option_select"
+
+
+def _synthetic_slack_ts() -> str:
+    timestamp = time_ns()
+    return f"{timestamp // 1_000_000_000}.{timestamp % 1_000_000_000:09d}"
+
+
+def _bounded_payload_text(label: str, payload: JsonObject) -> str:
+    serialized = common.json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return f"{label}\n```json\n{serialized[:8000]}\n```"
 
 
 def _verify_signature(request: common.Request, body: bytes, what: str) -> None:
@@ -113,40 +117,130 @@ def _verify_signature(request: common.Request, body: bytes, what: str) -> None:
         raise common.HTTPException(status_code=401, detail="Invalid signature")
 
 
-async def _report_lost(request: SlackRequest, repo: common.SlackRepoResolution | None) -> None:
-    """Tell the Slack thread of a conversation MDA's channel holds its message won't run."""
-    await service.notify_slack_processing_error(
-        request,
-        repo.repo if repo else None,
-        mda_forwarding.MdaHandoffLost("Slack delivered the message to the backend"),
+async def _queue_code_channel_turn(
+    background_tasks: common.BackgroundTasks,
+    *,
+    channel_id: str,
+    user_id: str,
+    text: str,
+    event_id: str,
+    event_ts: str,
+    explicit_request: bool,
+    team_id: str = "",
+) -> WebhookResponse:
+    if not channel_id or not user_id or not text or not event_id or not event_ts:
+        return ignored("Missing code channel interaction fields")
+    if not await common.is_code_channel(channel_id):
+        return ignored("Not a code channel")
+
+    target = SlackRequestTarget(
+        channel_id=channel_id, thread_ts=common.CODE_CHANNEL_SESSION_TS, event_id=event_id
+    )
+
+    async def dispatch() -> WebhookResponse:
+        client = get_langgraph_client()
+        thread_id = await common.lookup_slack_thread_id(
+            client, channel_id, common.CODE_CHANNEL_SESSION_TS
+        )
+        if not thread_id:
+            return ignored("Code channel is not associated")
+        if not await common.claim_slack_event(event_id, channel_id, event_ts):
+            return ignored("Duplicate code channel interaction")
+
+        channel_context = await common.resolve_slack_channel_context(channel_id)
+        repo = await common.get_slack_repo_config(
+            channel_id,
+            common.CODE_CHANNEL_SESSION_TS,
+            slack_user_id=user_id,
+            channel_context=channel_context,
+            thread_id=thread_id,
+        )
+        background_tasks.add_task(
+            service.process_slack_mention,
+            SlackRequest(
+                channel_id=channel_id,
+                channel_context=channel_context,
+                thread_ts=common.CODE_CHANNEL_SESSION_TS,
+                event_ts=event_ts,
+                original_message_ts=event_ts,
+                event_id=event_id,
+                user_id=user_id,
+                text=text,
+                bot_user_id=common.SLACK_BOT_USER_ID,
+                thread_id=thread_id,
+                treat_all_messages_as_mentions=True,
+                code_channel=True,
+                explicit_request=explicit_request,
+                team_id=team_id,
+            ),
+            repo,
+        )
+        return accepted("Code channel interaction queued")
+
+    return await answer_slack_request(target, dispatch)
+
+
+async def _queue_channel_housekeeping(channel_id: str, text: str) -> None:
+    """Leave a note about who joined or left, for the session's next turn.
+
+    Nothing is being asked, so this must not start a run of its own; the queue
+    is drained before the next model call, whatever triggers it.
+    """
+    client = get_langgraph_client()
+    try:
+        thread_id = await common.lookup_slack_thread_id(
+            client, channel_id, common.CODE_CHANNEL_SESSION_TS
+        )
+    except common.SlackThreadMappingError:
+        return
+    if not thread_id or not text.strip():
+        return
+    await common.queue_message_for_thread(
+        thread_id,
+        [
+            {
+                "type": "text",
+                "text": (
+                    "This channel's membership changed while you were idle: "
+                    f"{text.strip()}\nNothing is being asked of you. Note who is here "
+                    "and carry on with whatever comes next."
+                ),
+            }
+        ],
     )
 
 
 async def _lookup_delivered_message_update(
-    channel_id: str, thread_ts: str, message_ts: str, user_id: str
-) -> str | None:
-    """The thread of a delivered message its sender edited, once both are recorded."""
+    langgraph_client: LangGraphClient,
+    channel_id: str,
+    thread_ts: str,
+    message_ts: str,
+    user_id: str,
+) -> tuple[str | None, JsonObject | None]:
     for delay in (*_MESSAGE_UPDATE_RETRY_DELAYS, None):
-        thread_id = await common.lookup_slack_thread_id(channel_id, thread_ts)
-        delivered_message = await common.lookup_slack_run_mapping(channel_id, message_ts)
+        thread_id = await common.lookup_slack_thread_id(langgraph_client, channel_id, thread_ts)
+        delivered_message = await common.lookup_slack_run_mapping(
+            langgraph_client, channel_id, message_ts
+        )
         if thread_id and delivered_message:
             if (
-                delivered_message.thread_ts != thread_ts
-                or delivered_message.triggering_user_id != user_id
-                or delivered_message.agent_thread_id != thread_id
+                delivered_message.get("thread_ts") != thread_ts
+                or delivered_message.get("triggering_user_id") != user_id
+                or delivered_message.get("agent_thread_id") != thread_id
             ):
-                return None
+                return None, None
             if await common.thread_exists(thread_id):
-                return thread_id
+                return thread_id, delivered_message
         if delay is None:
             break
         await asyncio.sleep(delay)
-    return None
+    return None, None
 
 
 async def _process_slack_message_update(request: SlackRequest) -> None:
     try:
-        thread_id = await _lookup_delivered_message_update(
+        thread_id, delivered_message = await _lookup_delivered_message_update(
+            get_langgraph_client(),
             request.channel_id,
             request.thread_ts,
             request.original_message_ts,
@@ -162,7 +256,7 @@ async def _process_slack_message_update(request: SlackRequest) -> None:
             },
         )
         return
-    if not thread_id:
+    if not thread_id or not delivered_message:
         common.logger.info(
             "Ignoring undelivered Slack message update channel=%s message=%s",
             request.channel_id,
@@ -201,601 +295,374 @@ async def _slack_channel_watched(channel_id: str) -> bool:
     return await slack_channel_watched(channel_id)
 
 
-async def _retry_channel_verification(envelope: SlackEventEnvelope) -> bool:
-    event = envelope.event
-    if event is None or event.type not in {"message", "app_mention"}:
-        return False
-    if event.subtype not in {"", "file_share", "thread_broadcast", "bot_message"}:
-        return False
-    bot_id = envelope.bot_user_id(common.SLACK_BOT_USER_ID)
-    text = event.text_for(bot_id)
-    if (
-        not isinstance(event.user, str)
-        or not (event.user or event.bot_id)
-        or text is None
-        or not event.ts
-    ):
-        return False
-    leading = re.match(r"\s*<@([^>]+)>", event.text or "")
-    if (
-        event.user == bot_id
-        or (event.app_id and event.app_id == envelope.api_app_id)
-        or (not event.is_from_bot and leading and leading.group(1) != bot_id)
-    ):
-        return False
-    if event.is_from_bot:
-        if not event.bot_id or not await BotTriggers.accepts(
-            user_id=event.user,
-            app_id=event.app_id,
-            own_user_id=bot_id,
-            own_app_id=envelope.api_app_id,
-            channel_id=event.resolve_channel_id(),
-            subtype=event.subtype,
-            explicit_mention=event.type == "app_mention" or f"<@{bot_id}>" in text,
-            reply_thread_ts=event.thread_ts,
-            message_ts=event.ts,
-            dm=event.channel_type == "im",
-        ):
-            return False
-        return (
-            await resolve_allowed_slack_bot(
-                envelope.team_id or event.team,
-                event.bot_id,
-                user_id=event.user,
-                app_id=event.app_id,
-            )
-            is not None
+async def _launch_slack_automations(
+    envelope: SlackEventEnvelope, channel_context: SlackChannelContext
+) -> None:
+    from openswe.schedules.store import launch_slack_automations
+
+    try:
+        await launch_slack_automations(
+            envelope, channel_context, envelope.bot_user_id(common.SLACK_BOT_USER_ID)
         )
-    if event.type == "app_mention" or (bot_id and f"<@{bot_id}>" in text):
-        return True
-    channel_id = event.resolve_channel_id()
-    if event.channel_type == "im":
-        return True
-    if await is_listening_channel(channel_id) or await User.personally_listens_in(
-        event.user, channel_id
-    ):
-        return True
-    return bool(event.thread_ts) and await allow_solo_thread_followup(
-        channel_id=channel_id,
-        thread_ts=event.thread_ts,
-        message_ts=event.ts,
-        user_id=event.user,
-        explicit_mention=False,
-    )
+    except Exception:
+        common.logger.exception(
+            "Slack automations failed for an event", extra={"slack_event_id": envelope.event_id}
+        )
 
 
 @router.post("/webhooks/slack")
 async def slack_webhook(
     request: common.Request, background_tasks: common.BackgroundTasks
-) -> WebhookResponse | ChallengeResponse:
+) -> WebhookResponse | ChallengeResponse | DuplicateIncidentResponse:
     """Handle Slack Event API webhooks for app mentions."""
     body = await request.body()
     _verify_signature(request, body, "events")
-    return await SlackEventsDelivery.handle(request, body, background_tasks)
 
+    payload = parse_json_object(body)
+    envelope = SlackEventEnvelope.parse(payload) if payload is not None else None
+    await EventLog.record(
+        request,
+        body,
+        "slack",
+        event_type=envelope.kind if envelope else "",
+        delivery_id=envelope.event_id if envelope else "",
+        refs=EventRefs.slack(envelope) if envelope else None,
+    )
+    if payload is None:
+        common.logger.warning("Failed to parse Slack webhook JSON")
+        return {"status": "error", "message": "Invalid JSON"}
+    if envelope is None:
+        return ignored("Invalid Slack event")
 
-class SlackEventsDelivery:
-    """Slack Events API deliveries, from Slack itself at ``/webhooks/slack`` or handed
-    back by MDA's Slack channel (``act_on_slack_message``) because the backend answers
-    them. Slack's Events URL points at Trigger Server, so the backend hears those only
-    from MDA."""
+    if envelope.type == "url_verification":
+        return {"challenge": envelope.challenge}
+    if envelope.type != "event_callback":
+        return ignored("Not an event callback")
+    event = envelope.event
+    if event is None:
+        return ignored("Invalid Slack event")
+    raw_event = payload.get("event")
+    if not isinstance(raw_event, dict):
+        return ignored("Invalid Slack event")
 
-    @classmethod
-    async def launch_automations(
-        cls, envelope: SlackEventEnvelope, channel_context: SlackChannelContext
-    ) -> None:
-        """Deliver an event to automations without taking its Slack conversation."""
-        from openswe.schedules.store import launch_slack_automations
+    await SlackPullRequestLink.record(envelope)
 
-        try:
-            await launch_slack_automations(
-                envelope, channel_context, envelope.bot_user_id(common.SLACK_BOT_USER_ID)
-            )
-        except Exception:
-            common.logger.exception(
-                "Slack automations failed for an event",
-                extra={"slack_event_id": envelope.event_id},
-            )
+    from openswe.incidents import channels as incidents
 
-    @classmethod
-    async def handle(
-        cls,
-        request: common.Request,
-        body: bytes,
-        background_tasks: common.BackgroundTasks,
-        *,
-        from_mda: bool = False,
-    ) -> WebhookResponse | ChallengeResponse:
-        """Act on a verified request, as ``/webhooks/slack`` always has; ``from_mda`` for
-        one MDA's channel handed back."""
-        payload = parse_json_object(body)
-        envelope = SlackEventEnvelope.parse(payload) if payload is not None else None
-        await EventLog.record(
-            request,
-            body,
-            "slack",
-            event_type=envelope.kind if envelope else "",
-            delivery_id=envelope.event_id if envelope else "",
-            refs=EventRefs.slack(envelope) if envelope else None,
-        )
-        if payload is None:
-            common.logger.warning("Failed to parse Slack webhook JSON")
-            return {"status": "error", "message": "Invalid JSON"}
-        if envelope is None:
-            return ignored("Invalid Slack event")
+    incident_response = await incidents.handle_slack_event(payload, background_tasks)
+    if incident_response is not None:
+        return cast(WebhookResponse | DuplicateIncidentResponse, incident_response)
 
-        if envelope.type == "url_verification":
-            return {"challenge": envelope.challenge}
-        if envelope.type != "event_callback":
-            return ignored("Not an event callback")
-        event = envelope.event
-        if event is None:
-            return ignored("Invalid Slack event")
-        raw_event = payload.get("event")
-        if not isinstance(raw_event, dict):
-            return ignored("Invalid Slack event")
-
-        new_pr_links = await SlackPullRequestLink.record(envelope)
-        await SlackThreadMention.record(envelope)
-        if event.type in DIRECTORY_EVENTS and (listed_channel := event.resolve_channel_id()):
-            background_tasks.add_task(SlackChannel.observe, event.type, listed_channel)
-
-        from openswe.routing import channel_rules
-
-        rule_response = await channel_rules.handle_slack_event(raw_event)
-        if rule_response is not None:
-            return cast(WebhookResponse, rule_response)
-
-        event_id = envelope.event_id
-        team_id = envelope.team_id or event.team
-        channel_id = event.resolve_channel_id()
-        if await common.slack_event_already_seen(event_id):
-            return ignored("Duplicate Slack event delivery")
-        if event.type not in {
-            "message",
-            "app_mention",
-            "reaction_added",
-            "reaction_removed",
-            "agent_session_stopped",
-        }:
-            return ignored("Event does not need agent handling")
-        if event.type in {"reaction_added", "reaction_removed"} and event.reaction not in {
-            *common.FEEDBACK_REACTIONS,
-            *({"x", SUMMON_REACTION} if event.type == "reaction_added" else set()),
-        }:
-            return ignored("Reaction not tracked for feedback")
-
-        bot_user_id = envelope.bot_user_id(common.SLACK_BOT_USER_ID)
-        if (bot_user_id and event.user == bot_user_id) or (
-            event.app_id and event.app_id == envelope.api_app_id
-        ):
-            return ignored("Event from this bot user")
-
-        watched = (
-            event.type == "message"
-            and bool(channel_id)
-            and await _slack_channel_watched(channel_id)
-        )
-        is_message_update = event.type == "message" and event.subtype == "message_changed"
-        updated_message = event.message if is_message_update else event
-        text = updated_message.text_for(bot_user_id) if updated_message is not None else None
-        explicit_mention = bool(
-            event.type == "app_mention" or (bot_user_id and text and f"<@{bot_user_id}>" in text)
-        )
-        allowed_bot = None
-        rejected_bot = False
-        if updated_message is not None and (
-            event.is_from_bot
-            or updated_message.is_from_bot
-            or (is_message_update and bool(event.app_id or updated_message.app_id))
-            or (bot_user_id and updated_message.user == bot_user_id)
-        ):
-            rejected_bot = (
-                is_message_update
-                or not updated_message.bot_id
-                or event.type not in {"message", "app_mention"}
-                or event.subtype not in {"", "bot_message"}
-                or not await BotTriggers.accepts(
-                    user_id=updated_message.user if isinstance(updated_message.user, str) else "",
-                    app_id=updated_message.app_id,
-                    own_user_id=bot_user_id,
-                    own_app_id=envelope.api_app_id,
-                    channel_id=channel_id,
-                    subtype=event.subtype,
-                    explicit_mention=explicit_mention,
-                    reply_thread_ts=event.thread_ts,
-                    message_ts=event.ts,
-                    dm=event.channel_type == "im",
-                )
-            )
-            if not rejected_bot:
-                allowed_bot = await resolve_allowed_slack_bot(
-                    team_id,
-                    updated_message.bot_id,
-                    user_id=updated_message.user if isinstance(updated_message.user, str) else "",
-                    app_id=updated_message.app_id,
-                )
-                rejected_bot = allowed_bot is None
-                if allowed_bot is not None:
-                    if not explicit_mention:
-                        text = updated_message.text_for(bot_user_id, include_bot_card=True)
-                    rejected_bot = text is None or not await BotTriggers.claim(
-                        team_id=team_id,
-                        channel_id=channel_id,
-                        bot_id=allowed_bot.bot_id,
-                        message_ts=event.ts,
-                        explicit_mention=explicit_mention,
-                    )
-            if rejected_bot and not watched:
-                return ignored("Event from a bot")
-
-        channel_context: SlackChannelContext | None = None
-        if channel_id:
-            channel_context = await common.resolve_slack_channel_context(
-                channel_id, use_cache=False
-            )
-            if not channel_context.allows_operations:
-                is_external = channel_context.is_ext_shared is True
-                if (
-                    not is_external
-                    and channel_context.is_pending_ext_shared is not True
-                    and channel_context.lookup_retry_after is not None
-                    and await _retry_channel_verification(envelope)
-                ):
-                    common.logger.warning(
-                        "Slack channel verification unavailable; requesting event redelivery",
-                        extra={"slack_channel_id": channel_id, "slack_event_id": event_id},
-                    )
-                    raise HTTPException(
-                        503,
-                        "Slack channel verification is temporarily unavailable.",
-                        headers={"Retry-After": str(channel_context.lookup_retry_after)},
-                    )
-                event_ts = event.event_ts or event.ts
-                thread_ts = event.thread_ts or event.ts
-                if (
-                    is_external
-                    and event.type == "app_mention"
-                    and not event.subtype
-                    and isinstance(event.user, str)
-                    and event.user
-                    and thread_ts
-                    and await common.claim_slack_event(event_id, channel_id, event_ts)
-                ):
-                    background_tasks.add_task(
-                        common.post_slack_thread_reply,
-                        channel_id,
-                        thread_ts,
-                        _EXTERNAL_CHANNEL_REFUSAL,
-                    )
-                common.logger.warning(
-                    "Blocked Slack event in %s channel=%s",
-                    "external" if is_external else "unverified",
-                    channel_id,
-                )
-                return ignored("Slack channel is not eligible")
-
-        if event.type == "message" and channel_id and channel_context is not None and watched:
-            # Independent of the handling below: a watched channel's messages fire
-            # automations whether or not they address Open SWE.
-            background_tasks.add_task(cls.launch_automations, envelope, channel_context)
-
-        if event.type == "reaction_added":
-            if event.reaction in common.FEEDBACK_REACTIONS:
-                background_tasks.add_task(common.process_slack_reaction_added, raw_event, event_id)
-                return accepted("Reaction feedback queued")
-            if event.reaction == SUMMON_REACTION and channel_context is not None:
-                background_tasks.add_task(
-                    process_slack_summon_reaction,
-                    event,
-                    event_id,
-                    channel_context=channel_context,
-                    bot_user_id=envelope.bot_user_id(common.SLACK_BOT_USER_ID),
-                    team_id=team_id,
-                )
-                return accepted("Summon reaction queued")
-            return ignored("Reaction not tracked for feedback")
-
-        if event.type == "reaction_removed":
-            if event.reaction in common.FEEDBACK_REACTIONS:
-                background_tasks.add_task(
-                    common.process_slack_reaction_removed, raw_event, event_id
-                )
-                return accepted("Reaction removal queued")
-            return ignored("Reaction not tracked for feedback")
-
-        if event.type == "agent_session_stopped":
-            stopped_ts = raw_event.get("thread_ts")
+    event_id = envelope.event_id
+    team_id = envelope.team_id or event.team
+    channel_id = event.resolve_channel_id()
+    # Checked before eligibility: an archived channel may no longer read as operable.
+    if channel_id and (
+        event.type == "channel_archive"
+        or (event.type == "message" and event.subtype == "channel_archive")
+    ):
+        background_tasks.add_task(close_guide_for_channel, channel_id)
+    channel_context: SlackChannelContext | None = None
+    if channel_id:
+        channel_context = await common.resolve_slack_channel_context(channel_id, use_cache=False)
+        if not channel_context.allows_operations:
+            is_external = channel_context.is_ext_shared is True
+            event_ts = event.event_ts or event.ts
+            thread_ts = event.thread_ts or event.ts
             if (
-                channel_id
-                and isinstance(stopped_ts, str)
-                and (stopped_thread := await mda_forwarding.owned_thread(channel_id, stopped_ts))
+                is_external
+                and event.type == "app_mention"
+                and not event.subtype
+                and isinstance(event.user, str)
+                and event.user
+                and thread_ts
+                and await common.claim_slack_event(event_id, channel_id, event_ts)
             ):
-                return await cls.held_by_mda(
-                    background_tasks,
-                    "Session stop",
-                    thread_id=stopped_thread,
-                    event_id=event_id,
-                    from_mda=from_mda,
-                )
-            background_tasks.add_task(
-                common.process_agent_session_stopped, raw_event, event_id, team_id
-            )
-            return accepted("Session stop queued")
-
-        if updated_message is None:
-            return ignored("Invalid updated message")
-        event_ts = event.event_ts or event.ts
-        original_message_ts = updated_message.ts
-        reply_thread_ts = updated_message.thread_ts
-        thread_ts = reply_thread_ts or original_message_ts
-        user_id = updated_message.user if isinstance(updated_message.user, str) else ""
-        attachments = updated_message.attachments
-        if (
-            text is None
-            and not updated_message.is_from_bot
-            and (updated_message.blocks or attachments or updated_message.files)
-        ):
-            text = ""
-        if rejected_bot:
-            return ignored("Event from a bot")
-        if not (
-            channel_id
-            and event_ts
-            and original_message_ts
-            and thread_ts
-            and (user_id or allowed_bot)
-        ) or (text is None):
-            return ignored("Missing channel/message fields")
-        if is_message_update:
-            previous_message = event.previous_message
-            if previous_message is None:
-                return ignored("Invalid previous message")
-            previous_thread_ts = previous_message.thread_ts or previous_message.ts
-            if (
-                previous_message.user != user_id
-                or previous_message.ts != original_message_ts
-                or previous_thread_ts != thread_ts
-            ):
-                return ignored("Updated message identity changed")
-            # Link unfurls arrive as edits that only add `attachments`, so comparing
-            # them starts a run for text the agent has already been given.
-            if text == previous_message.text and updated_message.blocks == previous_message.blocks:
-                return ignored("No user-visible message changes")
-
-        in_dm_channel = event.channel_type == "im" or is_dm_channel(channel_context)
-        channel_listens = not in_dm_channel and await is_listening_channel(channel_id)
-        listening_channel = not in_dm_channel and (
-            channel_listens
-            or (
-                not event.is_from_bot
-                and not updated_message.is_from_bot
-                and await User.personally_listens_in(user_id, channel_id)
-            )
-        )
-        in_listening_channel = (
-            listening_channel
-            and event.type == "message"
-            and not (bot_user_id and f"<@{bot_user_id}>" in text)
-        )
-        # Concierge mode, only for someone who turned it on: their DM is one private
-        # conversation for as long as it exists, so every message routes to the same
-        # agent thread rather than opening a Slack thread per request. Everyone else
-        # keeps a thread per message. Untagged messages count as requests in a DM either way.
-        in_concierge_mode = in_dm_channel and await User.concierge_mode_for_slack(user_id)
-        if in_concierge_mode:
-            thread_ts = CONCIERGE_TS
-
-        if {event.subtype, updated_message.subtype} & _MEMBERSHIP_SUBTYPES:
-            return {"status": "ignored", "reason": "Slack channel housekeeping, not a request"}
-
-        if bot_user_id and user_id == bot_user_id:
-            return ignored("Event from this bot user")
-
-        # Watching a person's pull request post or suggesting a review never takes over the
-        # message's own routing, and a post the agent will handle anyway is left to it, or both
-        # would open a review request.
-        person_post = (
-            not is_message_update
-            and allowed_bot is None
-            and not in_dm_channel
-            and event.type == "message"
-            and bool(user_id)
-            and not (bot_user_id and f"<@{bot_user_id}>" in text)
-        )
-        if (
-            person_post
-            and event.subtype in {"", "file_share"}
-            and not reply_thread_ts
-            and ("/pull/" in text or "/agents/reviews/" in text)
-        ):
-            background_tasks.add_task(watch_post, channel_id, original_message_ts, user_id, text)
-        reviewable_link = (
-            new_pr_links[0]
-            if person_post
-            and event.subtype in {"", "file_share", "thread_broadcast"}
-            and len(new_pr_links) == 1
-            else None
-        )
-
-        def suggest_review() -> None:
-            # Queued after the watch, which may already count the post as the review request.
-            if reviewable_link is not None:
                 background_tasks.add_task(
-                    review_offer.offer_review,
+                    common.post_slack_thread_reply,
                     channel_id,
                     thread_ts,
-                    reply_thread_ts,
-                    user_id,
-                    reviewable_link,
+                    _EXTERNAL_CHANNEL_REFUSAL,
                 )
-
-        suppress_automatic = False
-        if (
-            channel_listens
-            and user_id
-            and not (
-                event.is_from_bot
-                or updated_message.is_from_bot
-                or event.app_id
-                or updated_message.app_id
+            common.logger.warning(
+                "Blocked Slack event in %s channel=%s",
+                "external" if is_external else "unverified",
+                channel_id,
             )
-        ):
-            listening = SlackHumanFirst(channel_id, thread_ts)
-            if is_message_update and await listening.quiet():
-                return ignored("Robin stood down in this Slack thread")
-            if event.type in {"message", "app_mention"} and event.subtype in {
-                "",
-                "file_share",
-                "thread_broadcast",
-            }:
-                suppress_automatic = await listening.observe(
-                    original_message_ts, reply_thread_ts=reply_thread_ts, explicit=explicit_mention
-                )
+            return ignored("Slack channel is not eligible")
 
-        is_direct_message = not is_message_update and in_dm_channel and bool(user_id)
-        leading_mention = re.match(r"\s*<@([^>]+)>", text)
-        if (
-            not in_dm_channel
-            and allowed_bot is None
-            and not explicit_mention
-            and leading_mention
-            and leading_mention.group(1) != bot_user_id
-        ):
-            suggest_review()
-            return ignored("Message addressed to another user")
+    if (
+        event.type == "message"
+        and channel_id
+        and channel_context is not None
+        and await _slack_channel_watched(channel_id)
+    ):
+        # Independent of the handling below: a watched channel's messages fire
+        # automations whether or not they address Open SWE.
+        background_tasks.add_task(_launch_slack_automations, envelope, channel_context)
 
-        message = ParsedSlackMessage.parse(text, bot_user_id, common.SLACK_BOT_USERNAME)
-        by_the_way = (
-            message.argument
-            if message.action is SlackAction.BY_THE_WAY
-            and explicit_mention
-            and not (in_dm_channel or allowed_bot)
-            else None
+    if event.type == "code_channel_action":
+        action = event.action
+        item = event.item
+        event_ts = event.event_ts or event.action_ts or _synthetic_slack_ts()
+        action_payload: JsonObject = {
+            "key": event.key or (action and action.key) or (item and item.key),
+            "label": event.label or (action and action.label) or (item and item.label),
+            "value": event.value or (action and action.value) or (item and item.value),
+        }
+        return await _queue_code_channel_turn(
+            background_tasks,
+            channel_id=channel_id,
+            user_id=event.resolve_user_id(),
+            text=_bounded_payload_text(
+                "A code channel context-bar action was selected.", action_payload
+            ),
+            event_id=event_id or f"code-channel-action:{channel_id}:{event_ts}",
+            event_ts=event_ts,
+            explicit_request=True,
+            team_id=team_id,
         )
-        solo_followup = False
+
+    if event.type == "reaction_added":
+        if event.reaction == "x":
+            background_tasks.add_task(common.process_slack_stop_reaction, raw_event, event_id)
+            return accepted("Stop reaction queued")
+        if event.reaction in common.FEEDBACK_REACTIONS:
+            background_tasks.add_task(common.process_slack_reaction_added, raw_event, event_id)
+            return accepted("Reaction feedback queued")
+        return ignored("Reaction not tracked for feedback")
+
+    if event.type == "reaction_removed":
+        if event.reaction in common.FEEDBACK_REACTIONS:
+            background_tasks.add_task(common.process_slack_reaction_removed, raw_event, event_id)
+            return accepted("Reaction removal queued")
+        return ignored("Reaction not tracked for feedback")
+
+    if event.type == "agent_session_stopped":
+        background_tasks.add_task(common.process_agent_session_stopped, raw_event, event_id)
+        return accepted("Session stop queued")
+
+    retry_num = request.headers.get("X-Slack-Retry-Num", "")
+    if retry_num and await common.slack_event_already_seen(event_id):
+        common.logger.info(
+            "Ignoring Slack retry %s of already-handled event %s", retry_num, event_id
+        )
+        return ignored("Duplicate Slack event delivery")
+
+    bot_user_id = envelope.bot_user_id(common.SLACK_BOT_USER_ID)
+
+    is_message_update = event.type == "message" and event.subtype == "message_changed"
+    updated_message = event.message if is_message_update else event
+    if updated_message is None:
+        return ignored("Invalid updated message")
+    event_ts = event.event_ts or event.ts
+    original_message_ts = updated_message.ts
+    reply_thread_ts = updated_message.thread_ts
+    thread_ts = reply_thread_ts or original_message_ts
+    user_id = updated_message.user if isinstance(updated_message.user, str) else ""
+    text = updated_message.text
+    attachments = updated_message.attachments
+    allowed_bot = None
+    if event.is_from_bot or updated_message.is_from_bot:
         if (
-            by_the_way is None
-            and not is_message_update
-            and not in_dm_channel
-            and allowed_bot is None
-            and event.type in {"message", "app_mention"}
-            and event.subtype in {"", "file_share", "thread_broadcast"}
-            and (reply_thread_ts or explicit_mention)
+            is_message_update
+            or event.type not in {"message", "app_mention"}
+            or event.subtype not in {"", "bot_message"}
+            or text is None
+            or not bot_user_id
+            or f"<@{bot_user_id}>" not in text
+            or user_id == bot_user_id
+            or (event.app_id and event.app_id == envelope.api_app_id)
         ):
-            if explicit_mention:
-                track_explicit_mention(
-                    channel_id=channel_id,
-                    thread_ts=thread_ts,
-                    message_ts=original_message_ts,
-                    user_id=user_id,
-                )
-            else:
-                solo_followup = await allow_solo_thread_followup(
-                    channel_id=channel_id,
-                    thread_ts=thread_ts,
-                    message_ts=original_message_ts,
-                    user_id=user_id,
-                    explicit_mention=False,
-                )
+            return ignored("Event from a bot")
+        allowed_bot = await resolve_allowed_slack_bot(
+            team_id,
+            updated_message.bot_id,
+            user_id=user_id,
+            app_id=updated_message.app_id,
+        )
+        if allowed_bot is None:
+            return ignored("Event from a bot")
+    if not (
+        channel_id and event_ts and original_message_ts and thread_ts and (user_id or allowed_bot)
+    ) or (text is None):
+        return ignored("Missing channel/message fields")
+    if is_message_update:
+        previous_message = event.previous_message
+        if previous_message is None:
+            return ignored("Invalid previous message")
+        previous_thread_ts = previous_message.thread_ts or previous_message.ts
         if (
-            (in_listening_channel or solo_followup)
-            and not (explicit_mention or is_message_update or allowed_bot)
-            and not await AskChannelMessage.for_robin(
-                channel_id=channel_id, thread_ts=thread_ts, message_ts=original_message_ts
-            )
+            previous_message.user != user_id
+            or previous_message.ts != original_message_ts
+            or previous_thread_ts != thread_ts
         ):
-            in_listening_channel = solo_followup = False
-        if suppress_automatic:
-            in_listening_channel = solo_followup = False
-        if not (in_listening_channel or solo_followup):
-            suggest_review()
-        if not (
-            explicit_mention
-            or is_message_update
-            or (
-                in_listening_channel
-                and event.type == "message"
-                and event.subtype in {"", "file_share", "thread_broadcast"}
-            )
-            or allowed_bot is not None
-            or is_direct_message
-            or solo_followup
-        ):
-            return ignored("Not an app mention or DM")
+            return ignored("Updated message identity changed")
+        # Link unfurls arrive as edits that only add `attachments`, so comparing
+        # them starts a run for text the agent has already been given.
+        if text == previous_message.text:
+            return ignored("No user-visible message changes")
 
-        if is_message_update and by_the_way is not None:
-            return ignored("By-the-way questions are answered once")
+    # A code channel is one session for the whole channel, so every message in it
+    # routes to the same agent thread and is treated as directed at the agent.
+    in_code_channel = await common.is_code_channel(channel_id)
+    if in_code_channel:
+        thread_ts = common.CODE_CHANNEL_SESSION_TS
 
-        if is_message_update:
-            if edited_thread := await mda_forwarding.owned_thread(channel_id, thread_ts):
-                if in_concierge_mode:
-                    # A concierge DM's runs go on its one thread, which MDA's channel can't
-                    # check an edited message against.
-                    return ignored("MDA's Slack channel doesn't take a concierge DM's edits")
-                # MDA's channel holds the conversation, and gives the agent the correction.
-                return await cls.held_by_mda(
-                    background_tasks,
-                    "Slack edit",
-                    thread_id=edited_thread,
-                    event_id=event_id,
-                    from_mda=from_mda,
-                )
-            try:
-                claimed = await common.claim_slack_event(event_id, channel_id, event_ts)
-            except Exception:  # noqa: BLE001
-                common.logger.exception(
-                    "Failed to claim Slack message update",
-                    extra={
-                        "slack_channel_id": channel_id,
-                        "slack_message_ts": original_message_ts,
-                        "slack_event_id": event_id,
-                    },
-                )
-                return ignored("Slack update could not be claimed")
-            if not claimed:
-                return ignored("Duplicate Slack event delivery")
-            background_tasks.add_task(
-                _process_slack_message_update,
-                SlackRequest(
-                    channel_id=channel_id,
-                    thread_ts=thread_ts,
-                    event_ts=event_ts,
-                    original_message_ts=original_message_ts,
-                    source_message_ts=original_message_ts,
-                    retry_message_ts=original_message_ts,
-                    event_id=event_id,
-                    user_id=user_id,
-                    text=text,
-                    attachments=attachments,
-                    blocks=updated_message.blocks,
-                    files=updated_message.files,
-                    bot_user_id=bot_user_id,
-                    message_update=True,
-                    concierge_mode=in_concierge_mode,
-                    reply_thread_ts=reply_thread_ts if in_concierge_mode else "",
-                ),
-            )
-            return accepted("Slack update queued")
+    in_kitchen_channel = (
+        not in_code_channel
+        and event.channel_type != "im"
+        and not is_dm_channel(channel_context)
+        and event.type == "message"
+        and not (bot_user_id and f"<@{bot_user_id}>" in text)
+        and await is_kitchen_channel(channel_id)
+    )
+    in_dm_channel = not in_code_channel and (
+        event.channel_type == "im" or is_dm_channel(channel_context)
+    )
+    # Concierge mode, only for someone who turned it on: their DM is one private
+    # conversation for as long as it exists, so every message routes to the same
+    # agent thread rather than opening a Slack thread per request. Everyone else
+    # keeps a thread per message. Untagged messages count as requests in a DM either way.
+    in_concierge_mode = in_dm_channel and await User.concierge_mode_for_slack(user_id)
+    if in_concierge_mode:
+        thread_ts = CONCIERGE_TS
 
-        # From here on the message is addressed to Open SWE: any failure is reported to the thread.
-        target = SlackRequestTarget(
+    if {event.subtype, updated_message.subtype} & _MEMBERSHIP_SUBTYPES:
+        if in_code_channel and await common.claim_slack_event(event_id, channel_id, event_ts):
+            background_tasks.add_task(_queue_channel_housekeeping, channel_id, text)
+        return {"status": "ignored", "reason": "Slack channel housekeeping, not a request"}
+
+    if bot_user_id and user_id == bot_user_id:
+        return ignored("Event from this bot user")
+
+    # Watching a review channel post never takes over the message's own routing, and a post
+    # that mentions Open SWE is the agent's to handle, or both would open a review request.
+    if (
+        not is_message_update
+        and allowed_bot is None
+        and not in_code_channel
+        and not in_dm_channel
+        and event.type == "message"
+        and event.subtype in {"", "file_share"}
+        and not reply_thread_ts
+        and user_id
+        and "/pull/" in text
+        and not (bot_user_id and f"<@{bot_user_id}>" in text)
+    ):
+        background_tasks.add_task(watch_post, channel_id, original_message_ts, user_id, text)
+
+    is_direct_message = not is_message_update and in_dm_channel and bool(user_id)
+    explicit_mention = bool(
+        event.type == "app_mention" or (bot_user_id and f"<@{bot_user_id}>" in text)
+    )
+    performance_requested = bool(
+        not is_message_update
+        and allowed_bot is None
+        and find_message_command(PERFORMANCE_COMMAND, text)
+    )
+    leading_mention = re.match(r"\s*<@([^>]+)>", text)
+    if (
+        not in_code_channel
+        and not in_dm_channel
+        and allowed_bot is None
+        and not performance_requested
+        and leading_mention
+        and leading_mention.group(1) != bot_user_id
+    ):
+        return ignored("Message addressed to another user")
+
+    by_the_way = (
+        SlackAskRequest.by_the_way_question(text, bot_user_id)
+        if explicit_mention and not (in_code_channel or in_dm_channel or allowed_bot)
+        else None
+    )
+    solo_followup = False
+    if (
+        by_the_way is None
+        and not is_message_update
+        and not in_code_channel
+        and not in_dm_channel
+        and allowed_bot is None
+        and event.type in {"message", "app_mention"}
+        and event.subtype in {"", "file_share", "thread_broadcast"}
+        and (reply_thread_ts or explicit_mention)
+    ):
+        solo_followup = await allow_solo_thread_followup(
+            get_langgraph_client(),
             channel_id=channel_id,
             thread_ts=thread_ts,
-            event_id=event_id,
-            user_id=user_id,
             message_ts=original_message_ts,
-            reply_thread_ts=reply_thread_ts if in_concierge_mode else "",
+            user_id=user_id,
+            explicit_mention=explicit_mention,
         )
+    if not (
+        explicit_mention
+        or performance_requested
+        or is_message_update
+        or in_code_channel
+        or (
+            in_kitchen_channel
+            and event.type == "message"
+            and event.subtype in {"", "file_share", "thread_broadcast"}
+        )
+        or allowed_bot is not None
+        or is_direct_message
+        or solo_followup
+    ):
+        return ignored("Not an app mention or DM")
 
-        async def dispatch() -> WebhookResponse:
-            if channel_context is None:
-                return ignored("Slack channel is not eligible")
+    if is_message_update and by_the_way is not None:
+        return ignored("By-the-way questions are answered once")
 
-            if by_the_way is not None:
-                if not await common.claim_slack_event(event_id, channel_id, event_ts):
-                    return ignored("Duplicate Slack event delivery")
-                ask = SlackAskRequest(
+    if is_message_update:
+        try:
+            claimed = await common.claim_slack_event(event_id, channel_id, event_ts)
+        except Exception:  # noqa: BLE001
+            common.logger.exception(
+                "Failed to claim Slack message update",
+                extra={
+                    "slack_channel_id": channel_id,
+                    "slack_message_ts": original_message_ts,
+                    "slack_event_id": event_id,
+                },
+            )
+            return ignored("Slack update could not be claimed")
+        if not claimed:
+            return ignored("Duplicate Slack event delivery")
+        background_tasks.add_task(
+            _process_slack_message_update,
+            SlackRequest(
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                event_ts=event_ts,
+                original_message_ts=original_message_ts,
+                event_id=event_id,
+                user_id=user_id,
+                text=text,
+                attachments=attachments,
+                bot_user_id=bot_user_id,
+                message_update=True,
+                code_channel=in_code_channel,
+                concierge_mode=in_concierge_mode,
+                reply_thread_ts=reply_thread_ts if in_code_channel or in_concierge_mode else "",
+            ),
+        )
+        return accepted("Slack update queued")
+
+    # From here on the message is addressed to Open SWE: any failure is reported to the thread.
+    target = SlackRequestTarget(channel_id=channel_id, thread_ts=thread_ts, event_id=event_id)
+
+    async def dispatch() -> WebhookResponse:
+        if channel_context is None:
+            return ignored("Slack channel is not eligible")
+
+        if by_the_way is not None:
+            if not await common.claim_slack_event(event_id, channel_id, event_ts):
+                return ignored("Duplicate Slack event delivery")
+            background_tasks.add_task(
+                process_slack_ask,
+                SlackAskRequest(
                     channel_id=channel_id,
                     user_id=user_id,
                     question=by_the_way,
@@ -804,140 +671,175 @@ class SlackEventsDelivery:
                     team_id=team_id,
                     reply_thread_ts=thread_ts,
                     message_ts=original_message_ts,
-                )
-                background_tasks.add_task(process_slack_ask, ask)
-                return accepted("Slack by-the-way question queued")
-
-            # A conversation MDA's Slack channel holds is its own. A concierge DM is one
-            # conversation as a whole (``thread_ts``).
-            root_ts = reply_thread_ts or original_message_ts
-            breakout = BreakoutCommand.from_message(message)
-            mda_thread_id = await mda_forwarding.owned_thread(
-                channel_id, thread_ts if in_concierge_mode else root_ts
+                ),
             )
-            if mda_thread_id is not None and not mda_forwarding.trigger_server_takes(event.subtype):
-                # Trigger Server would drop it, and the thread is MDA's, so nothing can run it.
-                common.logger.info(
-                    "Slack message in an MDA conversation that MDA's channel doesn't take",
-                    extra={"agent_thread_id": mda_thread_id, "slack_subtype": event.subtype},
-                )
-                return ignored("MDA's Slack channel doesn't take this kind of message")
-            try:
-                thread_id = mda_thread_id or await common.resolve_slack_thread_id(
-                    channel_id, thread_ts
-                )
-            except common.SlackThreadMappingError as exc:
-                raise SlackRequestError(_THREAD_CONFLICT) from exc
-            repo = await common.get_slack_repo_config(
-                channel_id,
-                thread_ts,
-                slack_user_id=user_id,
-                channel_context=channel_context,
-                thread_id=thread_id,
+            return accepted("Slack by-the-way question queued")
+
+        try:
+            thread_id = await common.resolve_slack_thread_id(
+                get_langgraph_client(), channel_id, thread_ts
             )
-            if await common.claim_slack_event(event_id, channel_id, event_ts):
-                request = SlackRequest(
-                    channel_id=channel_id,
-                    channel_context=channel_context,
-                    thread_ts=thread_ts,
-                    event_ts=event_ts,
-                    original_message_ts=original_message_ts,
-                    source_message_ts=original_message_ts,
-                    retry_message_ts=original_message_ts,
-                    event_id=event_id,
-                    user_id=user_id,
-                    text=text,
-                    attachments=attachments,
-                    blocks=updated_message.blocks,
-                    files=updated_message.files,
-                    action_token=event.search_grant,
-                    bot_user_id=bot_user_id,
-                    thread_id=thread_id,
-                    treat_all_messages_as_mentions=is_direct_message
-                    or in_listening_channel
-                    or solo_followup,
-                    listening_channel=listening_channel,
-                    automatic_listening_turn=channel_listens
-                    and in_listening_channel
-                    and not explicit_mention
-                    and allowed_bot is None,
-                    explicit_mention=explicit_mention,
-                    concierge_mode=in_concierge_mode,
-                    reply_thread_ts=reply_thread_ts if in_concierge_mode else "",
-                    team_id=team_id,
-                    triggering_bot_id=allowed_bot.bot_id if allowed_bot else "",
-                    triggering_bot_app_id=updated_message.app_id if allowed_bot else "",
-                )
-                if (
-                    message.action is SlackAction.BREAKOUT
-                    and breakout.channel
-                    and not breakout.channel_id
-                    and not in_dm_channel
-                    and allowed_bot is None
-                ):
-                    # Names no channel Slack knows: the backend's breakout says so.
-                    background_tasks.add_task(process_slack_breakout, request, breakout, repo)
-                    return accepted("Slack breakout queued")
-                if mda_thread_id is not None:
-                    return await cls.held_by_mda(
-                        background_tasks,
-                        "Slack message",
-                        thread_id=mda_thread_id,
-                        event_id=event_id,
-                        from_mda=from_mda,
-                        report=functools.partial(_report_lost, request, repo),
-                    )
-                if (
-                    message.action is SlackAction.BREAKOUT_WEB
-                    and not in_dm_channel
-                    and allowed_bot is None
-                ):
-                    background_tasks.add_task(process_slack_web, request, breakout, repo)
-                    return accepted("Slack web question queued")
-                if (
-                    message.action is SlackAction.BREAKOUT
-                    and not in_dm_channel
-                    and allowed_bot is None
-                ):
-                    background_tasks.add_task(process_slack_breakout, request, breakout, repo)
-                    return accepted("Slack breakout queued")
-                background_tasks.add_task(service.process_slack_mention, request, repo)
-                return accepted("Slack mention queued")
-
-            common.logger.info("Ignoring duplicate delivery of Slack event %s", event_id)
-            return ignored("Duplicate Slack event delivery")
-
-        return await answer_slack_request(target, dispatch)
-
-    @staticmethod
-    async def held_by_mda(
-        background_tasks: common.BackgroundTasks,
-        what: str,
-        *,
-        thread_id: str,
-        event_id: str,
-        from_mda: bool,
-        report: Callable[[], Awaitable[None]] | None = None,
-    ) -> WebhookResponse:
-        """Leave alone a request in a conversation MDA's Slack channel holds.
-
-        Trigger Server delivers those to MDA's channel, so one that arrives here starts
-        nothing: MDA's channel handed it back (``from_mda``) after deciding not to take
-        it, or Slack delivered it to ``/webhooks/slack`` in an environment whose Slack
-        app Trigger Server doesn't know, where ``report`` tells the Slack thread.
-        """
-        common.logger.warning(
-            "Slack request in a conversation MDA's channel holds reached the backend; dropped",
-            extra={
-                "agent_thread_id": thread_id,
-                "slack_event_id": event_id,
-                "outcome": what,
-                "from_mda": from_mda,
-            },
+        except common.SlackThreadMappingError as exc:
+            raise SlackRequestError(
+                "Open SWE found conflicting state for this Slack thread and will not guess "
+                "which agent thread to use."
+            ) from exc
+        repo = await common.get_slack_repo_config(
+            channel_id,
+            thread_ts,
+            slack_user_id=user_id,
+            channel_context=channel_context,
+            thread_id=thread_id,
         )
-        if report is not None and not from_mda:
-            background_tasks.add_task(report)
-        return ignored(f"{what} belongs to a conversation MDA's Slack channel holds")
+        if await common.claim_slack_event(event_id, channel_id, event_ts):
+            request = SlackRequest(
+                channel_id=channel_id,
+                channel_context=channel_context,
+                thread_ts=thread_ts,
+                event_ts=event_ts,
+                original_message_ts=original_message_ts,
+                event_id=event_id,
+                user_id=user_id,
+                text=text,
+                attachments=attachments,
+                bot_user_id=bot_user_id,
+                thread_id=thread_id,
+                treat_all_messages_as_mentions=is_direct_message
+                or in_code_channel
+                or in_kitchen_channel
+                or solo_followup,
+                kitchen_channel=in_kitchen_channel,
+                explicit_mention=explicit_mention,
+                code_channel=in_code_channel,
+                concierge_mode=in_concierge_mode,
+                reply_thread_ts=reply_thread_ts if in_code_channel or in_concierge_mode else "",
+                team_id=team_id,
+                triggering_bot_id=allowed_bot.bot_id if allowed_bot else "",
+                triggering_bot_app_id=updated_message.app_id if allowed_bot else "",
+            )
+            web = (
+                None
+                if in_dm_channel or allowed_bot is not None
+                else BreakoutCommand.parse(text, bot_user_id, command="web")
+            )
+            if web is not None:
+                background_tasks.add_task(process_slack_web, request, web, repo)
+                return accepted("Slack web question queued")
+            breakout = (
+                None
+                if in_code_channel or in_dm_channel or allowed_bot is not None
+                else BreakoutCommand.parse(text, bot_user_id)
+            )
+            if breakout is not None:
+                background_tasks.add_task(process_slack_breakout, request, breakout, repo)
+                return accepted("Slack breakout queued")
+            background_tasks.add_task(service.process_slack_mention, request, repo)
+            return accepted("Slack mention queued")
+
+        common.logger.info("Ignoring duplicate delivery of Slack event %s", event_id)
+        return ignored("Duplicate Slack event delivery")
+
+    return await answer_slack_request(target, dispatch)
+
+
+@router.post("/webhooks/slack/commands", response_model=None)
+async def slack_command(
+    request: common.Request, background_tasks: common.BackgroundTasks
+) -> SlashCommandResponse | Response:
+    """Answer a single `/oswe` question, ephemerally and without a Slack thread."""
+    body = await request.body()
+    _verify_signature(request, body, "commands")
+
+    form = common.parse_qs(body.decode("utf-8"))
+    value = lambda key: str((form.get(key) or [""])[0]).strip()  # noqa: E731
+    await EventLog.record(
+        request,
+        body,
+        "slack",
+        event_type=value("command"),
+        delivery_id=value("trigger_id"),
+        refs=EventRefs(slack_user_id=value("user_id"), slack_channel_id=value("channel_id")),
+    )
+    channel_id = value("channel_id")
+    user_id = value("user_id")
+    command = value("command")
+    question = value("text")
+    if not (channel_id and user_id):
+        return ephemeral("That command was invalid.")
+    if not question:
+        return ephemeral(
+            f"Ask a question: `{command or ASK_COMMAND} how does thread routing work?`"
+        )
+    if len(question) > MAX_QUESTION_CHARS:
+        return ephemeral(
+            f"That question is too long for `{command or ASK_COMMAND}`. "
+            "Tag Open SWE in a message instead."
+        )
+
+    invocation = value("trigger_id") or hashlib.sha256(body).hexdigest()
+    if not await common.claim_slack_event(f"slack-ask:{invocation}"):
+        return ephemeral("Open SWE is already working on that question.")
+    thread_id = ask_thread_id(channel_id, user_id, invocation)
+    background_tasks.add_task(
+        process_slack_ask,
+        SlackAskRequest(
+            channel_id=channel_id,
+            user_id=user_id,
+            question=question,
+            thread_id=thread_id,
+            command=command or ASK_COMMAND,
+            team_id=value("team_id"),
+            response_url=value("response_url"),
+        ),
+    )
+    # Empty, deliberately: the acknowledgement goes out through `response_url`
+    # instead, which is the only message a later reply can replace.
+    return Response(status_code=200)
+
+
+@router.post("/webhooks/slack/code-channel-commands")
+async def slack_code_channel_command(
+    request: common.Request, background_tasks: common.BackgroundTasks
+) -> SlashCommandResponse:
+    """Handle runtime slash commands registered for a Slack code channel."""
+    body = await request.body()
+    _verify_signature(request, body, "code-channel-commands")
+
+    form = common.parse_qs(body.decode("utf-8"))
+    value = lambda key: str((form.get(key) or [""])[0]).strip()  # noqa: E731
+    await EventLog.record(
+        request,
+        body,
+        "slack",
+        event_type=value("command"),
+        delivery_id=value("trigger_id"),
+        refs=EventRefs(slack_user_id=value("user_id"), slack_channel_id=value("channel_id")),
+    )
+    channel_id = value("channel_id")
+    user_id = value("user_id")
+    command = value("command").removeprefix("/")
+    command_text = value("text")
+    trigger_id = value("trigger_id")
+    team_id = value("team_id")
+    if not (channel_id and user_id and 1 <= len(command) <= 31 and len(command_text) <= 4000):
+        return ephemeral("That code-channel command was invalid.")
+
+    event_ts = _synthetic_slack_ts()
+    event_id = f"code-channel-command:{trigger_id or hashlib.sha256(body).hexdigest()}"
+    command_line = f"/{command}{f' {command_text}' if command_text else ''}"
+    result = await _queue_code_channel_turn(
+        background_tasks,
+        channel_id=channel_id,
+        user_id=user_id,
+        text=f"A runtime code-channel command was invoked: {command_line}",
+        event_id=event_id,
+        event_ts=event_ts,
+        explicit_request=True,
+        team_id=team_id,
+    )
+    if result["status"] != "accepted":
+        return ephemeral("Open SWE could not route that command to this code channel.")
+    return ephemeral(f"Working on /{command}…")
 
 
 @router.post("/webhooks/slack/interactivity")
@@ -967,92 +869,11 @@ async def slack_interactivity(
     if payload is None:
         common.logger.warning("Failed to parse Slack interactivity payload")
         return {"status": "error", "message": "Invalid payload"}
+    if is_slack_feedback_payload(payload):
+        return await handle_slack_feedback_interaction(payload, background_tasks)
 
     if interaction is None:
         return ignored("Invalid Slack interaction")
-    if not _answers_slack(interaction):
-        background_tasks.add_task(_act_here, interaction, payload_raw)
-        # Slack closes a submitted modal only on an empty answer.
-        return {} if interaction.type == "view_submission" else accepted("Slack click queued")
-    return await act_on_interaction(interaction, payload_raw, background_tasks)
-
-
-def _answers_slack(interaction: SlackInteraction) -> bool:
-    """Whether Slack waits for what the click does: review links, the backend's own
-    modals and option lists. Every other click is acted on after Slack has its answer."""
-    if interaction.type in {"message_action", "block_suggestion"}:
-        return True
-    if interaction.type == "block_actions" and any(
-        action.action_id in {"open_swe_option_select_review", "open_swe_option_select_accept"}
-        for action in interaction.actions
-    ):
-        return True
-    if interaction.type != "view_submission":
-        return False
-    callback_id = interaction.view.callback_id
-    return (
-        callback_id == expedited_review.CHANNEL_MODAL
-        or callback_id in human_review.PICK_MODALS
-        or app_modals.origin_here(interaction) is not None
-    )
-
-
-async def _act_here(interaction: SlackInteraction, payload_raw: str) -> None:
-    tasks = common.BackgroundTasks()
-    await act_on_interaction(interaction, payload_raw, tasks)
-    await tasks()
-
-
-async def act_on_interaction(
-    interaction: SlackInteraction,
-    payload_raw: str,
-    background_tasks: common.BackgroundTasks,
-    *,
-    origin: tuple[str, str] | None = None,
-) -> WebhookResponse | BlockSuggestionResponse | FeedbackResponse:
-    """What the backend does with a click: one it answers itself, one Trigger Server
-    refused, or one MDA's Slack channel hands it. ``origin`` is the channel and thread
-    of the button that opened a submitted modal, as Trigger Server sealed them."""
-    if interaction.type == "view_submission" and interaction.view.callback_id.startswith(
-        app_modals.PREFIX
-    ):
-        where = origin or app_modals.origin_here(interaction)
-        named = app_modals.modal_action(interaction.view.callback_id)
-        if where is None or named is None:
-            return ignored("Modal submission names no card")
-        return _act_on_modal(interaction, *named, where, background_tasks)
-    opener = next(
-        (a for a in interaction.actions if a.action_id.startswith(app_modals.PREFIX)), None
-    )
-    if interaction.type == "block_actions" and opener is not None:
-        return await app_modals.open_here(interaction, opener)
-    if interaction.type == "message_action" and interaction.callback_id == "open_swe_explain":
-        if not (
-            interaction.channel_id
-            and interaction.user.id
-            and interaction.message_ts
-            and interaction.message.text.strip()
-            and interaction.response_url
-            and interaction.trigger_id
-        ):
-            return ignored("Missing Explain This message context")
-        background_tasks.add_task(
-            process_slack_ask,
-            SlackAskRequest(
-                channel_id=interaction.channel_id,
-                user_id=interaction.user.id,
-                question="Explain this Slack message",
-                command="Explain This",
-                thread_id=ask_thread_id(
-                    interaction.channel_id, interaction.user.id, interaction.trigger_id
-                ),
-                team_id=interaction.team.id,
-                response_url=interaction.response_url,
-                selected_message=interaction.message.text,
-                message_ts=interaction.message_ts,
-            ),
-        )
-        return {}
     if (
         interaction.type == "view_submission"
         and interaction.view.callback_id == expedited_review.CHANNEL_MODAL
@@ -1075,12 +896,42 @@ async def act_on_interaction(
             background_tasks.add_task(process_feedback, interaction, feedback_action)
             return {}
 
+    if interaction.type == "block_suggestion" and interaction.container.type == "code_channel_view":
+        if not (interaction.channel_id and interaction.container.view_id and interaction.action_id):
+            return {"options": []}
+        options = await common.get_block_suggestions(
+            get_langgraph_client(),
+            interaction.channel_id,
+            interaction.container.view_id,
+            interaction.action_id,
+            interaction.value[:200],
+        )
+        return {"options": options}
+    if interaction.type == "block_actions" and interaction.container.type == "code_channel_view":
+        first_action = interaction.actions[0] if interaction.actions else None
+        event_ts = (first_action.action_ts if first_action else "") or _synthetic_slack_ts()
+        summary: JsonObject = {
+            "view_id": interaction.container.view_id,
+            "actions": [action.summary() for action in interaction.actions[:10]],
+        }
+        payload_fingerprint = hashlib.sha256(payload_raw.encode()).hexdigest()
+        return await _queue_code_channel_turn(
+            background_tasks,
+            channel_id=interaction.channel_id,
+            user_id=interaction.user.id,
+            text=_bounded_payload_text(
+                "A user interacted with a code channel Block Kit view.", summary
+            ),
+            event_id=f"code-channel-view:{interaction.trigger_id or payload_fingerprint}",
+            event_ts=event_ts,
+            explicit_request=True,
+        )
+
     action = _first_option_action(interaction.actions)
     if action is None:
-        return ignored("No Robin action")
+        return ignored("No Open SWE action")
 
-    button_value = parse_json_object((action.value or "{}").encode("utf-8"))
-    button = SlackButtonValue.parse(button_value)
+    button = SlackButtonValue.parse(parse_json_object((action.value or "{}").encode("utf-8")))
     if button is None:
         return ignored("Invalid action value")
     if button.type == "plan_approval":
@@ -1092,7 +943,7 @@ async def act_on_interaction(
             interaction.user.id,
             "This plan approval button is no longer active. Plan mode and approval gates "
             "have been removed. Open the artifact linked in the original message to review it, "
-            "or reply in this thread and mention Robin with what you'd like to do next. "
+            "or reply in this thread and mention Open SWE with what you'd like to do next. "
             "No action was taken.",
             thread_ts=interaction.message.thread_ts or interaction.container.thread_ts or None,
         )
@@ -1126,80 +977,121 @@ async def act_on_interaction(
     target = SlackRequestTarget(channel_id=channel_id, thread_ts=reply_ts or action_ts)
 
     async def dispatch() -> WebhookResponse:
-        if button.type == retry.BUTTON_TYPE:
-            request_retry = retry.SlackRetry.from_value(button_value or {})
-            if request_retry is None:
-                await common.post_slack_ephemeral_message(
-                    channel_id,
-                    user_id,
-                    "This Retry button has expired or is invalid. Send your request again to retry.",
-                    thread_ts=reply_ts or None,
-                )
-                return ignored("Invalid retry button")
-            return await request_retry.queue(interaction, channel_context, background_tasks)
-        if button.type == pr_handoff.BUTTON_TYPE:
-            handoff = pr_handoff.PrHandoff.from_value(button_value or {})
-            if handoff is None:
-                await common.post_slack_ephemeral_message(
-                    channel_id,
-                    user_id,
-                    "This Open draft PR button has expired. Ask Robin in this thread to open it.",
-                    thread_ts=reply_ts or None,
-                )
-                return ignored("Invalid PR handoff button")
-            return await handoff.queue(interaction, channel_context, background_tasks)
-        if button.type == thread_reply.BUTTON_TYPE:
-            reply = thread_reply.ThreadReply.from_value(button_value or {})
-            if reply is None:
-                await common.post_slack_ephemeral_message(
-                    channel_id,
-                    user_id,
-                    "This reply card has expired. Ask Robin for a new one.",
-                    thread_ts=reply_ts or None,
-                )
-                return ignored("Invalid thread reply button")
-            return await reply.handle(interaction, background_tasks)
         if button.type == expedited_review.BUTTON_TYPE:
             return await expedited_review.handle_button(interaction, button, background_tasks)
-        if button.type in {human_review.BUTTON_TYPE, human_review.readiness.BUTTON_TYPE}:
+        if button.type == human_review.BUTTON_TYPE:
             return await human_review.handle_button(interaction, button, background_tasks)
-        if button.type == suggested_actions.BUTTON_TYPE:
-            return await suggested_actions.handle_button(interaction, button, background_tasks)
-        if button.type == mcp_choices.BUTTON_TYPE:
-            return await mcp_choices.handle_button(interaction, button, background_tasks)
 
-        if button.type == workflow_approval.BUTTON_TYPE:
-            return await workflow_approval.handle_button(
-                interaction,
-                button,
-                background_tasks,
-                channel_context=channel_context,
-                thread_ts=thread_ts,
+        if button.type == act_as.BUTTON_TYPE:
+            return await act_as.handle_button(interaction, button, background_tasks)
+
+        if button.type == "workflow_push_approval":
+            if not channel_id or not thread_ts or not button.fingerprint:
+                return ignored("Missing workflow approval context")
+
+            thread_id = await common.lookup_slack_thread_id(
+                get_langgraph_client(), channel_id, thread_ts
             )
+            if not thread_id:
+                return ignored("Slack thread is not associated")
+            if button.action not in {"approve", "reject"}:
+                return ignored("Unknown workflow approval action")
+            approved = button.action == "approve"
+            record = await common.decide_workflow_push_approval(
+                thread_id, button.fingerprint, approved=approved, actor=user_id
+            )
+            if record is None:
+                await common.post_slack_thread_reply(
+                    channel_id=channel_id,
+                    thread_ts=reply_ts,
+                    text="I couldn't find that workflow approval request. Trigger the push again to create a fresh approval.",
+                    agent_thread_id=thread_id,
+                )
+                return ignored("workflow approval not found")
+            background_tasks.add_task(
+                _update_selected_option_message,
+                interaction,
+                action,
+                "Approve workflow push" if approved else "Reject workflow push",
+            )
+            if not approved:
+                await common.post_slack_thread_reply(
+                    channel_id=channel_id,
+                    thread_ts=reply_ts,
+                    text=f"Workflow push rejected for fingerprint `{button.fingerprint}`. No workflow files will be pushed.",
+                    agent_thread_id=thread_id,
+                )
+                return accepted("Workflow push rejected")
+
+            await common.post_slack_thread_reply(
+                channel_id=channel_id,
+                thread_ts=reply_ts,
+                text=f"Workflow push approved for fingerprint `{button.fingerprint}`. Open SWE will retry the blocked push.",
+                agent_thread_id=thread_id,
+            )
+            repo = await common.get_slack_repo_config(
+                channel_id,
+                thread_ts,
+                slack_user_id=user_id,
+                channel_context=channel_context,
+                thread_id=thread_id,
+            )
+            background_tasks.add_task(
+                service.process_slack_mention,
+                SlackRequest(
+                    channel_id=channel_id,
+                    channel_context=channel_context,
+                    thread_ts=thread_ts,
+                    event_ts=interaction.message.ts,
+                    user_id=user_id,
+                    text=(
+                        "The workflow-file push approval was approved. Retry the blocked "
+                        "git push now; do not alter workflow files before pushing."
+                    ),
+                    bot_user_id=common.SLACK_BOT_USER_ID,
+                    thread_id=thread_id,
+                    concierge_mode=in_concierge_mode,
+                    reply_thread_ts=reply_thread_ts,
+                ),
+                repo,
+            )
+            return accepted("Workflow push approved, retry queued")
 
         if button.type != "open_swe_option":
             return ignored("Unknown action type")
-
-        if button.user_id is not None and button.user_id != user_id:
-            await common.post_slack_ephemeral_message(
-                channel_id,
-                user_id,
-                "This choice is for someone else. No action was taken.",
-                thread_ts=reply_ts or None,
-            )
-            return ignored("Only the choice recipient can select an option")
 
         response = button.response.strip()
         if not response:
             return ignored("Empty response")
 
-        option_thread_ts = thread_ts or action_ts
+        # A code channel is one session, so its buttons map to the session, not the clicked message.
+        in_code_channel = await common.is_code_channel(channel_id)
+        option_thread_ts = (
+            common.CODE_CHANNEL_SESSION_TS if in_code_channel else thread_ts or action_ts
+        )
         if not channel_id or not option_thread_ts or not action_ts or not user_id:
             return ignored("Missing Slack action context")
 
-        thread_id = await common.lookup_slack_thread_id(channel_id, option_thread_ts)
+        thread_id = await common.lookup_slack_thread_id(
+            get_langgraph_client(), channel_id, option_thread_ts
+        )
         if not thread_id:
             return ignored("Slack thread is not associated")
+        # A review guide's "Looks good" is recorded by the server, never by the model, and
+        # only for the person being walked through: approval marks their lines as reviewed.
+        guide = (
+            await ReviewGuideSession.for_channel(channel_id)
+            if in_code_channel and response == LOOKS_GOOD
+            else None
+        )
+        if guide is not None:
+            if not await guide.is_reader(user_id):
+                return ignored("Only the review guide's reader can approve its chunks")
+            background_tasks.add_task(
+                _update_selected_option_message, interaction, action, response
+            )
+            background_tasks.add_task(advance, channel_id, interaction.message_ts)
+            return accepted("Slack option queued")
         repo = await common.get_slack_repo_config(
             channel_id,
             option_thread_ts,
@@ -1207,43 +1099,27 @@ async def act_on_interaction(
             channel_context=channel_context,
             thread_id=thread_id,
         )
-        background_tasks.add_task(
-            _update_selected_option_message, interaction, action, button.label or response
-        )
+        background_tasks.add_task(_update_selected_option_message, interaction, action, response)
         request = SlackRequest(
             channel_id=channel_id,
             channel_context=channel_context,
             thread_ts=option_thread_ts,
             event_ts=action_ts,
-            option_selection=True,
             user_id=user_id,
             text=response,
             bot_user_id=common.SLACK_BOT_USER_ID,
             thread_id=thread_id,
             concierge_mode=in_concierge_mode,
             reply_thread_ts=reply_thread_ts,
+            treat_all_messages_as_mentions=in_code_channel,
+            code_channel=in_code_channel,
+            explicit_request=in_code_channel,
         )
 
         background_tasks.add_task(service.process_slack_mention, request, repo)
         return accepted("Slack option queued")
 
     return await answer_slack_request(target, dispatch)
-
-
-def _act_on_modal(
-    interaction: SlackInteraction,
-    name: str,
-    id: str,
-    origin: tuple[str, str],
-    background_tasks: common.BackgroundTasks,
-) -> WebhookResponse:
-    if name == expedited_review.CHANNEL_MODAL:
-        return expedited_review.handle_picker_modal(interaction, id, origin, background_tasks)
-    if (pick_modal := human_review.PICK_MODALS.get(name)) is not None:
-        return human_review.handle_pick_submission(
-            interaction, pick_modal, id, origin, background_tasks
-        )
-    return ignored("Unknown modal")
 
 
 async def _update_selected_option_message(

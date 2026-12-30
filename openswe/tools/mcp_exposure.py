@@ -2,13 +2,12 @@
 
 from collections.abc import Awaitable, Callable
 from types import FunctionType
-from typing import ParamSpec, TypeVar
-
-from openswe.mcp.caller import Access
+from typing import Literal, ParamSpec, TypeVar
 
 P = ParamSpec("P")
 R = TypeVar("R")
 
+Access = Literal["session", "admin"]
 EXPOSED_TOOLS: dict[str, tuple[Callable[..., Awaitable[object]], Access]] = {}
 
 

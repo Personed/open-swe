@@ -1,21 +1,21 @@
 """Slack reaction feedback handling."""
 
 import logging
-from datetime import timedelta
+from collections.abc import Mapping
 from typing import Any
 
-from openswe.event_claims import claim, held
-from openswe.slack.records import SlackMessage, lookup_slack_run_mapping
-from openswe.utils.langsmith import (
-    REACTIONS_FEEDBACK_KEY,
-    create_langsmith_feedback,
-    delete_langsmith_feedback,
-)
+from langgraph_sdk import get_client
+from langgraph_sdk.client import LangGraphClient
+
+from openswe.config import ENV
+from openswe.slack.client import lookup_slack_run_mapping
+from openswe.utils.langsmith import create_langsmith_feedback, delete_langsmith_feedback
 from openswe.utils.reviewer_outcomes import outcome_from_score as _outcome_from_score
 from openswe.utils.reviewer_outcomes import upsert_run_outcome
 
 logger = logging.getLogger(__name__)
 
+LANGGRAPH_URL = ENV.LANGGRAPH_URL.get()
 
 FEEDBACK_REACTIONS: dict[str, float] = {
     "+1": 1.0,
@@ -24,31 +24,80 @@ FEEDBACK_REACTIONS: dict[str, float] = {
     "thumbsdown": 0.0,
 }
 
-# Slack retries a delivery for minutes at most.
-_REACTION_EVENT_TTL = timedelta(days=1)
+_REACTION_STATE_NAMESPACE = "slack_reaction_state"
+_REACTION_EVENT_NAMESPACE = "slack_reaction_events"
+
+
+def _read_active_reactions(item: Mapping[str, Any] | None) -> set[str]:
+    if not item:
+        return set()
+    value = item.get("value")
+    if not isinstance(value, dict):
+        return set()
+    reactions = value.get("reactions")
+    if not isinstance(reactions, list):
+        return set()
+    return {reaction for reaction in reactions if isinstance(reaction, str)}
 
 
 def _feedback_key(channel_id: str, user_id: str, message_ts: str) -> str:
     return f"slack_reaction:{channel_id}:{user_id}:{message_ts}"
 
 
-def _event_claim_key(channel_id: str, event_id: str) -> str:
-    return f"{channel_id}:{event_id}"
+def _reaction_state_key(run_id: str, user_id: str, message_ts: str) -> str:
+    return f"{run_id}:{user_id}:{message_ts}"
 
 
-async def _event_was_processed(channel_id: str, event_id: str) -> bool:
-    return bool(event_id) and await held(
-        "slack_reaction_event", _event_claim_key(channel_id, event_id)
+async def _event_was_processed(
+    langgraph_client: LangGraphClient, channel_id: str, event_id: str
+) -> bool:
+    if not event_id:
+        return False
+    item = await langgraph_client.store.get_item((_REACTION_EVENT_NAMESPACE, channel_id), event_id)
+    return bool(item)
+
+
+async def _mark_event_processed(
+    langgraph_client: LangGraphClient, channel_id: str, event_id: str
+) -> None:
+    if not event_id:
+        return
+    await langgraph_client.store.put_item(
+        (_REACTION_EVENT_NAMESPACE, channel_id), event_id, {"event_id": event_id}
     )
 
 
-async def _mark_event_processed(channel_id: str, event_id: str) -> None:
-    if event_id:
-        await claim(
-            "slack_reaction_event",
-            _event_claim_key(channel_id, event_id),
-            ttl=_REACTION_EVENT_TTL,
-        )
+async def _update_reaction_state(
+    langgraph_client: LangGraphClient,
+    *,
+    channel_id: str,
+    run_id: str,
+    user_id: str,
+    message_ts: str,
+    reaction: str,
+    added: bool,
+) -> set[str]:
+    namespace = (_REACTION_STATE_NAMESPACE, channel_id)
+    key = _reaction_state_key(run_id, user_id, message_ts)
+    item = await langgraph_client.store.get_item(namespace, key)
+    active_reactions = _read_active_reactions(item)
+
+    if added:
+        active_reactions.add(reaction)
+    else:
+        active_reactions.discard(reaction)
+
+    await langgraph_client.store.put_item(
+        namespace,
+        key,
+        {
+            "run_id": run_id,
+            "user_id": user_id,
+            "message_ts": message_ts,
+            "reactions": sorted(active_reactions),
+        },
+    )
+    return active_reactions
 
 
 def _score_reactions(reactions: set[str]) -> float | None:
@@ -72,7 +121,7 @@ async def process_slack_reaction(
     added: bool,
 ) -> None:
     reaction = event.get("reaction")
-    if not isinstance(reaction, str) or not reaction:
+    if not isinstance(reaction, str) or reaction not in FEEDBACK_REACTIONS:
         return
 
     item = event.get("item")
@@ -92,23 +141,25 @@ async def process_slack_reaction(
     ):
         return
 
-    if await _event_was_processed(channel_id, event_id):
+    langgraph_client = get_client(url=LANGGRAPH_URL)
+    if await _event_was_processed(langgraph_client, channel_id, event_id):
         return
 
-    mapping = await lookup_slack_run_mapping(channel_id, message_ts)
-    if mapping is None:
+    mapping = await lookup_slack_run_mapping(langgraph_client, channel_id, message_ts)
+    if not mapping:
         logger.debug(
             "No run mapping for Slack reaction on channel=%s message=%s",
             channel_id,
             message_ts,
         )
         return
-    run_id = mapping.run_id
-    if run_id is None:
+    run_id_value = mapping.get("run_id")
+    if not isinstance(run_id_value, str) or not run_id_value:
         return
+    run_id = run_id_value
 
-    triggering_user_id = mapping.triggering_user_id
-    if triggering_user_id and triggering_user_id != user_id:
+    triggering_user_id = mapping.get("triggering_user_id")
+    if isinstance(triggering_user_id, str) and triggering_user_id and triggering_user_id != user_id:
         # Only the user who triggered the run may give feedback on it. Other
         # reactors are ignored to keep eval signal clean in shared channels.
         logger.debug(
@@ -118,47 +169,33 @@ async def process_slack_reaction(
         )
         return
 
-    active_reactions = await SlackMessage.toggle_reaction(
-        channel_id, message_ts, user_id, reaction, added=added
+    active_reactions = await _update_reaction_state(
+        langgraph_client,
+        channel_id=channel_id,
+        run_id=run_id,
+        user_id=user_id,
+        message_ts=message_ts,
+        reaction=reaction,
+        added=added,
     )
 
+    key = _feedback_key(channel_id, user_id, message_ts)
     source_info = {
         "source": "slack_reaction",
         "channel_id": channel_id,
         "message_ts": message_ts,
         "user_id": user_id,
     }
-    reactions_identity = f"{REACTIONS_FEEDBACK_KEY}:{channel_id}:{user_id}:{message_ts}"
-    if active_reactions:
+    score = _score_reactions(active_reactions)
+    if score is None:
+        success = await delete_langsmith_feedback(run_id, key)
+    else:
         success = await create_langsmith_feedback(
             run_id,
-            REACTIONS_FEEDBACK_KEY,
-            thread_id=mapping.agent_thread_id,
-            value={"reactions": sorted(active_reactions)},
-            comment=f"Slack reactions from user {user_id}",
-            source_info=source_info,
-            identity=reactions_identity,
-        )
-    else:
-        success = await delete_langsmith_feedback(run_id, reactions_identity)
-    if reaction not in FEEDBACK_REACTIONS:
-        if success:
-            await _mark_event_processed(channel_id, event_id)
-        return
-
-    key = _feedback_key(channel_id, user_id, message_ts)
-    feedback_reactions = active_reactions & FEEDBACK_REACTIONS.keys()
-    score = _score_reactions(feedback_reactions)
-    if score is None:
-        scored = await delete_langsmith_feedback(run_id, key)
-    else:
-        scored = await create_langsmith_feedback(
-            run_id,
             key,
-            thread_id=mapping.agent_thread_id,
             score=score,
             comment=f"Slack reaction feedback from user {user_id}",
-            source_info={**source_info, "reactions": sorted(feedback_reactions)},
+            source_info={**source_info, "reactions": sorted(active_reactions)},
         )
 
     outcome = _outcome_from_score(score, source="slack")
@@ -171,8 +208,8 @@ async def process_slack_reaction(
             extra={"channel_id": channel_id},
         )
 
-    if success and scored:
-        await _mark_event_processed(channel_id, event_id)
+    if success:
+        await _mark_event_processed(langgraph_client, channel_id, event_id)
 
 
 async def process_slack_reaction_added(event: dict[str, Any], event_id: str = "") -> None:

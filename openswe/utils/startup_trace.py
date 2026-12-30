@@ -8,8 +8,8 @@ and replayed once a parent span exists.
 
 import logging
 import time
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -18,8 +18,6 @@ from typing import Any
 from langchain_core.runnables.config import ensure_config
 from langsmith.run_helpers import get_current_run_tree
 from langsmith.run_trees import RunTree
-
-from openswe.utils.timing import RequestTimings
 
 logger = logging.getLogger(__name__)
 
@@ -42,39 +40,20 @@ _PHASES: dict[str, list[_Phase]] = {}
 _CURRENT: ContextVar[tuple[str, str] | None] = ContextVar("startup_phase", default=None)
 
 
-@contextmanager
-def apm_span(name: str, tags: dict[str, Any]) -> Iterator[None]:
-    """Open a Datadog APM span (a no-op without ddtrace), timing it into any
-    ``RequestTimings`` being logged, since traces are sampled and logs are not.
-
-    ``tags`` is read again as the block ends, so the block can add what it learns.
-    """
-    traced = None
+def apm_span(name: str, tags: dict[str, Any]):
+    """Open a Datadog APM span, or a no-op when ddtrace is not installed."""
     try:
         from ddtrace.trace import tracer  # pyright: ignore[reportMissingImports]
     except ImportError:
         try:
             from ddtrace import tracer  # pyright: ignore[reportMissingImports]
         except ImportError:
-            tracer = None
-    if tracer is not None:
-        traced = tracer.trace(name, service="openswe", resource=name)
-        for key, value in tags.items():
-            if value is not None:
-                traced.set_tag(key, value)
-    opened = len(tags)
-    start = time.perf_counter()
-    try:
-        with traced if traced is not None else nullcontext():
-            try:
-                yield
-            finally:
-                if traced is not None and len(tags) > opened:
-                    for key, value in list(tags.items())[opened:]:
-                        if value is not None:
-                            traced.set_tag(key, value)
-    finally:
-        RequestTimings.record(name, (time.perf_counter() - start) * 1000)
+            return nullcontext()
+    span = tracer.trace(name, service="openswe", resource=name)
+    for key, value in tags.items():
+        if value is not None:
+            span.set_tag(key, value)
+    return span
 
 
 def _open(thread_id: str, name: str, metadata: dict[str, Any]) -> _Phase | None:
@@ -106,17 +85,10 @@ def _close(phase: _Phase | None, error: BaseException | None) -> None:
 
 
 @asynccontextmanager
-async def aphase(
-    thread_id: str | None, name: str, **metadata: Any
-) -> AsyncIterator[dict[str, Any]]:
-    """Time a startup step for later replay into the trace.
-
-    The block is handed a dict: what it puts there (where its time went, what it found)
-    is recorded with the step as it ends, beside the ``metadata`` it opened with.
-    """
-    learned: dict[str, Any] = {}
+async def aphase(thread_id: str | None, name: str, **metadata: Any) -> AsyncIterator[None]:
+    """Time a startup step for later replay into the trace."""
     if not thread_id:
-        yield learned
+        yield
         return
     phase = _open(thread_id, name, metadata)
     token = _CURRENT.set((thread_id, name))
@@ -125,14 +97,7 @@ async def aphase(
             f"startup.{key}": value for key, value in {"thread_id": thread_id, **metadata}.items()
         }
         with apm_span(f"agent.startup.{name}", tags):
-            try:
-                yield learned
-            finally:
-                found = {key: value for key, value in learned.items() if value is not None}
-                # Added after the opening tags, which is how the span tells them apart.
-                tags.update({f"startup.{key}": value for key, value in found.items()})
-                if phase is not None:
-                    phase.metadata.update(found)
+            yield
     except BaseException as exc:
         _close(phase, exc)
         raise

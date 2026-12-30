@@ -1,53 +1,47 @@
 """Tests for the recent-thread digest selected for the system prompt."""
 
-import asyncio
-from datetime import UTC, datetime
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
-from uuid import UUID
+from typing import cast
 
 import pytest
+from langgraph_sdk.client import LangGraphClient
 
-from openswe.threads.identity import ThreadIdentity
-from openswe.threads.index import IndexedThread, ThreadSearch
 from openswe.threads.recent_context import (
     RecentContextAudience,
     RecentContextSelector,
     RecentThreadContext,
-    recent_thread_context_section,
     render_recent_thread_context,
 )
-from openswe.utils.json_types import JsonObject
-from openswe.utils.thread_participants import PARTICIPANT_EMAILS_KEY
-
-
-@pytest.fixture(autouse=True)
-def no_robin_account(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ThreadIdentity, "user", AsyncMock(return_value=None))
+from openswe.utils.json_types import JsonObject, ThreadLike
 
 
 class FakeThreads:
-    """Serves one dataset per identity filter: logins first, then emails."""
-
-    def __init__(self, datasets: list[list[IndexedThread]]) -> None:
+    def __init__(self, datasets: list[list[ThreadLike]]) -> None:
         self._datasets = datasets
-        self.calls: list[tuple[JsonObject, int, int]] = []
-        self.in_flight = 0
-        self.max_in_flight = 0
+        self._dataset_index = -1
+        self.calls: list[tuple[int, int]] = []
 
-    async def search(self, query: ThreadSearch) -> list[IndexedThread]:
-        self.calls.append((query.metadata, query.offset, query.limit))
-        self.in_flight += 1
-        self.max_in_flight = max(self.max_in_flight, self.in_flight)
-        try:
-            # Yield so that searches issued together overlap, as real requests do.
-            await asyncio.sleep(0)
-            index = 1 if PARTICIPANT_EMAILS_KEY in query.metadata else 0
-            if index >= len(self._datasets):
-                return []
-            return self._datasets[index][query.offset : query.offset + query.limit]
-        finally:
-            self.in_flight -= 1
+    async def search(
+        self,
+        *,
+        metadata: JsonObject,
+        limit: int,
+        offset: int,
+        sort_by: str,
+        sort_order: str,
+        select: list[str],
+    ) -> list[ThreadLike]:
+        del metadata, sort_by, sort_order, select
+        if offset == 0:
+            self._dataset_index += 1
+        self.calls.append((offset, limit))
+        if self._dataset_index >= len(self._datasets):
+            return []
+        return self._datasets[self._dataset_index][offset : offset + limit]
+
+
+class FakeClient:
+    def __init__(self, datasets: list[list[ThreadLike]]) -> None:
+        self.threads = FakeThreads(datasets)
 
 
 def thread(
@@ -66,7 +60,7 @@ def thread(
     schedule_id: str | None = None,
     source_context: JsonObject | None = None,
     participants: dict[str, bool] | None = None,
-) -> IndexedThread:
+) -> ThreadLike:
     metadata: JsonObject = {
         "owner_login": owner_login,
         "visibility": visibility,
@@ -91,30 +85,27 @@ def thread(
         metadata["schedule_id"] = schedule_id
     if source_context is not None:
         metadata["source_context"] = source_context
-    timestamp = datetime.fromtimestamp(updated_at / 1000, tz=UTC)
-    return IndexedThread(
-        thread_id=thread_id,
-        runtime="mda",
-        status="idle",
-        metadata=metadata,
-        created_at=timestamp,
-        updated_at=timestamp,
-    )
+    return {
+        "thread_id": thread_id,
+        "status": "idle",
+        "metadata": metadata,
+        "updated_at": str(updated_at // 1000),
+        "created_at": str(updated_at // 1000),
+    }
 
 
 def selector(
-    datasets: list[list[IndexedThread]],
+    datasets: list[list[ThreadLike]],
     *,
     audience: RecentContextAudience = "private",
     email: str | None = None,
     exclude_thread_id: str | None = None,
     slack_team_id: str | None = None,
     slack_channel_id: str | None = None,
-    store: FakeThreads | None = None,
 ) -> RecentContextSelector:
-    fake = store or FakeThreads(datasets)
+    client = cast(LangGraphClient, FakeClient(datasets))
     return RecentContextSelector(
-        fake.search,
+        client,
         audience=audience,
         login="alice",
         email=email,
@@ -131,23 +122,6 @@ async def test_deduplicates_identity_matches_and_ties_are_deterministic() -> Non
     assert [context.thread_id for context in selected] == ["tie-b", "tie-a"]
 
 
-async def test_finds_threads_made_before_the_person_linked_github(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    person = UUID(int=1)
-    monkeypatch.setattr(ThreadIdentity, "user", AsyncMock(return_value=SimpleNamespace(id=person)))
-    store = FakeThreads([[thread("t", updated_at=2_000)]])
-    await selector([], store=store).select()
-    assert {"participant_logins": {f"user:{person}": True}} in [c[0] for c in store.calls]
-
-
-@pytest.mark.parametrize("resolved", [None, False, True])
-async def test_resolution_matches_thread_listing(resolved: bool | None) -> None:
-    selected = await selector([[thread("t", updated_at=2_000, resolved=resolved)]]).select()
-    assert len(selected) == 1
-    assert selected[0].resolved is (resolved is True)
-
-
 async def test_admin_never_receives_another_users_private_thread() -> None:
     private = thread("private", updated_at=9_999, visibility="private", owner_login="bob")
     assert await selector([[private]]).select() == []
@@ -156,7 +130,7 @@ async def test_admin_never_receives_another_users_private_thread() -> None:
 async def test_shared_slack_receives_only_same_team_channel_public_threads() -> None:
     def slack_thread(
         thread_id: str, channel_id: str, team_id: str, **metadata: object
-    ) -> IndexedThread:
+    ) -> ThreadLike:
         return thread(
             thread_id,
             updated_at=3_000,
@@ -201,47 +175,6 @@ async def test_excluded_categories_and_automation_are_dropped() -> None:
     ]
     selected = await selector([rows]).select()
     assert [context.thread_id for context in selected] == ["good"]
-
-
-async def test_identity_filters_are_searched_concurrently_with_unchanged_scope() -> None:
-    by_login = [thread("login-only", updated_at=3_000), thread("both", updated_at=2_000)]
-    by_email = [thread("email-only", updated_at=4_000), thread("both", updated_at=2_000)]
-    store = FakeThreads([by_login, by_email])
-    selected = await selector(
-        [], email=" Alice@Example.com ", exclude_thread_id="current", store=store
-    ).select()
-
-    assert [context.thread_id for context in selected] == ["email-only", "login-only", "both"]
-    assert store.max_in_flight == 2
-    assert store.calls == [
-        ({"participant_logins": {"alice": True}}, 0, 50),
-        ({"participant_emails": {"alice@example.com": True}}, 0, 50),
-    ]
-
-
-async def test_login_only_scan_pages_through_its_cap() -> None:
-    rows = [thread(f"t{index}", updated_at=10_000 - index) for index in range(120)]
-    store = FakeThreads([rows])
-    selected = await selector([], store=store).select()
-
-    assert [context.thread_id for context in selected] == ["t0", "t1", "t2", "t3", "t4"]
-    assert [(offset, limit) for _, offset, limit in store.calls] == [(0, 50), (50, 50)]
-
-
-async def test_section_keeps_other_users_private_threads_out() -> None:
-    store = FakeThreads(
-        [
-            [
-                thread("mine", updated_at=3_000, visibility="private"),
-                thread("theirs", updated_at=4_000, visibility="private", owner_login="bob"),
-            ]
-        ]
-    )
-    with patch("openswe.threads.recent_context.THREADS.search", new=store.search):
-        section = await recent_thread_context_section(audience="private", login="alice")
-
-    assert "Thread: mine" in section
-    assert "theirs" not in section
 
 
 @pytest.mark.parametrize("field", ["title", "repo", "source", "thread_id"])

@@ -1,48 +1,234 @@
-"""Dashboard API for LangSmith Managed Tools."""
+"""Dashboard API for instance-wide, workspace, and per-user MCP connections."""
 
 import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, RedirectResponse
+from pydantic import BaseModel
 
 from openswe.audit_logs.middleware import audit_endpoint
 from openswe.dashboard.deps import ADMIN_DEP, SESSION_DEP
-from openswe.dashboard.oauth import session_user_id
-from openswe.dashboard.principal import LangSmithCaller
-from openswe.mcp.cards import ChoiceAnswer, ChoiceRefused, ConnectCard, connect_service
-from openswe.mcp.choices import McpChoices
+from openswe.dashboard.oauth import frontend_base_url
+from openswe.mcp.cards import ConnectCard
+from openswe.mcp.instance import (
+    delete_instance_mcp,
+    discover_instance_mcp,
+    get_instance_mcp,
+    list_instance_mcps,
+    save_instance_mcp,
+)
 from openswe.mcp.managed import (
-    BotKitViewer,
+    Gateway,
+    GatewayStatus,
     LangSmithNotConnected,
-    ManagedServer,
     ManagedToolsError,
-    NewServer,
-    PersonalTools,
+    connect_link,
+    gateway_id,
+    gateway_status,
+    list_gateways,
     managed_tools_configured,
 )
-from openswe.threads.plan_api import fetch_thread_metadata
-from openswe.threads.summary import thread_is_owner
+from openswe.mcp.models import (
+    MCPConnection,
+    MCPConnectionPublic,
+    MCPConnectionUpdate,
+    MCPToolDescription,
+)
+from openswe.mcp.user import (
+    delete_user_mcp,
+    discover_user_mcp,
+    get_user_mcp,
+    list_user_mcps,
+    save_user_mcp,
+)
+from openswe.mcp.workspace import (
+    MCPRoute,
+    delete_workspace_mcp,
+    get_workspace_mcp,
+    list_workspace_mcps,
+    save_workspace_mcp,
+)
+from openswe.tool_loaders.workspace_mcp import discover_workspace_mcp
+from openswe.utils.dashboard_links import dashboard_thread_url
+from openswe.workspaces.store import slugify
 
 logger = logging.getLogger(__name__)
 
 
+def _reveal_mcp_headers(record: MCPConnection | None) -> JSONResponse:
+    if record is None:
+        raise HTTPException(404, "MCP connection not found")
+    try:
+        headers = record.connection_headers()
+    except ValueError:
+        raise HTTPException(400, "MCP authentication headers could not be decrypted") from None
+    return JSONResponse(content=headers, headers={"Cache-Control": "no-store"})
+
+
+def _normalized_workspace(raw: str) -> str:
+    try:
+        return slugify(raw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+instance_mcp_router = APIRouter(route_class=MCPRoute)
+
+
+@instance_mcp_router.get("/mcps", response_model=list[MCPConnectionPublic])
+async def api_list_instance_mcps(_admin: dict[str, Any] = ADMIN_DEP) -> list[dict[str, Any]]:
+    return await list_instance_mcps()
+
+
+@instance_mcp_router.put("/mcps/{name}", response_model=MCPConnectionPublic)
+@audit_endpoint
+async def api_save_instance_mcp(
+    name: str, update: MCPConnectionUpdate, _admin: dict[str, Any] = ADMIN_DEP
+) -> dict[str, Any]:
+    try:
+        return await save_instance_mcp(name, update)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@instance_mcp_router.delete("/mcps/{name}", status_code=204)
+@audit_endpoint
+async def api_delete_instance_mcp(name: str, _admin: dict[str, Any] = ADMIN_DEP) -> None:
+    await delete_instance_mcp(name)
+
+
+@instance_mcp_router.post("/mcps/{name}/headers/reveal")
+@audit_endpoint
+async def api_reveal_instance_mcp_headers(
+    name: str, _admin: dict[str, Any] = ADMIN_DEP
+) -> JSONResponse:
+    return _reveal_mcp_headers(await get_instance_mcp(name))
+
+
+@instance_mcp_router.post("/mcps/{name}/discover", response_model=list[MCPToolDescription])
+async def api_discover_instance_mcp(
+    name: str,
+    update: MCPConnectionUpdate | None = None,
+    _admin: dict[str, Any] = ADMIN_DEP,
+) -> list[dict[str, str]]:
+    try:
+        return await discover_instance_mcp(name, update)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+workspace_mcp_router = APIRouter(route_class=MCPRoute)
+
+
+@workspace_mcp_router.get("/workspaces/{workspace}/mcps", response_model=list[MCPConnectionPublic])
+async def api_list_workspace_mcps(
+    workspace: str, _admin: dict[str, Any] = ADMIN_DEP
+) -> list[dict[str, Any]]:
+    return await list_workspace_mcps(_normalized_workspace(workspace))
+
+
+@workspace_mcp_router.put("/workspaces/{workspace}/mcps/{name}", response_model=MCPConnectionPublic)
+@audit_endpoint
+async def api_save_workspace_mcp(
+    workspace: str,
+    name: str,
+    update: MCPConnectionUpdate,
+    _admin: dict[str, Any] = ADMIN_DEP,
+) -> dict[str, Any]:
+    try:
+        return await save_workspace_mcp(_normalized_workspace(workspace), name, update)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@workspace_mcp_router.delete("/workspaces/{workspace}/mcps/{name}", status_code=204)
+@audit_endpoint
+async def api_delete_workspace_mcp(
+    workspace: str, name: str, _admin: dict[str, Any] = ADMIN_DEP
+) -> None:
+    await delete_workspace_mcp(_normalized_workspace(workspace), name)
+
+
+@workspace_mcp_router.post("/workspaces/{workspace}/mcps/{name}/headers/reveal")
+@audit_endpoint
+async def api_reveal_workspace_mcp_headers(
+    workspace: str,
+    name: str,
+    _admin: dict[str, Any] = ADMIN_DEP,
+) -> JSONResponse:
+    return _reveal_mcp_headers(await get_workspace_mcp(_normalized_workspace(workspace), name))
+
+
+@workspace_mcp_router.post(
+    "/workspaces/{workspace}/mcps/{name}/discover", response_model=list[MCPToolDescription]
+)
+async def api_discover_workspace_mcp(
+    workspace: str,
+    name: str,
+    update: MCPConnectionUpdate | None = None,
+    _admin: dict[str, Any] = ADMIN_DEP,
+) -> list[dict[str, str]]:
+    try:
+        return await discover_workspace_mcp(_normalized_workspace(workspace), name, update)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+user_mcp_router = APIRouter(route_class=MCPRoute)
+
+
+@user_mcp_router.get("/my-mcps", response_model=list[MCPConnectionPublic])
+async def api_list_my_mcps(session: dict[str, Any] = SESSION_DEP) -> list[dict[str, Any]]:
+    return await list_user_mcps(session["sub"])
+
+
+@user_mcp_router.put("/my-mcps/{name}", response_model=MCPConnectionPublic)
+@audit_endpoint
+async def api_save_my_mcp(
+    name: str,
+    update: MCPConnectionUpdate,
+    session: dict[str, Any] = SESSION_DEP,
+) -> dict[str, Any]:
+    try:
+        return await save_user_mcp(session["sub"], name, update)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@user_mcp_router.delete("/my-mcps/{name}", status_code=204)
+@audit_endpoint
+async def api_delete_my_mcp(name: str, session: dict[str, Any] = SESSION_DEP) -> None:
+    await delete_user_mcp(session["sub"], name)
+
+
+@user_mcp_router.post("/my-mcps/{name}/headers/reveal")
+@audit_endpoint
+async def api_reveal_my_mcp_headers(
+    name: str,
+    session: dict[str, Any] = SESSION_DEP,
+) -> JSONResponse:
+    return _reveal_mcp_headers(await get_user_mcp(session["sub"], name))
+
+
+@user_mcp_router.post("/my-mcps/{name}/discover", response_model=list[MCPToolDescription])
+async def api_discover_my_mcp(
+    name: str,
+    update: MCPConnectionUpdate | None = None,
+    session: dict[str, Any] = SESSION_DEP,
+) -> list[dict[str, str]]:
+    try:
+        return await discover_user_mcp(session["sub"], name, update)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
 class ManagedToolsView(BaseModel):
-    """The caller's own LMT services: those they connected, and those they could."""
+    """The managed tools gateways the caller's workspaces use, and what each still needs."""
 
     configured: bool
     langsmith_connected: bool = False
-    servers: list[ManagedServer] = []
-
-
-class BotToolsView(BaseModel):
-    """The services in Robin's bot kit, and whether the bot's LMT profile can use each."""
-
-    configured: bool
-    langsmith_connected: bool = False
-    """Whether the admin's own LangSmith sign-in, which LMT requires to read a kit, works."""
-    servers: list[ManagedServer] = []
+    gateways: list[GatewayStatus]
 
 
 class ManagedConnectResponse(BaseModel):
@@ -50,65 +236,69 @@ class ManagedConnectResponse(BaseModel):
     url: str | None = None
 
 
-router = APIRouter()
+async def _gateway_workspaces() -> dict[str, list[str]]:
+    """Each gateway an admin picked, with the workspaces that load it."""
+    from openswe.dashboard.workspace_settings import get_workspace_settings
+    from openswe.workspaces.store import list_workspace_options
+
+    by_gateway: dict[str, list[str]] = {}
+    for option in await list_workspace_options():
+        slug = str(option["slug"])
+        if gateway := (await get_workspace_settings(slug)).managed_tools_gateway_id:
+            by_gateway.setdefault(gateway, []).append(slug)
+    return by_gateway
 
 
-def _managed_error(exc: ManagedToolsError) -> HTTPException:
-    return HTTPException(409 if isinstance(exc, LangSmithNotConnected) else 502, str(exc))
+managed_mcp_router = APIRouter(route_class=MCPRoute)
 
 
-@router.get("/my-managed-tools", response_model=ManagedToolsView)
+@managed_mcp_router.get("/managed-tools/gateways", response_model=list[Gateway])
+async def api_list_managed_tools_gateways(admin: dict[str, Any] = ADMIN_DEP) -> list[Gateway]:
+    """Gateways an admin can pick for a workspace, read with the admin's own LangSmith login."""
+    try:
+        return await list_gateways(admin["sub"])
+    except LangSmithNotConnected as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ManagedToolsError as exc:
+        raise HTTPException(502, str(exc)) from None
+
+
+@managed_mcp_router.get("/my-managed-tools", response_model=ManagedToolsView)
 async def api_my_managed_tools(session: dict[str, Any] = SESSION_DEP) -> ManagedToolsView:
     if not managed_tools_configured():
-        return ManagedToolsView(configured=False)
-    try:
-        # A page a person looks at asks LangSmith now, not the runs' cached copy.
-        servers = await PersonalTools.for_request(session).kit_servers(fresh=True)
-    except LangSmithNotConnected:
-        return ManagedToolsView(configured=True)
-    except ManagedToolsError as exc:
-        raise _managed_error(exc) from None
-    return ManagedToolsView(
-        configured=True,
-        langsmith_connected=True,
-        servers=[server for server in servers if server.enabled],
-    )
+        return ManagedToolsView(configured=False, gateways=[])
+    gateways = await _gateway_workspaces()
+    statuses: list[GatewayStatus] = []
+    for gateway, workspaces in gateways.items():
+        try:
+            statuses.append(await gateway_status(session["sub"], gateway, workspaces))
+        except LangSmithNotConnected:
+            return ManagedToolsView(configured=True, gateways=[])
+        except ManagedToolsError:
+            # One deleted or unreachable gateway must not hide the others.
+            logger.warning(
+                "Managed tools gateway status unavailable",
+                extra={"gateway": gateway, "workspaces": workspaces},
+                exc_info=True,
+            )
+    return ManagedToolsView(configured=True, langsmith_connected=True, gateways=statuses)
 
 
-@router.get("/managed-tools/bot", response_model=BotToolsView)
-async def api_bot_managed_tools(session: dict[str, Any] = ADMIN_DEP) -> BotToolsView:
-    """What the bot kit offers runs outside private threads; credentials are managed in
-    LangSmith, so this only reports them."""
-    viewer = BotKitViewer.for_request(session)
-    if not viewer.configured():
-        return BotToolsView(configured=False)
-    try:
-        servers = await viewer.kit_servers(fresh=True)
-    except LangSmithNotConnected:
-        return BotToolsView(configured=True)
-    except ManagedToolsError as exc:
-        raise _managed_error(exc) from None
-    return BotToolsView(
-        configured=True,
-        langsmith_connected=True,
-        servers=[server for server in servers if server.enabled],
-    )
-
-
-async def _card(thread_id: str, card_id: str, session: dict[str, Any]) -> ConnectCard:
+async def _card(thread_id: str, card_id: str, login: str, gateway: str) -> ConnectCard:
     """The connect card the agent offered this person in their thread."""
-    card = await ConnectCard.load(
-        thread_id, card_id, session["sub"], LangSmithCaller.of_request(session)
-    )
-    if card is None:
+    card = await ConnectCard.load(thread_id, card_id)
+    if card is None or not card.owned_by(login, gateway):
         raise HTTPException(404, "Unknown connect card")
     return card
 
 
-@router.post("/my-managed-tools/connect/{server}", response_model=ManagedConnectResponse)
+@managed_mcp_router.post(
+    "/my-managed-tools/{gateway}/connect/{slug}", response_model=ManagedConnectResponse
+)
 @audit_endpoint
 async def api_connect_managed_tool(
-    server: str,
+    gateway: str,
+    slug: str,
     thread_id: str | None = None,
     card: str | None = None,
     session: dict[str, Any] = SESSION_DEP,
@@ -116,147 +306,37 @@ async def api_connect_managed_tool(
     """A consent link for one service; from a thread's card, the thread resumes once connected."""
     try:
         if thread_id and card:
-            link = await (await _card(thread_id, card, session)).connect(server)
+            link = await (await _card(thread_id, card, session["sub"], gateway)).connect(slug)
         else:
-            link = await connect_service(
-                session["sub"], server, LangSmithCaller.of_request(session)
-            )
+            if gateway_id(gateway) not in await _gateway_workspaces():
+                raise HTTPException(404, "No workspace uses this gateway")
+            link = await connect_link(session["sub"], gateway, slug)
     except ManagedToolsError as exc:
         raise HTTPException(400, str(exc)) from None
     return ManagedConnectResponse(connected=link is None, url=link.url if link else None)
 
 
-@router.delete("/my-managed-tools/services/{server}", status_code=204)
-@audit_endpoint
-async def api_disconnect_managed_tool(server: str, session: dict[str, Any] = SESSION_DEP) -> None:
-    """Remove the caller's own LangSmith connection to one service."""
-    try:
-        await PersonalTools.for_request(session).disconnect(server)
-    except ManagedToolsError as exc:
-        raise HTTPException(400, str(exc)) from None
-
-
-@router.post("/my-managed-tools/servers", response_model=ManagedServer, status_code=201)
-@audit_endpoint
-async def api_add_managed_server(
-    new: NewServer, session: dict[str, Any] = SESSION_DEP
-) -> ManagedServer:
-    """Register an MCP server in LangSmith that only the caller sees and uses."""
-    try:
-        return await PersonalTools.for_request(session).add_server(new)
-    except ManagedToolsError as exc:
-        raise HTTPException(400, str(exc)) from None
-
-
-@router.get("/my-managed-tools/proposed-server", response_model=ManagedServer | None)
-async def api_get_proposed_managed_server(
-    thread_id: str, card: str, session: dict[str, Any] = SESSION_DEP
-) -> ManagedServer | None:
-    """The server a thread's card added once its owner confirmed it; null while unconfirmed."""
-    try:
-        return await (await _card(thread_id, card, session)).added()
-    except ManagedToolsError as exc:
-        raise _managed_error(exc) from None
-
-
-@router.post("/my-managed-tools/proposed-server", response_model=ManagedServer, status_code=201)
-@audit_endpoint
-async def api_add_proposed_managed_server(
-    thread_id: str, card: str, session: dict[str, Any] = SESSION_DEP
-) -> ManagedServer:
-    """Confirm the server a thread's card proposed. What is registered comes from the
-    stored card, so the request chooses no name or URL."""
-    try:
-        return await (await _card(thread_id, card, session)).add_proposed()
-    except ManagedToolsError as exc:
-        raise HTTPException(400, str(exc)) from None
-
-
-@router.delete("/my-managed-tools/servers/{server}", status_code=204)
-@audit_endpoint
-async def api_remove_managed_server(server: str, session: dict[str, Any] = SESSION_DEP) -> None:
-    """Delete a server the caller registered for themselves."""
-    try:
-        await PersonalTools.for_request(session).remove_server(server)
-    except ManagedToolsError as exc:
-        raise HTTPException(400, str(exc)) from None
-
-
-@router.get("/my-managed-tools/connect/{server}")
+@managed_mcp_router.get("/my-managed-tools/{gateway}/connect/{slug}")
 async def connect_managed_tool_from_card(
-    server: str, thread_id: str | None = None, card: str | None = None
-) -> RedirectResponse:
-    """Where Connect buttons already posted in Slack point: on to the Connections page,
-    which connects the service as whoever is signed in there."""
-    return RedirectResponse(ConnectCard.connections_url(server, thread_id, card), status_code=302)
-
-
-class McpChoiceOption(BaseModel):
-    value: str
-    label: str
-
-
-class McpChoiceView(BaseModel):
-    """A question an MCP server asked the thread's owner, which they have not answered."""
-
-    fingerprint: str
-    tool: str
-    message: str
-    options: list[McpChoiceOption]
-
-
-class McpChoicesView(BaseModel):
-    choices: list[McpChoiceView]
-
-
-class McpChoiceAnswer(BaseModel):
-    value: str = Field(min_length=1, max_length=256)
-
-
-class McpChoiceAnswered(BaseModel):
-    choice: str
-
-
-@router.get("/mcp-choices/{thread_id}", response_model=McpChoicesView)
-async def api_mcp_choices(thread_id: str, session: dict[str, Any] = SESSION_DEP) -> McpChoicesView:
-    """The questions MCP servers asked the caller in their thread."""
-    if not thread_is_owner(await fetch_thread_metadata(thread_id), session["sub"]):
-        raise HTTPException(404, "thread not found")
-    pending = await McpChoices(thread_id).pending()
-    return McpChoicesView(
-        choices=[
-            McpChoiceView(
-                fingerprint=fingerprint,
-                tool=str(record.get("tool")),
-                message=str(record.get("message")),
-                options=[
-                    McpChoiceOption(value=value, label=label)
-                    for value, label in McpChoices.options(record)
-                ],
-            )
-            for fingerprint, record in pending.items()
-        ]
-    )
-
-
-@router.post("/mcp-choices/{thread_id}/{fingerprint}", response_model=McpChoiceAnswered)
-@audit_endpoint
-async def api_answer_mcp_choice(
+    gateway: str,
+    slug: str,
     thread_id: str,
-    fingerprint: str,
-    body: McpChoiceAnswer,
+    card: str,
     session: dict[str, Any] = SESSION_DEP,
-) -> McpChoiceAnswered:
-    """Answer the question with the owner's choice; a run then calls the tool again."""
-    user_id = session_user_id(session)
-    if user_id is None:
-        raise HTTPException(403, "Sign in again before answering this question")
+) -> RedirectResponse:
+    """A Slack card button: mint the consent link here, for the signed-in owner only."""
     try:
-        answer = await ChoiceAnswer.record(
-            thread_id, fingerprint, body.value, login=session["sub"], user_id=user_id
-        )
-    except ChoiceRefused as refused:
-        raise HTTPException(409, str(refused)) from None
-    # Started before the reply: the answer is saved, so a run lost here can't be asked for again.
-    await answer.resume()
-    return McpChoiceAnswered(choice=answer.title)
+        offered = await _card(thread_id, card, session["sub"], gateway)
+        link = await offered.connect(slug)
+    except ManagedToolsError as exc:
+        raise HTTPException(400, str(exc)) from None
+    # Built from the stored card, so no request value chooses where this redirects.
+    target = link.url if link else dashboard_thread_url(offered.thread_id) or frontend_base_url()
+    return RedirectResponse(target, status_code=302)
+
+
+router = APIRouter()
+router.include_router(instance_mcp_router)
+router.include_router(workspace_mcp_router)
+router.include_router(user_mcp_router)
+router.include_router(managed_mcp_router)

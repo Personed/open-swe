@@ -2,10 +2,8 @@
 
 import asyncio
 import logging
-import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Generator, Sequence
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from deepagents.backends.protocol import (
@@ -24,12 +22,29 @@ from deepagents.backends.protocol import (
     execute_accepts_timeout,
 )
 from deepagents.backends.sandbox import BaseSandbox
+from langgraph_sdk import get_client
 
 from openswe.github.token_scope import token_repositories_from_metadata
-from openswe.threads.store import THREADS
-from openswe.utils.thread_reads import read_thread
 
 logger = logging.getLogger(__name__)
+
+
+class SandboxUnreachableError(RuntimeError):
+    """The thread's sandbox did not answer this run.
+
+    Says nothing about whether it will answer the next one — a later run
+    reconnects to the same id and may well succeed. It is never resolved by
+    creating a replacement: the sandbox holds the agent's only copy of its
+    working tree, so a fresh one would discard uncommitted work while the agent
+    carried on believing it was still there.
+    """
+
+    def __init__(self, thread_id: str, sandbox_id: str | None, cause: str) -> None:
+        self.thread_id = thread_id
+        self.sandbox_id = sandbox_id
+        super().__init__(
+            f"Sandbox {sandbox_id or '<unknown>'} for thread {thread_id} is unreachable: {cause}"
+        )
 
 
 _SYNC_UNSUPPORTED = "SandboxBackendProxy is async-only; use the a-prefixed method instead."
@@ -58,33 +73,6 @@ class SandboxBackendProxy(BaseSandbox):
         self._reconnect = reconnect
         self._startup_task: asyncio.Task[SandboxBackendProtocol] | None = None
         self._lock: asyncio.Lock | None = None
-        self._active_calls = 0
-        self.last_used_at = time.monotonic()
-
-    def touch(self) -> None:
-        self.last_used_at = time.monotonic()
-
-    @property
-    def busy(self) -> bool:
-        return (
-            self._active_calls > 0
-            or (self._startup_task is not None and not self._startup_task.done())
-            or (self._lock is not None and self._lock.locked())
-        )
-
-    @property
-    def backend_id(self) -> str | None:
-        return self._backend.id if self._backend is not None else None
-
-    @contextmanager
-    def _use(self) -> Generator[None]:
-        self._active_calls += 1
-        self.touch()
-        try:
-            yield
-        finally:
-            self._active_calls -= 1
-            self.touch()
 
     @property
     def current(self) -> SandboxBackendProtocol:
@@ -94,29 +82,9 @@ class SandboxBackendProxy(BaseSandbox):
     def id(self) -> str:
         return self._get_backend().id
 
-    def get_work_dir(self) -> str | None:
-        """Expose the current backend's declared directory once connected."""
-        from openswe.sandboxes.paths import declared_work_dir
-
-        return declared_work_dir(self._backend) if self._backend is not None else None
-
     def replace_backend(self, backend: SandboxBackendProtocol) -> None:
         self._backend = backend
         self._startup_task = None
-
-    def detach(self) -> None:
-        """Forget the sandbox; the next call connects to whatever the thread is bound to then."""
-        self._backend = None
-        self._startup_task = None
-
-    def follow(self, sandbox_id: object) -> None:
-        """Forget a cached sandbox the thread is no longer bound to, on whichever replica holds it.
-
-        A thread moved off a Mac, or handed to MDA, is bound to a new sandbox by another
-        process; this one would otherwise keep using the sandbox the thread left.
-        """
-        if self._backend is not None and self._backend.id != sandbox_id:
-            self.detach()
 
     @property
     def has_backend(self) -> bool:
@@ -153,8 +121,7 @@ class SandboxBackendProxy(BaseSandbox):
             )
 
     async def ready(self) -> SandboxBackendProtocol:
-        with self._use():
-            return await self._aget_backend()
+        return await self._aget_backend()
 
     def _get_backend(self) -> SandboxBackendProtocol:
         if self._backend is None:
@@ -190,9 +157,12 @@ class SandboxBackendProxy(BaseSandbox):
                     logger.info(
                         "Reconnecting sandbox backend for thread %s from metadata", self._thread_id
                     )
+                    # deferred: the bridge backend imports this module
                     from openswe.sandboxes.connect import connect_sandbox
 
-                    self._startup_task = asyncio.create_task(connect_sandbox(sandbox_id))
+                    self._startup_task = asyncio.create_task(
+                        connect_sandbox(sandbox_id, thread_id=self._thread_id)
+                    )
                     self._startup_task.add_done_callback(self._startup_completed)
             startup_task = self._startup_task
             if startup_task is None:
@@ -212,7 +182,7 @@ class SandboxBackendProxy(BaseSandbox):
                 self._backend = unwrap_sandbox_backend(sandbox_backend)
                 remember_connection(self._backend)
                 self._startup_task = None
-                _SANDBOX_CACHE.put_proxy(self._thread_id, self)
+                SANDBOX_BACKENDS[self._thread_id] = self
             backend = self._backend
             if backend is None:
                 raise RuntimeError(f"No sandbox backend cached for thread {self._thread_id}")
@@ -222,15 +192,13 @@ class SandboxBackendProxy(BaseSandbox):
         raise NotImplementedError(_SYNC_UNSUPPORTED)
 
     async def als(self, path: str) -> LsResult:
-        with self._use():
-            return await (await self._aget_backend()).als(path)
+        return await (await self._aget_backend()).als(path)
 
     def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
         raise NotImplementedError(_SYNC_UNSUPPORTED)
 
     async def aread(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        with self._use():
-            return await (await self._aget_backend()).aread(file_path, offset, limit)
+        return await (await self._aget_backend()).aread(file_path, offset, limit)
 
     def grep(
         self,
@@ -239,7 +207,6 @@ class SandboxBackendProxy(BaseSandbox):
         glob: str | None = None,
         *,
         max_count: int | None = None,
-        ignore_case: bool = False,
     ) -> GrepResult:
         raise NotImplementedError(_SYNC_UNSUPPORTED)
 
@@ -250,26 +217,20 @@ class SandboxBackendProxy(BaseSandbox):
         glob: str | None = None,
         *,
         max_count: int | None = None,
-        ignore_case: bool = False,
     ) -> GrepResult:
-        with self._use():
-            return await (await self._aget_backend()).agrep(
-                pattern, path, glob, max_count=max_count, ignore_case=ignore_case
-            )
+        return await (await self._aget_backend()).agrep(pattern, path, glob, max_count=max_count)
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
         raise NotImplementedError(_SYNC_UNSUPPORTED)
 
     async def aglob(self, pattern: str, path: str | None = None) -> GlobResult:
-        with self._use():
-            return await (await self._aget_backend()).aglob(pattern, path)
+        return await (await self._aget_backend()).aglob(pattern, path)
 
     def write(self, file_path: str, content: str) -> WriteResult:
         raise NotImplementedError(_SYNC_UNSUPPORTED)
 
     async def awrite(self, file_path: str, content: str) -> WriteResult:
-        with self._use():
-            return await (await self._aget_backend()).awrite(file_path, content)
+        return await (await self._aget_backend()).awrite(file_path, content)
 
     def edit(
         self,
@@ -287,39 +248,34 @@ class SandboxBackendProxy(BaseSandbox):
         new_string: str,
         replace_all: bool = False,
     ) -> EditResult:
-        with self._use():
-            return await (await self._aget_backend()).aedit(
-                file_path, old_string, new_string, replace_all
-            )
+        return await (await self._aget_backend()).aedit(
+            file_path, old_string, new_string, replace_all
+        )
 
     def delete(self, file_path: str) -> DeleteResult:
         raise NotImplementedError(_SYNC_UNSUPPORTED)
 
     async def adelete(self, file_path: str) -> DeleteResult:
-        with self._use():
-            return await (await self._aget_backend()).adelete(file_path)
+        return await (await self._aget_backend()).adelete(file_path)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         raise NotImplementedError(_SYNC_UNSUPPORTED)
 
     async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        with self._use():
-            return await (await self._aget_backend()).aupload_files(files)
+        return await (await self._aget_backend()).aupload_files(files)
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
         raise NotImplementedError(_SYNC_UNSUPPORTED)
 
     async def adownload_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        with self._use():
-            return await (await self._aget_backend()).adownload_files(paths)
+        return await (await self._aget_backend()).adownload_files(paths)
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         raise NotImplementedError(_SYNC_UNSUPPORTED)
 
     async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        with self._use():
-            effective_timeout = timeout if timeout is not None else _DEFAULT_EXECUTE_TIMEOUT_SECONDS
-            return await (await self._aget_backend()).aexecute(command, timeout=effective_timeout)
+        effective_timeout = timeout if timeout is not None else _DEFAULT_EXECUTE_TIMEOUT_SECONDS
+        return await (await self._aget_backend()).aexecute(command, timeout=effective_timeout)
 
     def execute_with_offload(
         self,
@@ -341,22 +297,21 @@ class SandboxBackendProxy(BaseSandbox):
         max_capture_bytes: int | None = None,
         timeout: int | None = None,  # noqa: ASYNC109 - forwarded to backend, not an asyncio contract
     ) -> ExecuteOffloadResult:
-        with self._use():
-            backend = await self._aget_backend()
-            effective_timeout = timeout if timeout is not None else _DEFAULT_EXECUTE_TIMEOUT_SECONDS
-            offload = getattr(backend, "aexecute_with_offload", None)
-            if offload is None:
-                return ExecuteOffloadResult(
-                    offloaded=False,
-                    response=await self._aplain(backend, command, effective_timeout),
-                )
-            return await offload(
-                command,
-                capture_path,
-                max_inline_bytes=max_inline_bytes,
-                max_capture_bytes=max_capture_bytes,
-                timeout=effective_timeout,
+        backend = await self._aget_backend()
+        effective_timeout = timeout if timeout is not None else _DEFAULT_EXECUTE_TIMEOUT_SECONDS
+        offload = getattr(backend, "aexecute_with_offload", None)
+        if offload is None:
+            return ExecuteOffloadResult(
+                offloaded=False,
+                response=await self._aplain(backend, command, effective_timeout),
             )
+        return await offload(
+            command,
+            capture_path,
+            max_inline_bytes=max_inline_bytes,
+            max_capture_bytes=max_capture_bytes,
+            timeout=effective_timeout,
+        )
 
     @staticmethod
     async def _aplain(
@@ -367,96 +322,16 @@ class SandboxBackendProxy(BaseSandbox):
         return await backend.aexecute(command)
 
 
-_SANDBOX_CACHE_LIMIT = 512
-_SANDBOX_IDLE_TTL_SECONDS = 1800.0
-
-
-class _SandboxCache:
-    def __init__(
-        self,
-        backends: dict[str, SandboxBackendProxy],
-        connections: OrderedDict[str, SandboxBackendProtocol],
-        *,
-        limit: int = _SANDBOX_CACHE_LIMIT,
-        idle_ttl_seconds: float = _SANDBOX_IDLE_TTL_SECONDS,
-    ) -> None:
-        self.backends = backends
-        self.connections = connections
-        self.limit = limit
-        self.idle_ttl_seconds = idle_ttl_seconds
-
-    def remember_connection(self, sandbox_backend: SandboxBackendProtocol) -> None:
-        self.connections[sandbox_backend.id] = sandbox_backend
-        self.connections.move_to_end(sandbox_backend.id)
-
-    def put_proxy(self, thread_id: str, proxy: SandboxBackendProxy) -> SandboxBackendProxy:
-        proxy.touch()
-        self.backends[thread_id] = proxy
-        if proxy.backend_id is not None and proxy.backend_id in self.connections:
-            self.connections.move_to_end(proxy.backend_id)
-        self.evict()
-        return proxy
-
-    def touch_thread(self, thread_id: str) -> SandboxBackendProxy | None:
-        proxy = self.backends.get(thread_id)
-        if proxy is None:
-            return None
-        proxy.touch()
-        if proxy.backend_id is not None and proxy.backend_id in self.connections:
-            self.connections.move_to_end(proxy.backend_id)
-        self.evict()
-        return proxy
-
-    def drop_unreferenced_connection(self, sandbox_id: str | None) -> None:
-        if sandbox_id is None:
-            return
-        if any(proxy.backend_id == sandbox_id for proxy in self.backends.values()):
-            return
-        self.connections.pop(sandbox_id, None)
-
-    def evict(self) -> None:
-        now = time.monotonic()
-        expired = [
-            thread_id
-            for thread_id, proxy in self.backends.items()
-            if not proxy.busy and now - proxy.last_used_at >= self.idle_ttl_seconds
-        ]
-        for thread_id in expired:
-            removed = self.backends.pop(thread_id, None)
-            if removed is not None:
-                self.drop_unreferenced_connection(removed.backend_id)
-
-        idle = sorted(
-            (item for item in self.backends.items() if not item[1].busy),
-            key=lambda item: item[1].last_used_at,
-        )
-        for thread_id, _ in idle[: max(0, len(idle) - self.limit)]:
-            removed = self.backends.pop(thread_id)
-            self.drop_unreferenced_connection(removed.backend_id)
-
-        if len(self.connections) > self.limit:
-            referenced = {
-                proxy.backend_id for proxy in self.backends.values() if proxy.backend_id is not None
-            }
-            for sandbox_id in list(self.connections):
-                if len(self.connections) <= self.limit:
-                    break
-                if sandbox_id not in referenced:
-                    self.connections.pop(sandbox_id, None)
-
-
 # Thread ID -> stable SandboxBackendProxy, shared between server.py and middleware.
 SANDBOX_BACKENDS: dict[str, SandboxBackendProxy] = {}
 
 # Sandbox ID -> live connection to it. Keyed by sandbox rather than thread so a
-# thread rebound on another worker can never be handed the sandbox it left.
-SANDBOX_CONNECTIONS: OrderedDict[str, SandboxBackendProtocol] = OrderedDict()
-
-_SANDBOX_CACHE = _SandboxCache(SANDBOX_BACKENDS, SANDBOX_CONNECTIONS)
+# thread rebound on another worker can never be handed the box it left.
+SANDBOX_CONNECTIONS: dict[str, SandboxBackendProtocol] = {}
 
 
 def remember_connection(sandbox_backend: SandboxBackendProtocol) -> None:
-    _SANDBOX_CACHE.remember_connection(sandbox_backend)
+    SANDBOX_CONNECTIONS[sandbox_backend.id] = sandbox_backend
 
 
 def unwrap_sandbox_backend(sandbox_backend: SandboxBackendProtocol) -> SandboxBackendProtocol:
@@ -470,19 +345,21 @@ def set_sandbox_backend(
     sandbox_backend: SandboxBackendProtocol,
 ) -> SandboxBackendProxy:
     if isinstance(sandbox_backend, SandboxBackendProxy):
-        return _SANDBOX_CACHE.put_proxy(thread_id, sandbox_backend)
+        SANDBOX_BACKENDS[thread_id] = sandbox_backend
+        return sandbox_backend
 
     existing = SANDBOX_BACKENDS.get(thread_id)
-    previous_id = existing.backend_id if existing is not None else None
+    previous = existing.current if existing is not None and existing.has_backend else None
+    if previous is not None and previous.id != sandbox_backend.id:
+        SANDBOX_CONNECTIONS.pop(previous.id, None)
     remember_connection(sandbox_backend)
     if isinstance(existing, SandboxBackendProxy):
         existing.replace_backend(sandbox_backend)
-        if previous_id is not None and previous_id != sandbox_backend.id:
-            _SANDBOX_CACHE.drop_unreferenced_connection(previous_id)
-        return _SANDBOX_CACHE.put_proxy(thread_id, existing)
+        return existing
 
     proxy = SandboxBackendProxy(sandbox_backend, thread_id=thread_id)
-    return _SANDBOX_CACHE.put_proxy(thread_id, proxy)
+    SANDBOX_BACKENDS[thread_id] = proxy
+    return proxy
 
 
 def get_or_create_sandbox_backend_proxy(
@@ -490,7 +367,7 @@ def get_or_create_sandbox_backend_proxy(
     *,
     reconnect: Callable[[], Awaitable[SandboxBackendProtocol]] | None = None,
 ) -> SandboxBackendProxy:
-    sandbox_backend = _SANDBOX_CACHE.touch_thread(thread_id)
+    sandbox_backend = SANDBOX_BACKENDS.get(thread_id)
     if sandbox_backend:
         # Callers that only want the handle pass no callback; keep the one the
         # run registered rather than dropping it to the metadata fallback.
@@ -499,21 +376,21 @@ def get_or_create_sandbox_backend_proxy(
         return sandbox_backend
 
     sandbox_backend = SandboxBackendProxy(thread_id=thread_id, reconnect=reconnect)
-    return _SANDBOX_CACHE.put_proxy(thread_id, sandbox_backend)
+    SANDBOX_BACKENDS[thread_id] = sandbox_backend
+    return sandbox_backend
 
 
 async def get_sandbox_metadata(thread_id: str) -> dict[str, Any]:
     """Fetch sandbox metadata from the live thread.
 
-    Never from the run config: a run queued before the thread was bound to another
-    sandbox carries the one it has since left.
+    Never from the run config: a run queued before ``recreate_sandbox`` carries
+    the sandbox the thread has since left.
     """
     # A failed lookup must not read as "unbound": the caller would create a
     # replacement and bind it over the thread's real sandbox.
-    thread = await THREADS.get(thread_id)
-    if thread is None:
-        raise LookupError(f"Thread {thread_id} is not indexed")
-    return dict(thread.metadata)
+    thread = await get_client().threads.get(thread_id)
+    metadata = thread.get("metadata", {}) if isinstance(thread, dict) else {}
+    return metadata if isinstance(metadata, dict) else {}
 
 
 _TOKEN_SCOPES: OrderedDict[str, list[str] | None] = OrderedDict()
@@ -535,7 +412,7 @@ async def thread_token_repositories(thread_id: str) -> list[str] | None:
     if thread_id in _TOKEN_SCOPES:
         _TOKEN_SCOPES.move_to_end(thread_id)
         return _TOKEN_SCOPES[thread_id]
-    thread = await read_thread(thread_id)
+    thread = await get_client().threads.get(thread_id)
     metadata = thread.get("metadata") if isinstance(thread, dict) else None
     scope = token_repositories_from_metadata(metadata if isinstance(metadata, dict) else {})
     _TOKEN_SCOPES[thread_id] = scope

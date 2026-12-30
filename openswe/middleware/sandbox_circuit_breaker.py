@@ -5,13 +5,15 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from langgraph_sdk import get_client
+
 from openswe.github.app import get_github_app_installation_token
 from openswe.github.comments import post_github_comment
 from openswe.github.thread_token import resolve_thread_github_token
+from openswe.linear.notifications import post_linear_notification
 from openswe.run_config import RunConfig
 from openswe.slack.client import (
-    SANDBOX_UNREACHABLE_NOTICE,
-    SlackNotice,
+    LANGGRAPH_URL,
     get_active_slack_thread,
     post_slack_thread_reply,
 )
@@ -24,19 +26,14 @@ def sandbox_unreachable_message(
     *,
     sandbox_id: str | None = None,
     sandbox_name: str | None = None,
-    handed_to_mda: bool = False,
-    reason: str | None = None,
-    deleted: bool = False,
+    replacement_attempted: bool = False,
 ) -> str:
     """User-facing text for a sandbox that stopped answering.
 
     Deliberately does not claim the sandbox is gone for good — all we observed is
-    that it stopped responding, and it may come back. ``handed_to_mda`` is for a
-    sandbox Open SWE set aside (deleted, or a reviewer's that stopped answering), where
-    the thread's next run starts in a fresh one and "will not start a replacement"
-    would be untrue. ``deleted`` is for one LangSmith reports not found: deleted, or in a
-    workspace Robin's LangSmith key can't see, which LangSmith answers the same way. Nothing
-    replaces it, so retriggering the thread can never succeed.
+    that it stopped responding, and it may come back. ``replacement_attempted``
+    is for callers allowed to replace an unreachable sandbox (the read-only
+    reviewer), where "Open SWE will not start a replacement" would be untrue.
     """
     identifiers = [
         part
@@ -47,27 +44,15 @@ def sandbox_unreachable_message(
         if part
     ]
     which = f" ({', '.join(identifiers)})" if identifiers else ""
-    if deleted:
+    if replacement_attempted:
         return warning(
-            f"LangSmith can't find this thread's sandbox{which}: it was deleted, or Robin's "
-            "LangSmith workspace can't see it. If it was deleted, its files and anything not "
-            "pushed are gone. Robin keeps one sandbox per thread and does not replace it: "
-            "start a new thread to keep working."
-        )
-    if reason:
-        return warning(
-            f"Robin could not open this thread's sandbox{which}: `{reason.replace('`', "'")}`. "
+            f"This thread's sandbox{which} stopped responding and Open SWE could "
+            "not provision a replacement, so this run had nowhere to work. "
             "Retrigger this thread to try again."
         )
-    if handed_to_mda:
-        return warning(
-            f"This thread's sandbox{which} is gone or stopped responding, so this run "
-            "had nowhere to work. Its next run starts in a fresh sandbox, without "
-            "anything that was not pushed. Retrigger this thread to continue."
-        )
     return warning(
-        f"This thread's sandbox{which} stopped responding, and Robin can't tell "
-        "whether it will come back. Robin will not start a replacement on its "
+        f"This thread's sandbox{which} stopped responding, and Open SWE can't tell "
+        "whether it will come back. Open SWE will not start a replacement on its "
         "own: a new sandbox is empty, so swapping one in would throw away anything "
         "not yet committed and pushed while still looking like a recovery. "
         "Retrigger this thread to try the same sandbox again, or start a new thread "
@@ -85,6 +70,7 @@ def extract_sandbox_id(text: str) -> str | None:
 
 async def get_slack_target(cfg: RunConfig) -> tuple[str, str] | None:
     active = await get_active_slack_thread(
+        get_client(url=LANGGRAPH_URL),
         cfg.thread_id,
         cfg.slack_thread.dump() if cfg.slack_thread else None,
     )
@@ -124,31 +110,30 @@ async def post_sandbox_unreachable_notification(
     *,
     sandbox_id: str | None = None,
     sandbox_name: str | None = None,
-    handed_to_mda: bool = False,
-    reason: str | None = None,
-    deleted: bool = False,
+    replacement_attempted: bool = False,
 ) -> None:
     cfg = RunConfig.from_config(config)
 
     message = sandbox_unreachable_message(
         sandbox_id=sandbox_id,
         sandbox_name=sandbox_name,
-        handed_to_mda=handed_to_mda,
-        reason=reason,
-        deleted=deleted,
+        replacement_attempted=replacement_attempted,
     )
 
     slack_target = await get_slack_target(cfg)
     if slack_target is not None:
         channel_id, thread_ts = slack_target
-        notice = SlackNotice(SANDBOX_UNREACHABLE_NOTICE, message)
         if cfg.thread_id:
             await post_slack_thread_reply(
-                channel_id, thread_ts, message, agent_thread_id=cfg.thread_id, notice=notice
+                channel_id, thread_ts, message, agent_thread_id=cfg.thread_id
             )
         else:
-            await post_slack_thread_reply(channel_id, thread_ts, message, notice=notice)
+            await post_slack_thread_reply(channel_id, thread_ts, message)
         logger.info("Sent sandbox unreachable notification to Slack thread %s", thread_ts)
+        return
+
+    if cfg.linear_issue and cfg.linear_issue.id:
+        await post_linear_notification(cfg.linear_issue.id, message)
         return
 
     github_target = _get_github_target(cfg)

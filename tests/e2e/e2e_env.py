@@ -4,8 +4,8 @@ Imported FIRST by both the agent graph entrypoint and the HTTP harness, before
 any ``agent.*`` module — several webapp/auth/slack constants are read into module
 globals at import time, so the env must be set beforehand.
 
-Everything here only configures *boundaries* (where the stand-in sandboxes live,
-which fake API URLs, where git writes its global config). The agent code itself is unchanged.
+Everything here only configures *boundaries* (which sandbox, which fake API
+URLs, where git writes its global config). The agent code itself is unchanged.
 """
 
 import os
@@ -29,7 +29,7 @@ SECOND_PR_TITLE = "Add companion integration"
 # Fixed Slack identifiers so the mock UI and assertions are deterministic.
 BOT_USER_ID = "U0BOT"
 BOT_USERNAME = "open-swe"
-DEMO_CHANNEL = "CDEMO01"
+DEMO_CHANNEL = "C_DEMO"
 # Shaped like a real channel id, so a repository's `reviewChannel` resolves without a name search.
 REVIEW_CHANNEL = "CREVIEWS01"
 HUMAN_USER = "U_HUMAN"
@@ -38,8 +38,6 @@ UNLINKED_USER = "U_CAROL"
 
 PORT = os.environ.setdefault("E2E_PORT", "2024")
 BASE_URL = os.environ.setdefault("E2E_BASE", f"http://127.0.0.1:{PORT}")
-# The Managed Deep Agents server (mda-dev.sh) every Open SWE thread runs on.
-MDA_PORT = os.environ.setdefault("E2E_MDA_PORT", "2025")
 
 # Where a browser reaches the dashboard: the app's own server, not this harness.
 # It is a separate origin from the backend here only because the two run as
@@ -52,12 +50,12 @@ BARE_REMOTE = _GH_DIR / f"{OWNER}__{REPO}.git"
 SECOND_BARE_REMOTE = _GH_DIR / f"{SECOND_OWNER}__{SECOND_REPO}.git"
 
 _DEFAULTS = {
-    # Sandboxes: the stand-in for LangSmith's sandbox service (sandbox_service.py)
-    # roots every sandbox MDA or the backend opens in this throwaway temp dir.
-    "E2E_SANDBOX_ROOT": str(_WORK_DIR),
-    # Sandbox scripts write themselves and their logs here. The default,
-    # /open-swe/environment, assumes a sandbox where the agent is root; the
-    # stand-in runs on the developer's own machine, whose root is not writable.
+    # Sandbox: real local provider, rooted in a throwaway temp dir.
+    "SANDBOX_TYPE": "local",
+    "LOCAL_SANDBOX_ROOT_DIR": str(_WORK_DIR),
+    # Workspace scripts write themselves and their logs here. The default,
+    # /open-swe/environment, assumes a sandbox where the agent is root; this
+    # provider runs on the developer's own machine, whose root is not writable.
     "OPENSWE_SCRIPT_ROOT": str(TMP / "open-swe" / "environment"),
     # Keep git's --global writes (bot identity) out of the user's ~/.gitconfig.
     "GIT_CONFIG_GLOBAL": str(TMP / "gitconfig-global"),
@@ -70,13 +68,10 @@ _DEFAULTS = {
     # any PostgreSQL on 5432 works. Export POSTGRES_URI to point elsewhere.
     "POSTGRES_URI": "postgresql://postgres:postgres@localhost:5432/postgres",
     # Webhook signing + bot identity.
-    # MDA's channels sign their calls to the backend with it: a Standard Webhooks
-    # secret, the only shape MDA takes.
-    "MDA_SERVICE_SECRET": "whsec_cm9iaW4tZTJlLW1kYS1zZXJ2aWNlLXNlY3JldC0zMmI=",
+    "GITHUB_WEBHOOK_SECRET": "test-github-secret",
     "SLACK_SIGNING_SECRET": "test-slack-secret",
     "RUN_COMPLETE_WEBHOOK_SECRET": "test-run-complete-secret",
     "SLACK_BOT_TOKEN": "xoxb-test-token",
-    "SLACK_APP_ID": "A_TEST",
     "SLACK_BOT_USER_ID": BOT_USER_ID,
     "SLACK_BOT_USERNAME": BOT_USERNAME,
     "SLACK_TEAM_ID": "T_TEST",
@@ -90,21 +85,14 @@ _DEFAULTS = {
     "LANGSMITH_CONTROL_PLANE_API_KEY": "",
     # SDK client target (same dev server).
     "LANGGRAPH_URL": BASE_URL,
-    "MDA_RUNTIME_URL": f"http://127.0.0.1:{MDA_PORT}",
-    "REMOTE_RUNTIME_TOKEN_SECRET": "test-remote-runtime-token-secret",
-    # Dashboard: the "Open in Web" link target + session-cookie signing.
+    # Dashboard: the "Open in Web" link target + session-cookie signing. Use
+    # 127.0.0.1 (not localhost) so the local-dev LLM-key check stays skipped.
     # The link points at the app server, so following it lands the browser on
     # the origin a real user is on rather than on the backend.
     "DASHBOARD_BASE_URL": APP_URL,
     "DASHBOARD_API_BASE_URL": BASE_URL,
-    "DASHBOARD_ALLOWED_ORIGINS": f"{APP_URL},{BASE_URL},robin://app",
-    # At least 32 bytes: a shorter key makes PyJWT warn on every session decode
-    # from a worker thread, which holds the warnings lock while logging. The dev
-    # log renderer warns from inside its handler, so the two lock orders cross
-    # and deadlock the backend's event loop for the rest of the shard.
-    "DASHBOARD_JWT_SECRET": "test-dashboard-jwt-secret-for-e2e-sessions",
-    # The scripted model calls tools directly, which the code arm of the split refuses.
-    "TOOL_MODE_EXPERIMENT": "false",
+    "DASHBOARD_ALLOWED_ORIGINS": f"{APP_URL},{BASE_URL},open-swe://app",
+    "DASHBOARD_JWT_SECRET": "test-dashboard-jwt-secret",
 }
 
 # Named test users (the Slack sender dropdown + the dashboard login picker, and
@@ -138,7 +126,7 @@ TEST_USERS = [
     },
 ]
 
-# Alice is the instance admin (so admin threads + the Defaults dashboard are
+# Alice is the workspace admin (so admin threads + the workspaces dashboard are
 # reachable); Bob is a plain member, which is what the deny-side assertions use.
 ADMIN_USER = TEST_USERS[0]
 _DEFAULTS["ALLOWED_GITHUB_USERS"] = ",".join(
@@ -151,8 +139,7 @@ _DEFAULTS["ALLOWED_GITHUB_USERS"] = ",".join(
         "workspace-default-onboarding-e2e",
     ]
 )
-# LangSmith sign-ins are admin only by GitHub login (session_is_admin drops their email).
-_DEFAULTS["CONFIGURED_ADMINS"] = f"{ADMIN_USER['login']},{ADMIN_USER['email']}"
+_DEFAULTS["CONFIGURED_ADMINS"] = ADMIN_USER["email"]
 
 # The default Slack sender / thread owner; a session with this email may continue
 # the thread on the web. Any other logged-in user is read-only.

@@ -21,7 +21,6 @@ from openswe.github import thread_token as github_token
 from openswe.github import webhook as github_webhooks
 from openswe.users import User
 from openswe.webhooks import common as webhook_common
-from tests.conftest import serve_threads_from
 
 
 @pytest.fixture(autouse=True)
@@ -103,7 +102,6 @@ class _MockHttpxClient:
 # (c) successful re-auth following stale-cache invalidation -------------------
 
 
-@pytest.mark.usefixtures("no_local_threads")
 async def test_private_pr_followup_rejected_before_credentials_or_dispatch(monkeypatch):
     thread_id = "00000000-0000-0000-0000-000000000001"
     client = MagicMock()
@@ -113,7 +111,6 @@ async def test_private_pr_followup_rejected_before_credentials_or_dispatch(monke
         }
     )
     monkeypatch.setattr(webhook_common, "get_client", lambda **kwargs: client)
-    serve_threads_from(monkeypatch, client.threads.get)
     monkeypatch.setattr(
         webhook_common,
         "extract_pr_context",
@@ -155,7 +152,6 @@ async def test_private_pr_followup_rejected_before_credentials_or_dispatch(monke
     dispatch.assert_not_awaited()
 
 
-@pytest.mark.usefixtures("no_local_threads")
 def test_process_github_pr_comment_invalidates_and_reauths_on_401(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -216,14 +212,12 @@ def test_process_github_pr_comment_invalidates_and_reauths_on_401(
             None,
         )
 
-    async def fake_trigger_or_queue_run(*args: object, **kwargs: object) -> bool:
-        # The 👀 comes once the run is dispatched.
-        return True
+    async def fake_trigger_or_queue_run(*args: Any, **kwargs: Any) -> None:
+        return None
 
     client = MagicMock()
     client.threads.get = AsyncMock(return_value={"metadata": {"source": "github"}})
     monkeypatch.setattr(webhook_common, "get_client", lambda **kwargs: client)
-    serve_threads_from(monkeypatch, client.threads.get)
     monkeypatch.setattr(webhook_common, "extract_pr_context", fake_extract_pr_context)
     monkeypatch.setattr(webhook_common, "get_or_resolve_thread_github_token", fake_get_or_resolve)
     monkeypatch.setattr(webhook_common, "invalidate_cached_github_token", fake_invalidate)
@@ -334,27 +328,5 @@ async def test_expired_user_token_is_never_replaced_with_a_bot_token(
     mint = AsyncMock()
     monkeypatch.setattr(github_token, "get_github_app_installation_token_with_expiry", mint)
 
-    assert await github_token.resolve_thread_github_token(config) is None
-    mint.assert_not_awaited()
-
-
-@pytest.mark.parametrize("expired", [False, True])
-async def test_langsmith_run_cannot_read_or_refresh_a_cached_bot_token(
-    monkeypatch: pytest.MonkeyPatch, expired: bool
-) -> None:
-    expiry = datetime.now(UTC) + timedelta(hours=-1 if expired else 1)
-    github_token.cache_github_token_for_thread(
-        "tid", "bot-secret", expires_at=expiry.isoformat(), is_bot_token=True
-    )
-    mint = AsyncMock(return_value=("another-secret", None))
-    monkeypatch.setattr(github_token, "get_github_app_installation_token_with_expiry", mint)
-    config = {
-        "configurable": {
-            "thread_id": "tid",
-            "github_linked": False,
-            "user_id": "019abcde-0000-7000-8000-000000000001",
-        }
-    }
-    assert github_token.get_github_token(config) is None
     assert await github_token.resolve_thread_github_token(config) is None
     mint.assert_not_awaited()

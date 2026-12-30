@@ -10,17 +10,15 @@ the preceding tool result, exactly as a real model would.
 import json
 import os
 import re
-import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-import httpx
 from e2e_env import (
     BASE_BRANCH,
-    BASE_URL,
     DEMO_CHANNEL,
+    FAKE_GITHUB_API,
     FEATURE_BRANCH,
     FEATURE_FILE,
     OWNER,
@@ -42,8 +40,6 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.utils.function_calling import convert_to_openai_tool
-from runtime_api.provenance import Provenance
 
 
 def _slack_thread_ts(messages: list[BaseMessage]) -> str:
@@ -72,7 +68,7 @@ EOF
 """.strip()
 
 # The expedited-review change is too big to qualify until the agent excludes what
-# the spec's seeded auto-approve rule covers: CHANGELOG.md and config.py's trailing
+# the spec's seeded APPROVALS.md covers: CHANGELOG.md and config.py's trailing
 # generated block, whose hunk starts at new line 28.
 EXPEDITE_MARKER = "E2E_EXPEDITE"
 EXPEDITE_PR_TITLE = "Fix the greeting punctuation"
@@ -102,9 +98,7 @@ HUMAN_REVIEW_PICK = "bob"
 _UNCLAIMED_MARKER = "Nobody has signed up to review"
 _DECLINED_MARKER = "declined the review of"
 _PICK_REQUEST = "reviewer for it"
-_SUGGESTED_REVIEWER = re.compile(
-    r"(?:Robin|Open SWE) suggests @(\S+): (.+?) Unless this Slack thread"
-)
+_SUGGESTED_REVIEWER = re.compile(r"Open SWE suggests @(\S+): (.+?) Unless this Slack thread")
 
 # The spec seeds config.py (VALUE_1..VALUE_30) and CHANGELOG.md on main. Drawn:
 # greet.py and config.py's VALUE_2 hunk, four lines. Excluded: 40 more.
@@ -130,7 +124,8 @@ with open("CHANGELOG.md", "a") as changelog:
 PY
 git add -A
 git commit -m "{EXPEDITE_PR_TITLE}"
-echo COMMITTED_OK
+git push origin {FEATURE_BRANCH}
+echo PUSHED_OK
 """.strip()
 
 # Only a test file changes, and the card never draws tests: the votes cast on
@@ -172,6 +167,7 @@ def greet(name):
 EOF
 git add -A
 git commit -m "{PR_TITLE}"
+git push origin {FEATURE_BRANCH}
 cd ..
 git clone "$E2E_SECOND_REMOTE" companion
 cd companion
@@ -184,7 +180,8 @@ def connect():
 EOF
 git add -A
 git commit -m "{SECOND_PR_TITLE}"
-echo BOTH_COMMITTED_OK
+git push origin {SECOND_FEATURE_BRANCH}
+echo BOTH_PUSHED_OK
 """.strip()
 
 _MANY_FILES_IMPLEMENT_SCRIPT = f"""
@@ -200,126 +197,6 @@ git add -A
 git commit -m "{PR_TITLE}"
 git push origin {FEATURE_BRANCH}
 echo PUSHED_OK
-""".strip()
-
-FILE_PREVIEWS_MARKER = "E2E_FILE_PREVIEWS"
-_FILE_PREVIEWS_PNG = (
-    "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAACXBIWXMAAAABAAAAAQBPJcTWAAAATElEQVR4nO3OMR"
-    "HAIAAAMbjDVLWhGQ/du/xIh0RB5n7O+JN1O/AlVISKUBEqQkWoCBWhIlSEilARKkJFqAgVoSJUhIpQESpCRagIlRd6"
-    "pgJfMNIJbQAAAABJRU5ErkJggg=="
-)
-
-# A checkout named after the thread's repository, which the Files panel opens at,
-# holding one file of each kind file_previews.spec.ts renders.
-_FILE_PREVIEWS_SCRIPT = f"""
-set -e
-rm -rf demo
-git clone "$E2E_REMOTE" demo
-cd demo
-mkdir -p docs/img site/css site/js data
-echo '{_FILE_PREVIEWS_PNG}' | base64 -d > docs/img/badge.png
-cat > docs/guide.md <<'MD'
-# Preview guide
-
-A rendered **Markdown** file with an image beside it.
-
-![Badge](img/badge.png)
-
-Open [the deck](../site/index.html) or the [scores](../data/scores.csv).
-MD
-cat > site/index.html <<'HTML'
-<!doctype html>
-<html>
-<head>
-  <link rel="stylesheet" href="css/deck.css">
-  <script type="module" src="js/deck.mjs"></script>
-</head>
-<body><h1>Quarterly deck</h1><p id="status">waiting</p></body>
-</html>
-HTML
-cat > site/css/deck.css <<'CSS'
-h1 {{ color: rgb(124, 58, 237); }}
-CSS
-cat > site/js/deck.mjs <<'JS'
-document.getElementById("status").textContent = "module loaded";
-JS
-printf 'region,revenue\\nEMEA,120\\nAPAC,"95,5"\\n' > data/scores.csv
-python3 - data <<'XLSX'
-import sys
-import zipfile
-
-NS = "http://schemas.openxmlformats.org"
-PARTS = [
-    ("[Content_Types].xml", '<?xml version="1.0"?><Types xmlns="' + NS + '/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'),
-    ("_rels/.rels", '<?xml version="1.0"?><Relationships xmlns="' + NS + '/package/2006/relationships"><Relationship Id="rId1" Type="' + NS + '/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'),
-    ("xl/workbook.xml", '<?xml version="1.0"?><workbook xmlns="' + NS + '/spreadsheetml/2006/main" xmlns:r="' + NS + '/officeDocument/2006/relationships"><sheets><sheet name="Summary" sheetId="1" r:id="rId1"/></sheets></workbook>'),
-    ("xl/_rels/workbook.xml.rels", '<?xml version="1.0"?><Relationships xmlns="' + NS + '/package/2006/relationships"><Relationship Id="rId1" Type="' + NS + '/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'),
-]
-
-
-def book(path, rows):
-    with zipfile.ZipFile(path, "w") as archive:
-        for name, text in PARTS:
-            archive.writestr(name, text)
-        archive.writestr("xl/worksheets/sheet1.xml", '<?xml version="1.0"?><worksheet xmlns="' + NS + '/spreadsheetml/2006/main"><sheetData>' + rows + '</sheetData></worksheet>')
-
-
-def text(ref, value):
-    return '<c r="' + ref + '" t="inlineStr"><is><t>' + value + '</t></is></c>'
-
-
-out = sys.argv[1]
-book(out + "/book.xlsx", '<row r="1">' + text("A1", "region") + text("B1", "revenue") + '</row><row r="2">' + text("A2", "EMEA") + '<c r="B2"><v>120</v></c></row>')
-book(out + "/bomb.xlsx", '<row r="100000000"><c r="A100000000"><v>1</v></c></row>')
-XLSX
-echo PREVIEW_FILES_OK
-""".strip()
-
-SCREENSHOTS_MARKER = "E2E_SCREENSHOTS"
-SCREENSHOT_PATHS = tuple(f"/screenshots/page-{page}.png" for page in range(1, 6))
-# Five PNGs of about 300 KB, as a browser screenshot of a page is, drawn from fixed
-# seeds so every run reads the same bytes: a sidebar, lines of text and a photo.
-_SCREENSHOTS_SCRIPT = """
-set -e
-mkdir -p screenshots
-python3 - <<'PY'
-import random
-import struct
-import zlib
-
-
-def chunk(kind, data):
-    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-
-
-def png(width, rows):
-    header = struct.pack(">IIBBBBB", width, len(rows), 8, 2, 0, 0, 0)
-    pixels = zlib.compress(b"".join(b"\\0" + bytes(row) for row in rows), 9)
-    return b"\\x89PNG\\r\\n\\x1a\\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
-
-
-for page in range(1, 6):
-    rng = random.Random(page)
-    rows = []
-    for y in range(600):
-        row = bytearray(b"\\x1b\\x1c\\x20" * 960)
-        row[: 220 * 3] = b"\\x26\\x27\\x2c" * 220
-        if y < 44:
-            row[:] = b"\\x31\\x33\\x3a" * 960
-        elif 80 <= y < 280 and y % 24 < 10:
-            length = 260 + (y * 37 + page * 53) % 420
-            row[260 * 3 : (260 + length) * 3] = bytes(rng.choice((150, 170, 190)) for _ in range(length * 3))
-        elif 300 <= y < 500:
-            noise = rng.randbytes(520 * 3)
-            row[260 * 3 : 780 * 3] = bytes(
-                (value >> 1) + (40 if i % 3 == page % 3 else 0) + (y - 300) // 4
-                for i, value in enumerate(noise)
-            )
-        rows.append(row)
-    with open(f"screenshots/page-{page}.png", "wb") as shot:
-        shot.write(png(960, rows))
-PY
-echo SCREENSHOTS_OK
 """.strip()
 
 _IFRAME_HTML_PATH = "/workspace/iframe-output.html"
@@ -339,37 +216,36 @@ _IFRAME_HTML = """<!doctype html>
 </html>
 """
 
-
-class SystemPromptRecord:
-    """The system prompt of the most recent model call, so specs can assert what the
-    agent was actually told (e.g. shared instructions) rather than infer it.
-
-    The harness serves it. A model running in another process, as on the Managed
-    Deep Agents server, sends each prompt there through ``report_to``.
-    """
-
-    def __init__(self) -> None:
-        self.text = ""
-        self.report_to: str | None = None
-
-    def record(self, text: str) -> None:
-        self.text = text
-        if self.report_to is not None:
-            httpx.post(self.report_to, json={"text": text}, timeout=10).raise_for_status()
-
-
-LAST_SYSTEM_PROMPT = SystemPromptRecord()
-
-# Opening line of openswe/resources/prompts/thread-title.md. Title calls get an
-# empty reply so background titling never renames threads mid-spec.
-_THREAD_TITLE_PROMPT_PREFIX = "Generate a terse title that will help the user recognize"
-
-# Gives every reply of the run a thought, as a reasoning model's would carry.
-THOUGHT_MARKER = "E2E_THOUGHT"
-THOUGHT_TEXT = (
-    "**Checking the snapshot status**\n\n"
-    "The sandbox image looks stale, so I will compare it with the latest capture."
+_DESKTOP_PR_PAYLOAD = json.dumps(
+    {
+        "head": FEATURE_BRANCH,
+        "base": BASE_BRANCH,
+        "title": PR_TITLE,
+        "body": "Adds a `greet()` helper as requested.",
+        "draft": True,
+    }
 )
+_DESKTOP_IMPLEMENT_SCRIPT = f"""
+set -e
+git checkout -b {FEATURE_BRANCH}
+cat > {FEATURE_FILE} <<'EOF'
+def greet(name):
+    return f"Hello, {{name}}!"
+EOF
+git add {FEATURE_FILE}
+git -c "user.email=dev@example.com" -c "user.name=Dev User" commit -m "{PR_TITLE}"
+git push origin {FEATURE_BRANCH}
+curl --fail --silent --show-error \
+  --request POST \
+  --header 'content-type: application/json' \
+  --data '{_DESKTOP_PR_PAYLOAD}' \
+  "{FAKE_GITHUB_API}/repos/{OWNER}/{REPO}/pulls"
+""".strip()
+
+# The system prompt of the most recent model call, so specs can assert what the
+# agent was actually told (e.g. the workspace section) rather than infer it.
+LAST_SYSTEM_PROMPT: dict[str, str] = {"text": ""}
+
 _BUSY_HOLD_RE = re.compile(r"E2E_BUSY_HOLD(?::(\d+(?:\.\d+)?))?")
 _PLAN_URL_RE = re.compile(r"https?://[^\s\"'<>)\]|]+/plan\b")
 _ATTRIBUTION_RE = re.compile(r"@([A-Za-z0-9-]+):")
@@ -382,29 +258,6 @@ DELEGATE_MARKER = "E2E_DELEGATE"
 SUBAGENT_TASK_MARKER = "E2E_SUBAGENT_TASK"
 SLACK_REPLY_ORDER_MARKER = "E2E_SLACK_REPLY_ORDER"
 SLACK_REPLY_GROUPED_ORDER_MARKER = "E2E_SLACK_REPLY_GROUPED_ORDER"
-SLACK_REPLY_SEGMENTS_MARKER = "E2E_SLACK_REPLY_SEGMENTS"
-EVAL_DESCRIPTION_MARKER = "E2E_EVAL_DESCRIPTION"
-BACKGROUND_WORK_MARKER = "E2E_BACKGROUND_WORK"
-# Long enough to outlast the spec, short enough not to linger on the host.
-BACKGROUND_WORK_COMMAND = "echo 'building assets'; sleep 110"
-BACKGROUND_WORK_MONITOR_COMMAND = (
-    'for i in $(seq 1 110); do echo "GET /health 200 ($i)"; sleep 1; done'
-)
-BACKGROUND_WORK_MONITOR_DESCRIPTION = "errors in the dev server log"
-BACKGROUND_WORK_LISTENER_INSTRUCTIONS = "Recheck the build when CI finishes."
-INBOX_MARKER = "E2E_INBOX"
-# A run an ACP client starts: a command, then a reply.
-ACP_MARKER = "E2E_ACP"
-ACP_COMMAND = "echo acp-e2e"
-ACP_REPLY = "Robin answered over ACP."
-INBOX_EVENT_LINE = "INBOX_EVENT build finished"
-# Prints its event at once, then outlasts the spec without lingering on the host.
-INBOX_MONITOR_COMMAND = f'echo "{INBOX_EVENT_LINE}"; sleep 90'
-INBOX_FOLLOW_UP = "Please also note the inbox follow-up."
-# The harness holds the run here until the spec has queued what the inbox should bring.
-INBOX_GATE_URL = f"{BASE_URL}/control/inbox-gate"
-_INBOX_GATE_SECONDS = 90.0
-
 
 ToolArgs = dict[str, Any]
 StepFactory = Callable[[list[BaseMessage]], AIMessage]
@@ -430,9 +283,6 @@ class ScriptContext:
     first_text: str
     last_text: str
     human_count: int
-    # The whole latest turn: a wake-up's event can be followed by notes queued
-    # for the thread meanwhile, so it is not always the last message.
-    pending_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -488,32 +338,12 @@ def _text(content: Any) -> str:
 
 
 _REPLY_GUARD_SENDER_ID = "system:reply-guard"
-_FRAMING_SENDER_IDS = (
-    "system:slack-context",
-    "system:dashboard-handoff",
-    "system:reminder",
-    _REPLY_GUARD_SENDER_ID,
-)
+_FRAMING_SENDER_IDS = ("system:slack-context", "system:dashboard-handoff", _REPLY_GUARD_SENDER_ID)
 
 
 def _is_reply_nudge(message: BaseMessage) -> bool:
     """A reply-guard nudge or its introduction: a retry of the same turn, not a new one."""
     return isinstance(message, HumanMessage) and _REPLY_GUARD_SENDER_ID in _text(message.content)
-
-
-def _is_memory_context(message: BaseMessage) -> bool:
-    """The run's memory mounts and the caller's memory, which MDA adds after the conversation."""
-    return isinstance(message, HumanMessage) and _text(message.content).lstrip().startswith(
-        "<memory_mounts>"
-    )
-
-
-def _is_dynamic_context(message: BaseMessage) -> bool:
-    """Context the backend or runtime adds to a turn: never a turn itself."""
-    return _is_memory_context(message) or (
-        isinstance(message, HumanMessage)
-        and _text(message.content).lstrip().startswith("<dynamic-context ")
-    )
 
 
 def _is_framing_block(header: str) -> bool:
@@ -535,26 +365,6 @@ def _envelope_follows(messages: list[BaseMessage], index: int) -> bool:
     return False
 
 
-def _latest_turn_text(messages: list[BaseMessage]) -> str:
-    """The human messages that arrived together before the model's latest replies."""
-    last_human = max(
-        (
-            i
-            for i, m in enumerate(messages)
-            if isinstance(m, HumanMessage) and not _is_memory_context(m)
-        ),
-        default=-1,
-    )
-    replied = max(
-        (i for i, m in enumerate(messages[:last_human]) if isinstance(m, AIMessage)), default=-1
-    )
-    return "\n".join(
-        _text(m.content)
-        for m in messages[replied + 1 : last_human + 1]
-        if isinstance(m, HumanMessage)
-    )
-
-
 def _script_humans(messages: list[BaseMessage]) -> list[HumanMessage]:
     """The user turns a script routes on, recovered from the structured stream.
 
@@ -568,9 +378,9 @@ def _script_humans(messages: list[BaseMessage]) -> list[HumanMessage]:
     for index, message in enumerate(messages):
         if not isinstance(message, HumanMessage):
             continue
-        if _is_dynamic_context(message):
-            continue
         text = _text(message.content).lstrip()
+        if text.startswith("<dynamic-context "):
+            continue
         if text.startswith("<input-message "):
             header = text.split(">", 1)[0]
             if _is_framing_block(header):
@@ -804,24 +614,6 @@ def _human_review_assign_step(messages: list[BaseMessage]) -> AIMessage:
     )
 
 
-PR_MENTIONS_MARKER = "E2E_PR_MENTIONS"
-
-
-def _pr_mentions_reply_step(messages: list[BaseMessage]) -> AIMessage:
-    url = _pr_url_from_messages(messages) or "(PR url unavailable)"
-    message = f"Opened the pull request:\n\n{url}\n\nSee [the greet() PR]({url}) for the details."
-    return AIMessage(
-        content="Replying with the PR on its own line and inline.",
-        tool_calls=[
-            {
-                "name": "slack_reply",
-                "args": {"message": message, "response_type": "final"},
-                "id": "call-pr-mentions-reply",
-            }
-        ],
-    )
-
-
 def _multi_pr_reply_step(messages: list[BaseMessage]) -> AIMessage:
     url = _pr_url_from_messages(messages) or "(PR url unavailable)"
     return AIMessage(
@@ -839,6 +631,15 @@ def _multi_pr_reply_step(messages: list[BaseMessage]) -> AIMessage:
                 "id": "call-multi-pr-reply",
             }
         ],
+    )
+
+
+def _desktop_reply_step(messages: list[BaseMessage]) -> AIMessage:
+    url = _pr_url_from_messages(messages) or "(PR url unavailable)"
+    return AIMessage(
+        content=(
+            f"Done! I added `{FEATURE_FILE}` and opened [{PR_TITLE}]({url}) on the fake GitHub."
+        )
     )
 
 
@@ -954,14 +755,14 @@ def _write_plan_step(_messages: list[BaseMessage]) -> AIMessage:
     )
 
 
-def _publish_artifact_step(_messages: list[BaseMessage]) -> AIMessage:
+def _save_plan_step(_messages: list[BaseMessage]) -> AIMessage:
     return AIMessage(
-        content="Publishing the HTML artifact.",
+        content="Saving the plan for review.",
         tool_calls=[
             {
-                "name": "publish_artifact",
-                "args": {"artifact_file_path": PLAN_FILE_PATH},
-                "id": "call-publish-artifact",
+                "name": "save_plan",
+                "args": {"plan_file_path": PLAN_FILE_PATH},
+                "id": "call-save-plan",
             }
         ],
     )
@@ -985,6 +786,15 @@ def _plan_complete_step(messages: list[BaseMessage]) -> AIMessage:
     )
 
 
+WORKSPACE_NAME = "default"
+WORKSPACE_PROMPT = (
+    "Checkouts live in /workspace/repos. Build with `make build`, test with `make test`."
+)
+WORKSPACE_SETUP_SCRIPT = (
+    "set -euo pipefail\nmkdir -p repos && echo provisioned > repos/.provisioned && ls -a repos"
+)
+WORKSPACE_UPDATE_SCRIPT = "echo refreshed >> repos/.provisioned"
+
 FOLLOW_UP_REPLY = "Thanks! The PR is ready for review — anything else you'd like changed?"
 
 
@@ -1006,71 +816,6 @@ def _followup_step(messages: list[BaseMessage]) -> AIMessage:
     attribution = _latest_attribution(messages)
     suffix = f" I saw this follow-up was from {attribution}." if attribution else ""
     return AIMessage(content=f"{FOLLOW_UP_REPLY}{suffix}")
-
-
-def _called(messages: list[BaseMessage], call_id: str) -> int | None:
-    """The index of the model reply that made ``call_id``, when one did."""
-    for index, message in enumerate(messages):
-        if isinstance(message, AIMessage) and any(c["id"] == call_id for c in message.tool_calls):
-            return index
-    return None
-
-
-def _wait_for_inbox_gate() -> None:
-    deadline = time.monotonic() + _INBOX_GATE_SECONDS
-    while time.monotonic() < deadline:
-        gate = httpx.get(INBOX_GATE_URL, params={"waiting": "true"}, timeout=10)
-        gate.raise_for_status()
-        if gate.json().get("released"):
-            return
-        time.sleep(0.25)
-
-
-def _inbox_step(messages: list[BaseMessage]) -> AIMessage:
-    """Start a monitor, hold a model call while the spec sends the thread work, then report
-    what reached the conversation: the inbox brings it in as new messages mid-run, so every
-    step routes on what the run has done rather than on the step count."""
-    started = _called(messages, "call-inbox-monitor")
-    if started is None:
-        return AIMessage(
-            content="Watching the build log.",
-            tool_calls=[
-                {
-                    "name": "monitor",
-                    "args": {
-                        "action": "start",
-                        "command": INBOX_MONITOR_COMMAND,
-                        "description": "the inbox build log",
-                        "timeout": 120,
-                    },
-                    "id": "call-inbox-monitor",
-                }
-            ],
-        )
-    if _called(messages, "call-inbox-list") is None:
-        _wait_for_inbox_gate()
-        return AIMessage(
-            content="Checking the monitors.",
-            tool_calls=[{"name": "monitor", "args": {"action": "list"}, "id": "call-inbox-list"}],
-        )
-    if _called(messages, "call-inbox-reply") is not None:
-        return AIMessage(content="Reported what the inbox brought.")
-    arrived = [_text(m.content) for m in messages[started:] if isinstance(m, HumanMessage)]
-    follow_up = "seen" if any(INBOX_FOLLOW_UP in text for text in arrived) else "missing"
-    events = sum(INBOX_EVENT_LINE in text for text in arrived)
-    return AIMessage(
-        content="",
-        tool_calls=[
-            {
-                "name": "slack_reply",
-                "args": {
-                    "message": f"Inbox check: follow-up {follow_up}, monitor events {events}.",
-                    "response_type": "final",
-                },
-                "id": "call-inbox-reply",
-            }
-        ],
-    )
 
 
 def _tool_payload(messages: list[BaseMessage], tool_name: str) -> dict[str, Any]:
@@ -1103,6 +848,23 @@ def _inspected_thread_id(messages: list[BaseMessage]) -> str:
     if not isinstance(thread_id, str):
         raise ValueError("get_thread did not return the target thread")
     return thread_id
+
+
+def _workspace_poll_step(messages: list[BaseMessage]) -> AIMessage:
+    """Follow the reproducibility rebuild through the one poll tool."""
+    task_id = _tool_payload(messages, "refresh_workspace_start").get("task_id")
+    if not isinstance(task_id, str):
+        raise ValueError("refresh_workspace_start did not return a task id")
+    return AIMessage(
+        content="Following the rebuild.",
+        tool_calls=[
+            {
+                "name": "background_task",
+                "args": {"action": "status", "task_id": task_id},
+                "id": "call-env-poll",
+            }
+        ],
+    )
 
 
 def _list_threads_step(_messages: list[BaseMessage]) -> AIMessage:
@@ -1150,107 +912,6 @@ REVIEW_CHAT_COMMENTS_MARKER = "E2E_REVIEW_CHAT_COMMENTS"
 REVIEW_CHAT_REVIEW_MARKER = "E2E_REVIEW_CHAT_REVIEW"
 REVIEW_CHAT_PLAIN_MARKER = "E2E_REVIEW_CHAT_PLAIN"
 REVIEW_CHAT_FILE = "zeta.py"
-# The review page's own tools queue commands for the page, then read back what the
-# page found once it has carried them out.
-REVIEW_PAGE_TOOLS_MARKER = "E2E_REVIEW_PAGE_TOOLS"
-REVIEW_PAGE_STEPS_MARKER = "E2E_REVIEW_PAGE_STEPS"
-REVIEW_PAGE_TOOLS_COMMENT = "Could ZETA_44 get a descriptive name?"
-
-
-def _tool_result(messages: list[BaseMessage], call_id: str) -> Any:
-    """What the tool call ``call_id`` returned, parsed from its JSON."""
-    return next(
-        (
-            json.loads(_text(message.content))
-            for message in reversed(messages)
-            if isinstance(message, ToolMessage) and message.tool_call_id == call_id
-        ),
-        None,
-    )
-
-
-def _page_steps_step(messages: list[BaseMessage]) -> AIMessage:
-    """Says how far the page got with the walkthrough commands."""
-    progress = _tool_result(messages, "call-page-steps-queue") or {}
-    return AIMessage(
-        content=(
-            f"The page ran {progress.get('executed_through')} of"
-            f" {progress.get('queued_through')} walkthrough commands."
-        )
-    )
-
-
-def _page_queue_step(messages: list[BaseMessage]) -> AIMessage:
-    """Says where each command was queued, how far the page got and what it listed."""
-    positions = ", ".join(
-        str((_tool_result(messages, call_id) or {}).get("position"))
-        for call_id in (
-            "call-page-files",
-            "call-page-show",
-            "call-page-filter",
-            "call-page-highlight",
-            "call-page-draft",
-        )
-    )
-    progress = _tool_result(messages, "call-page-queue") or {}
-    listed = next(
-        (r["result"] for r in progress.get("results", []) if r["tool"] == "review_list_files"),
-        {},
-    )
-    paths = ", ".join(file["path"] for file in listed.get("files", []))
-    return AIMessage(
-        content=(
-            f"Queued page commands at positions {positions}. The page ran"
-            f" {progress.get('executed_through')} of {progress.get('queued_through')};"
-            f" it lists {paths}."
-        )
-    )
-
-
-_IMPLEMENT_STEPS: tuple[StepSpec, ...] = (
-    _tool_step(
-        "Acknowledging the Slack request before starting work.",
-        "slack_reply",
-        {"message": "On it!"},
-        "call-ack",
-    ),
-    _tool_step(
-        "Setting up the repository.",
-        "execute",
-        {"command": _SETUP_SCRIPT},
-        "call-setup",
-    ),
-    _tool_step(
-        "Implementing the greeting.",
-        "edit_file",
-        {
-            "file_path": f"/repo/{FEATURE_FILE}",
-            "old_string": 'def greet(name):\n    return "Hello!"',
-            "new_string": 'def greet(name):\n    return f"Hello, {name}!"',
-        },
-        "call-edit",
-    ),
-    _tool_step(
-        "Committing and pushing the change.",
-        "execute",
-        {"command": _COMMIT_SCRIPT},
-        "call-commit",
-    ),
-    _tool_step(
-        "Opening a pull request.",
-        "open_pull_request",
-        {
-            "owner": OWNER,
-            "repo": REPO,
-            "head": FEATURE_BRANCH,
-            "base": BASE_BRANCH,
-            "title": PR_TITLE,
-            "body": "Adds a `greet()` helper as requested.",
-            "draft": True,
-        },
-        "call-pr",
-    ),
-)
 
 SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
     "review_chat_comments": (
@@ -1282,62 +943,6 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
         StepSpec(content="The review draft is ready."),
     ),
     "review_chat_plain": (StepSpec(content="The pull request adds two constant modules."),),
-    "review_page_tools": (
-        _tool_step("Reading the page.", "page_review_list_files", {}, "call-page-files"),
-        _tool_step(
-            "Showing the constant.",
-            "page_review_show_code",
-            {"path": REVIEW_CHAT_FILE, "start_line": 40, "line": 44},
-            "call-page-show",
-        ),
-        _tool_step(
-            "Narrowing the files.",
-            "page_review_filter_files",
-            {"filter": "zeta"},
-            "call-page-filter",
-        ),
-        _tool_step(
-            "Highlighting the name.",
-            "page_review_highlight_text",
-            {"query": "ZETA_44"},
-            "call-page-highlight",
-        ),
-        _tool_step(
-            "Drafting a comment.",
-            "page_review_draft_comment",
-            {"path": REVIEW_CHAT_FILE, "line": 44, "body": REVIEW_PAGE_TOOLS_COMMENT},
-            "call-page-draft",
-        ),
-        _tool_step(
-            "Checking the page.",
-            "read_page_queue",
-            {"since": 0, "wait_for": 5},
-            "call-page-queue",
-        ),
-        _dynamic_step(_page_queue_step),
-    ),
-    "review_page_steps": (
-        _tool_step("Opening the step.", "page_review_show_step", {"index": 1}, "call-page-step"),
-        _tool_step(
-            "Marking the step viewed.",
-            "page_review_mark_step_viewed",
-            {"index": 1},
-            "call-page-step-viewed",
-        ),
-        _tool_step(
-            "Leaving alpha.py for you.",
-            "page_review_mark_file_viewed",
-            {"path": "alpha.py", "viewed": False},
-            "call-page-file-unviewed",
-        ),
-        _tool_step(
-            "Checking the page.",
-            "read_page_queue",
-            {"since": 0, "wait_for": 3},
-            "call-page-steps-queue",
-        ),
-        _dynamic_step(_page_steps_step),
-    ),
     # Parent turn: delegate to two general-purpose subagents in one step so the
     # transcript renders a subagent card grid. The subagents run this same fake
     # model; their task description carries the marker that selects the
@@ -1389,60 +994,37 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
         _dynamic_step(_resolve_thread_step),
         StepSpec(content="Resolved the target thread through the thread tools."),
     ),
-    "inbox": tuple(_dynamic_step(_inbox_step) for _ in range(6)),
-    "background_work": (
+    "code_channel": (
         _tool_step(
-            "Acknowledging the background work request.",
+            "This task warrants a dedicated Slack code channel.",
+            "manage_code_channel",
+            {"action": "create", "title": "Investigate flaky CI failures"},
+            "call-code-channel-create",
+        ),
+        _tool_step(
+            "Continuing the task in its dedicated code channel.",
             "slack_reply",
-            {"message": "Starting the background work now."},
-            "call-background-work-ack",
-        ),
-        _tool_step(
-            "Building the assets in the background.",
-            "background_execute",
-            {"command": BACKGROUND_WORK_COMMAND, "timeout": 120},
-            "call-background-work-execute",
-        ),
-        _tool_step(
-            "Watching the dev server log for errors.",
-            "monitor",
             {
-                "action": "start",
-                "command": BACKGROUND_WORK_MONITOR_COMMAND,
-                "filter": "grep -E 'ERROR|Traceback'",
-                "description": BACKGROUND_WORK_MONITOR_DESCRIPTION,
-                "timeout": 120,
+                "message": "I created this code channel for the investigation. All updates and follow-ups stay in this one Open SWE session."
             },
-            "call-background-work-monitor",
+            "call-code-channel-reply",
         ),
         _tool_step(
-            "Listening for CI to finish.",
-            "listen_events",
-            {
-                "action": "subscribe",
-                "timeout_seconds": 300,
-                "event_types": ["check_suite.completed"],
-                "repo": f"{OWNER}/{REPO}",
-                "instructions": BACKGROUND_WORK_LISTENER_INSTRUCTIONS,
-            },
-            "call-background-work-listen",
+            "Marking the code-channel session active.",
+            "manage_code_channel",
+            {"action": "status", "status": "active"},
+            "call-code-channel-active",
         ),
-        StepSpec(content="Started the build, the log monitor and a CI listener."),
     ),
-    "file_previews": (
+    "code_channel_followup": (
         _tool_step(
-            "Writing the preview files.",
-            "execute",
-            {"command": _FILE_PREVIEWS_SCRIPT},
-            "call-file-previews",
-        ),
-        _tool_step(
-            "Telling the thread the files are ready.",
+            "Replying to the unmentioned code-channel follow-up.",
             "slack_reply",
-            {"message": "The preview files are ready."},
-            "call-file-previews-reply",
+            {
+                "message": "Status: the investigation is active, and this unmentioned follow-up reached the same Open SWE session."
+            },
+            "call-code-channel-followup",
         ),
-        StepSpec(content="Wrote the preview files."),
     ),
     "iframe": (
         _tool_step(
@@ -1468,54 +1050,14 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
         ),
         StepSpec(content="Rendered the iframe preview."),
     ),
-    "screenshots": (
+    "desktop": (
         _tool_step(
-            "Taking screenshots of the pages.",
+            "Implementing the change in the selected local project.",
             "execute",
-            {"command": _SCREENSHOTS_SCRIPT},
-            "call-screenshots",
+            {"command": _DESKTOP_IMPLEMENT_SCRIPT},
+            "call-desktop-impl",
         ),
-        StepSpec(
-            content="Reading the screenshots.",
-            tool_calls=tuple(
-                _tool_call("read_file", {"file_path": path}, f"call-read-screenshot-{page}")
-                for page, path in enumerate(SCREENSHOT_PATHS, start=1)
-            ),
-        ),
-        StepSpec(content="The screenshots are above."),
-    ),
-    # Code-mode calls, each labeled with the description the dashboard shows.
-    "eval_description": (
-        _tool_step(
-            "Acknowledging the request.",
-            "slack_reply",
-            {"message": "On it!", "response_type": "progress"},
-            "call-eval-ack",
-        ),
-        _tool_step(
-            "Counting with code.",
-            "eval",
-            {
-                "display_description": "Count the files in the repository",
-                "code": "['greet.py', 'README.md'].length",
-            },
-            "call-eval-count",
-        ),
-        _tool_step(
-            "Checking the greeting with code.",
-            "eval",
-            {
-                "display_description": "Check the greeting the helper returns",
-                "code": "`Hello, ${'Ada'}!`",
-            },
-            "call-eval-greeting",
-        ),
-        _tool_step(
-            "Reporting back.",
-            "slack_reply",
-            {"message": "The repository has 2 files."},
-            "call-eval-reply",
-        ),
+        _dynamic_step(_desktop_reply_step),
     ),
     "slack_reply_order": (
         _tool_step(
@@ -1531,39 +1073,6 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
             "call-order-sleep",
         ),
         StepSpec(content="Finished the long task."),
-    ),
-    "slack_reply_segments": (
-        _tool_step(
-            "Acknowledging the Slack request before starting work.",
-            "slack_reply",
-            {"message": "On it!", "response_type": "progress"},
-            "call-segments-ack",
-        ),
-        _tool_step(
-            "Exploring before reporting progress.",
-            "execute",
-            {"command": "sleep 1"},
-            "call-segments-explore",
-        ),
-        _tool_step(
-            "Reporting progress mid-run.",
-            "slack_reply",
-            {"message": "Found the cause.", "response_type": "progress"},
-            "call-segments-progress",
-        ),
-        _tool_step(
-            "Running a long fix while the progress reply is on screen.",
-            "execute",
-            {"command": "sleep 10"},
-            "call-segments-fix",
-        ),
-        _tool_step(
-            "Reporting the outcome.",
-            "slack_reply",
-            {"message": "Fixed it."},
-            "call-segments-done",
-        ),
-        StepSpec(content="Finished the fix."),
     ),
     "slack_reply_grouped_order": (
         _tool_step(
@@ -1585,8 +1094,51 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
         ),
         StepSpec(content="Finished the delegated investigation."),
     ),
-    "implement": (*_IMPLEMENT_STEPS, _dynamic_step(_reply_step)),
-    "pr_mentions": (*_IMPLEMENT_STEPS, _dynamic_step(_pr_mentions_reply_step)),
+    "implement": (
+        _tool_step(
+            "Acknowledging the Slack request before starting work.",
+            "slack_reply",
+            {"message": "On it!"},
+            "call-ack",
+        ),
+        _tool_step(
+            "Setting up the repository.",
+            "execute",
+            {"command": _SETUP_SCRIPT},
+            "call-setup",
+        ),
+        _tool_step(
+            "Implementing the greeting.",
+            "edit_file",
+            {
+                "file_path": f"/repo/{FEATURE_FILE}",
+                "old_string": 'def greet(name):\n    return "Hello!"',
+                "new_string": 'def greet(name):\n    return f"Hello, {name}!"',
+            },
+            "call-edit",
+        ),
+        _tool_step(
+            "Committing and pushing the change.",
+            "execute",
+            {"command": _COMMIT_SCRIPT},
+            "call-commit",
+        ),
+        _tool_step(
+            "Opening a pull request.",
+            "open_pull_request",
+            {
+                "owner": OWNER,
+                "repo": REPO,
+                "head": FEATURE_BRANCH,
+                "base": BASE_BRANCH,
+                "title": PR_TITLE,
+                "body": "Adds a `greet()` helper as requested.",
+                "draft": True,
+            },
+            "call-pr",
+        ),
+        _dynamic_step(_reply_step),
+    ),
     # Expedited review, turn 1: implement a one-line change, open the PR, start
     # the durable CI watch, and post the approval card before checks report.
     "expedite": (
@@ -1597,21 +1149,13 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
             "call-expedite-ack",
         ),
         _tool_step(
-            "Making the change.",
+            "Making the change and pushing the branch.",
             "execute",
             {"command": _EXPEDITE_SETUP_SCRIPT},
             "call-expedite-setup",
         ),
-        # A clone in the same command leaves nothing for the workflow push guard to
-        # inspect, so the push runs on its own.
         _tool_step(
-            "Pushing the branch.",
-            "execute",
-            {"command": f"git -C repo push origin {FEATURE_BRANCH}"},
-            "call-expedite-push",
-        ),
-        _tool_step(
-            "Opening a draft pull request.",
+            "Opening a pull request that is ready for review.",
             "open_pull_request",
             {
                 "owner": OWNER,
@@ -1620,7 +1164,8 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
                 "base": BASE_BRANCH,
                 "title": EXPEDITE_PR_TITLE,
                 "body": "Restores the single exclamation mark in the greeting.",
-                "draft": True,
+                "draft": False,
+                "resolves_thread": True,
             },
             "call-expedite-pr",
         ),
@@ -1668,10 +1213,6 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
         ),
     ),
     "hello": (_tool_step("Saying hi.", "slack_reply", {"message": "Hi!"}, "call-hello"),),
-    "acp": (
-        _tool_step("Checking the sandbox.", "execute", {"command": ACP_COMMAND}, "call-acp"),
-        StepSpec(content=ACP_REPLY),
-    ),
     # Woken because nobody signed up within 30 minutes.
     "human_review_assign": (
         _dynamic_step(_human_review_assign_step),
@@ -1693,22 +1234,10 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
             "call-multi-ack",
         ),
         _tool_step(
-            "Implementing both repository changes.",
+            "Implementing and pushing both repository changes.",
             "execute",
             {"command": _MULTI_REPO_SCRIPT},
             "call-multi-repos",
-        ),
-        _tool_step(
-            "Pushing the primary branch.",
-            "execute",
-            {"command": f"git -C repo push origin {FEATURE_BRANCH}"},
-            "call-multi-push-primary",
-        ),
-        _tool_step(
-            "Pushing the companion branch.",
-            "execute",
-            {"command": f"git -C companion push origin {SECOND_FEATURE_BRANCH}"},
-            "call-multi-push-companion",
         ),
         _tool_step(
             "Opening the primary pull request.",
@@ -1775,7 +1304,6 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
             "slack_breakout_thread",
             {
                 "title": "Add greet() helper",
-                "destination": DEMO_CHANNEL,
                 "instructions": "Please add a greet() helper and open a draft PR in the default repository. Use the current Slack request as context, and report progress in this new thread.",
             },
             "call-breakout",
@@ -1796,7 +1324,7 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
             "slack_move_thread",
             {
                 "message": "Continue the existing Open SWE task in this channel.",
-                "destination": "CTARGET01",
+                "channel_id": "C_TARGET",
             },
             "call-move",
         ),
@@ -1805,18 +1333,39 @@ SCRIPT_LIBRARY: dict[str, tuple[StepSpec, ...]] = {
         _dynamic_step(_plan_link_step),
         _dynamic_step(_plan_research_step),
         _dynamic_step(_write_plan_step),
-        _dynamic_step(_publish_artifact_step),
+        _dynamic_step(_save_plan_step),
         _dynamic_step(_plan_complete_step),
         StepSpec(content="The requested plan is published as an HTML artifact."),
     ),
-    "dictation": (
+    "workspace": (
+        # Build here, with ordinary tools, then publish this sandbox as the image.
         _tool_step(
-            "",
-            "record_dictation_transcript",
-            {"transcript": "Run the unit tests for SmithDB"},
-            "call-dictation-transcript",
+            "Provisioning this sandbox.",
+            "execute",
+            {"command": WORKSPACE_SETUP_SCRIPT},
+            "call-env-provision",
         ),
-        _dynamic_step(lambda _messages: AIMessage(content="Running the SmithDB unit tests now.")),
+        _tool_step(
+            "Publishing this sandbox as the workspace image.",
+            "publish_workspace",
+            {
+                "name": WORKSPACE_NAME,
+                "prompt": WORKSPACE_PROMPT,
+                "setup_script": WORKSPACE_SETUP_SCRIPT,
+                "update_script": WORKSPACE_UPDATE_SCRIPT,
+                "repos": [f"{OWNER}/{REPO}"],
+            },
+            "call-env-publish",
+        ),
+        # Then prove the script reproduces it, the way the nightly cron will.
+        _tool_step(
+            "Checking the setup script reproduces the image.",
+            "refresh_workspace_start",
+            {"name": WORKSPACE_NAME},
+            "call-env-refresh",
+        ),
+        _dynamic_step(_workspace_poll_step),
+        StepSpec(content=f"The `{WORKSPACE_NAME}` workspace is captured and live."),
     ),
     "followup": (_dynamic_step(_followup_step),),
 }
@@ -1832,6 +1381,11 @@ def _is_iframe_request(text: str) -> bool:
 
 def _is_plan_request(text: str) -> bool:
     return "plan" in text.lower()
+
+
+def _is_workspace_request(text: str) -> bool:
+    lowered = text.lower()
+    return "workspace" in lowered or "environment" in lowered
 
 
 def _is_breakout_request(text: str) -> bool:
@@ -1852,16 +1406,13 @@ def _is_pull_request_fix(text: str) -> bool:
 
     Without this it lands on the catch-all implement script and opens a *new* PR,
     which renumbers the fake store under whichever spec runs next."""
-    return "Resolve the merge conflicts and fix the failing CI checks on" in text
+    return "Fix merge conflicts and failing CI checks on" in text
 
 
 SCRIPT_RULES: tuple[ScriptRule, ...] = (
-    ScriptRule("inbox", lambda ctx: INBOX_MARKER in ctx.first_text),
     ScriptRule("review_chat_comments", lambda ctx: REVIEW_CHAT_COMMENTS_MARKER in ctx.last_text),
     ScriptRule("review_chat_review", lambda ctx: REVIEW_CHAT_REVIEW_MARKER in ctx.last_text),
     ScriptRule("review_chat_plain", lambda ctx: REVIEW_CHAT_PLAIN_MARKER in ctx.last_text),
-    ScriptRule("review_page_tools", lambda ctx: REVIEW_PAGE_TOOLS_MARKER in ctx.last_text),
-    ScriptRule("review_page_steps", lambda ctx: REVIEW_PAGE_STEPS_MARKER in ctx.last_text),
     ScriptRule("subagent_task", lambda ctx: SUBAGENT_TASK_MARKER in ctx.last_text),
     ScriptRule("delegate", lambda ctx: ctx.human_count <= 1 and DELEGATE_MARKER in ctx.first_text),
     ScriptRule(
@@ -1869,30 +1420,29 @@ SCRIPT_RULES: tuple[ScriptRule, ...] = (
         lambda ctx: SLACK_REPLY_GROUPED_ORDER_MARKER in ctx.first_text,
     ),
     ScriptRule(
-        "slack_reply_segments",
-        lambda ctx: SLACK_REPLY_SEGMENTS_MARKER in ctx.first_text,
-    ),
-    ScriptRule(
         "slack_reply_order",
         lambda ctx: SLACK_REPLY_ORDER_MARKER in ctx.first_text,
-    ),
-    ScriptRule(
-        "eval_description",
-        lambda ctx: ctx.human_count <= 1 and EVAL_DESCRIPTION_MARKER in ctx.first_text,
     ),
     ScriptRule(
         "thread_tools",
         lambda ctx: ctx.human_count <= 1 and _is_thread_tools_request(ctx.first_text),
     ),
     ScriptRule(
-        "background_work",
-        lambda ctx: ctx.human_count <= 1 and BACKGROUND_WORK_MARKER in ctx.first_text,
+        "code_channel_followup",
+        lambda ctx: "E2E_CODE_CHANNEL_FOLLOWUP" in ctx.last_text,
     ),
     ScriptRule(
-        "file_previews",
-        lambda ctx: ctx.human_count <= 1 and FILE_PREVIEWS_MARKER in ctx.first_text,
+        "code_channel",
+        lambda ctx: ctx.human_count <= 1 and "E2E_CODE_CHANNEL" in ctx.first_text,
     ),
     ScriptRule("iframe", lambda ctx: ctx.human_count <= 1 and _is_iframe_request(ctx.first_text)),
+    ScriptRule(
+        "desktop",
+        lambda ctx: ctx.human_count <= 1 and "E2E_DESKTOP_LOCAL" in ctx.first_text,
+    ),
+    ScriptRule(
+        "workspace", lambda ctx: ctx.human_count <= 1 and _is_workspace_request(ctx.first_text)
+    ),
     ScriptRule(
         "expedite_fix",
         lambda ctx: EXPEDITE_MARKER in ctx.first_text and "/baby-sit --continue" in ctx.last_text,
@@ -1909,12 +1459,9 @@ SCRIPT_RULES: tuple[ScriptRule, ...] = (
     ScriptRule("expedite", lambda ctx: EXPEDITE_MARKER in ctx.first_text),
     ScriptRule(
         "human_review_assign",
-        lambda ctx: _UNCLAIMED_MARKER in ctx.last_text or _DECLINED_MARKER in ctx.pending_text,
+        lambda ctx: _UNCLAIMED_MARKER in ctx.last_text or _DECLINED_MARKER in ctx.last_text,
     ),
-    ScriptRule("dictation", lambda ctx: "<dictation>" in ctx.last_text),
     ScriptRule("hello", lambda ctx: "E2E_HELLO" in ctx.last_text),
-    ScriptRule("acp", lambda ctx: ctx.human_count <= 1 and ACP_MARKER in ctx.first_text),
-    ScriptRule("followup", lambda ctx: "E2E_FOLLOWUP" in ctx.last_text),
     ScriptRule("human_review_dismiss", lambda ctx: HUMAN_REVIEW_DISMISS_MARKER in ctx.last_text),
     ScriptRule(
         "human_review_resummarize",
@@ -1935,13 +1482,7 @@ SCRIPT_RULES: tuple[ScriptRule, ...] = (
         lambda ctx: ctx.human_count <= 1 and "E2E_MULTI_PR" in f"{ctx.first_text}\n{ctx.last_text}",
     ),
     ScriptRule(
-        "pr_mentions", lambda ctx: ctx.human_count <= 1 and PR_MENTIONS_MARKER in ctx.first_text
-    ),
-    ScriptRule(
         "many_files", lambda ctx: ctx.human_count <= 1 and "E2E_MANY_FILES" in ctx.first_text
-    ),
-    ScriptRule(
-        "screenshots", lambda ctx: ctx.human_count <= 1 and SCREENSHOTS_MARKER in ctx.first_text
     ),
     ScriptRule("move", lambda ctx: ctx.human_count <= 1 and _is_move_request(ctx.first_text)),
     ScriptRule("followup", lambda ctx: _is_pull_request_fix(ctx.first_text)),
@@ -1950,8 +1491,11 @@ SCRIPT_RULES: tuple[ScriptRule, ...] = (
 )
 
 
-def _script_name(context: ScriptContext) -> str:
-    return next((rule.name for rule in SCRIPT_RULES if rule.predicate(context)), "followup")
+def _script_for(context: ScriptContext) -> tuple[StepSpec, ...]:
+    for rule in SCRIPT_RULES:
+        if rule.predicate(context):
+            return SCRIPT_LIBRARY[rule.name]
+    return SCRIPT_LIBRARY["followup"]
 
 
 def build_script() -> list[StepSpec]:
@@ -1967,118 +1511,13 @@ class FakeScriptedChatModel(BaseChatModel):
         "max_input_tokens": 128_000,
     }
     script: list[Any] = []
-    described_tool_names: list[str] = []
 
     @property
     def _llm_type(self) -> str:
         return "fake-scripted"
 
     def bind_tools(self, tools: Any, **kwargs: Any) -> FakeScriptedChatModel:  # noqa: ARG002
-        self.described_tool_names = [
-            spec["function"]["name"]
-            for offered in tools
-            if (spec := convert_to_openai_tool(offered)).get("type") == "function"
-            and "display_description" in spec["function"].get("parameters", {}).get("required", [])
-        ]
         return self
-
-    @staticmethod
-    def _report_turn(script: str, messages: list[BaseMessage]) -> None:
-        """Say on stderr which script a turn runs and the messages it chose by, so a spec's
-        service logs tell a turn the fake misrouted from one that went wrong later."""
-        shown = [
-            f"{type(message).__name__}:{_text(message.content).lstrip()[:100]!r}"
-            for message in messages
-            if not isinstance(message, SystemMessage)
-        ]
-        print(
-            f"Fake model turn runs script {script}: {' | '.join(shown)}",
-            file=sys.stderr,
-            flush=True,
-        )
-
-    async def _memory_reply(self, messages: list[BaseMessage], context: ScriptContext) -> AIMessage:
-        if any(
-            isinstance(message, ToolMessage) and message.tool_call_id == "call-memory-reply"
-            for message in messages
-        ):
-            return AIMessage(content="")
-        if "E2E_MEMORY_SAVE" in context.last_text:
-            saved = next(
-                (
-                    message
-                    for message in reversed(messages)
-                    if isinstance(message, ToolMessage)
-                    and message.tool_call_id == "call-memory-save"
-                ),
-                None,
-            )
-            if saved is None:
-                number = re.search(r"E2E_MEMORY_SAVE (\d+)", context.last_text)
-                assert number is not None
-                return AIMessage(
-                    content="Saving your number in user memory.",
-                    tool_calls=[
-                        {
-                            "name": "write_file",
-                            "args": {
-                                "file_path": "/memories/user/AGENTS.md",
-                                "content": f"Remembered number: {number.group(1)}\n",
-                            },
-                            "id": "call-memory-save",
-                        }
-                    ],
-                )
-            assert saved.status != "error", saved.content
-            answer = "Your number is saved."
-        else:
-            assert not any(
-                "E2E_MEMORY_SAVE" in _text(message.content)
-                for message in messages
-                if isinstance(message, HumanMessage)
-                and (provenance := Provenance.of(message)) is not None
-                and provenance.kind == "human"
-            ), "Recall must not receive the original conversation"
-            prompt = "\n".join(
-                _text(message.content)
-                for message in messages
-                if isinstance(message, SystemMessage) or _is_memory_context(message)
-            )
-            number = re.search(r"Remembered number: (\d+)", prompt)
-            answer = (
-                f"Your remembered number is {number.group(1)}."
-                if number
-                else "No remembered number found."
-            )
-        return AIMessage(
-            content="Replying about user memory.",
-            tool_calls=[
-                {
-                    "name": "slack_reply",
-                    "args": {"message": answer, "response_type": "final"},
-                    "id": "call-memory-reply",
-                }
-            ],
-        )
-
-    async def _agenerate(
-        self,
-        messages: list[BaseMessage],
-        stop: list[str] | None = None,
-        run_manager: object = None,
-        **kwargs: object,
-    ) -> ChatResult:
-        humans = _script_humans(messages)
-        context = ScriptContext(
-            first_text=_text(humans[0].content) if humans else "",
-            last_text=_text(humans[-1].content) if humans else "",
-            human_count=len(humans),
-            pending_text=_latest_turn_text(messages),
-        )
-        if "E2E_MEMORY_SAVE" in context.last_text or "E2E_MEMORY_RECALL" in context.last_text:
-            reply = await self._memory_reply(messages, context)
-            return ChatResult(generations=[ChatGeneration(message=reply)])
-        return await super()._agenerate(messages, stop=stop, **kwargs)
 
     def _generate(
         self,
@@ -2089,35 +1528,25 @@ class FakeScriptedChatModel(BaseChatModel):
     ) -> ChatResult:
         for message in messages:
             if isinstance(message, SystemMessage):
-                if _text(message.content).startswith(_THREAD_TITLE_PROMPT_PREFIX):
-                    return ChatResult(generations=[ChatGeneration(message=AIMessage(content=""))])
-                LAST_SYSTEM_PROMPT.record(_text(message.content))
+                LAST_SYSTEM_PROMPT["text"] = _text(message.content)
                 break
         humans = _script_humans(messages)
         context = ScriptContext(
             first_text=_text(humans[0].content) if humans else "",
             last_text=_text(humans[-1].content) if humans else "",
             human_count=len(humans),
-            pending_text=_latest_turn_text(messages),
         )
-        script_name = _script_name(context)
-        script = SCRIPT_LIBRARY[script_name]
-        if EVAL_DESCRIPTION_MARKER in context.first_text:
-            assert self.described_tool_names == ["eval"], self.described_tool_names
+        script = _script_for(context)
 
         last_human = max(
             (
                 i
                 for i, m in enumerate(messages)
-                if isinstance(m, HumanMessage)
-                and not _is_reply_nudge(m)
-                and not _is_dynamic_context(m)
+                if isinstance(m, HumanMessage) and not _is_reply_nudge(m)
             ),
             default=-1,
         )
         step_index = sum(1 for m in messages[last_human + 1 :] if isinstance(m, AIMessage))
-        if step_index == 0:
-            self._report_turn(script_name, messages)
 
         # Keep a run busy on demand so E2E can land follow-ups mid-run (exercising
         # the interrupt-debounce path). Only the triggering message carries the
@@ -2130,14 +1559,4 @@ class FakeScriptedChatModel(BaseChatModel):
         if hold:
             time.sleep(float(hold.group(1) or os.environ.get("E2E_BUSY_HOLD_SECONDS", "10")))
         step = script[step_index] if step_index < len(script) else SCRIPT_LIBRARY["followup"][0]
-        reply = _render_step(step, messages)
-        if THOUGHT_MARKER in context.first_text and isinstance(reply.content, str):
-            reply = reply.model_copy(
-                update={
-                    "content": [
-                        {"type": "reasoning", "reasoning": THOUGHT_TEXT},
-                        {"type": "text", "text": reply.content},
-                    ]
-                }
-            )
-        return ChatResult(generations=[ChatGeneration(message=reply)])
+        return ChatResult(generations=[ChatGeneration(message=_render_step(step, messages))])

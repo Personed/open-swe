@@ -2,17 +2,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import HTTPException
 
 from openswe.github.comments import fetch_pr_comments_since_last_tag
 from openswe.slack import move as slack_move
 from openswe.slack import webhook
-from openswe.slack.failures import SlackRequestError
 from openswe.slack.request import SlackRequest
 from openswe.slack.tools import move_thread
-from openswe.threads.identity import ThreadIdentity
-from openswe.users import User
-from openswe.users.models import UserIdentity
-from tests.conftest import serve_threads_from
 
 
 @pytest.mark.asyncio
@@ -157,19 +153,8 @@ async def test_private_slack_edit_rejects_non_owner(monkeypatch):
     )
     monkeypatch.setattr(webhook, "get_langgraph_client", lambda: client)
     monkeypatch.setattr(webhook.common, "get_client", lambda **kwargs: client)
-    serve_threads_from(monkeypatch, client.threads.get)
     monkeypatch.setattr(webhook.common, "get_slack_user_info", AsyncMock(return_value={}))
-    monkeypatch.setattr(
-        webhook.SlackAuthorization,
-        "resolve",
-        AsyncMock(
-            return_value=webhook.SlackAuthorization(
-                "BOB",
-                User(identities=[UserIdentity(provider="github", external_id="2", login="bob")]),
-                ThreadIdentity("bob"),
-            )
-        ),
-    )
+    monkeypatch.setattr(webhook, "slack_login", AsyncMock(return_value="bob"))
     queue = AsyncMock()
     monkeypatch.setattr(webhook, "queue_message_for_thread", queue)
     request = SlackRequest(
@@ -181,8 +166,9 @@ async def test_private_slack_edit_rejects_non_owner(monkeypatch):
         thread_id="private-thread",
         message_update=True,
     )
-    with pytest.raises(SlackRequestError):
+    with pytest.raises(HTTPException) as exc:
         await webhook._process_slack_mention_impl(request, None)
+    assert exc.value.status_code == 404
     queue.assert_not_awaited()
 
 
@@ -198,9 +184,16 @@ async def test_private_slack_move_cannot_publish_to_channel(monkeypatch):
             }
         },
     )
-    serve_threads_from(
-        monkeypatch,
-        AsyncMock(return_value={"metadata": {"visibility": "private", "owner_login": "alice"}}),
+    monkeypatch.setattr(
+        move_thread,
+        "langgraph_client",
+        lambda: SimpleNamespace(
+            threads=SimpleNamespace(
+                get=AsyncMock(
+                    return_value={"metadata": {"visibility": "private", "owner_login": "alice"}}
+                )
+            )
+        ),
     )
     post = AsyncMock()
     monkeypatch.setattr(slack_move, "post_slack_top_level_message_with_ts", post)

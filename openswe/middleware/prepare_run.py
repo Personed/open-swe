@@ -1,20 +1,19 @@
 import hashlib
 import json
-import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Annotated, Any, NotRequired, cast
 
 from langchain.agents.middleware.types import (
     AgentState,
+    ModelRequest,
+    ModelResponse,
     OmitFromOutput,
 )
+from langchain_core.messages import SystemMessage
 from langgraph.runtime import Runtime
 
 from openswe.middleware.trace import OpenSWEMiddleware
 from openswe.utils.startup_trace import aphase, flush_phases
-from openswe.utils.thread_reads import shared_thread_reads
-
-logger = logging.getLogger(__name__)
 
 
 def _take_latest[T](left: T | None, right: T | None) -> T | None:
@@ -26,14 +25,6 @@ class PrepareRunState(AgentState):
     run_prepared_for: NotRequired[Annotated[str, OmitFromOutput, _take_latest]]
     work_dir: NotRequired[Annotated[str | None, OmitFromOutput, _take_latest]]
     rendered_system_prompt: NotRequired[Annotated[str | None, OmitFromOutput, _take_latest]]
-    rendered_execution_prompt: NotRequired[Annotated[str | None, OmitFromOutput, _take_latest]]
-    # How the rendered prompt ends: the part only this thread's says.
-    rendered_thread_prompt: NotRequired[Annotated[str | None, OmitFromOutput, _take_latest]]
-    # Whether the rendered prompt carries the repository and pull request workflows.
-    rendered_prompt_repo_guidance: NotRequired[Annotated[bool | None, OmitFromOutput, _take_latest]]
-    # Whether the repository workflows the rendered prompt lacks were appended as context.
-    repo_guidance_appended: NotRequired[Annotated[bool | None, OmitFromOutput, _take_latest]]
-    system_prompt_fixed: NotRequired[Annotated[bool, OmitFromOutput, _take_latest]]
     requested_model: NotRequired[Annotated[str | None, OmitFromOutput]]
     requested_effort: NotRequired[Annotated[str | None, OmitFromOutput]]
     selected_model_id: NotRequired[Annotated[str, OmitFromOutput, _take_latest]]
@@ -62,7 +53,7 @@ class BasePrepareRunMiddleware(OpenSWEMiddleware):
     Subclasses must keep `_prepare` idempotent. LangGraph checkpoints the
     `run_prepared_for` latch after this before-agent node, so resumed attempts
     of the same invocation skip completed setup while later invocations on the
-    same thread re-prepare fresh tokens and diff context. If a run
+    same thread re-prepare fresh tokens, prompts, and diff context. If a run
     fails before that checkpoint, setup may execute again and every operation it
     calls must tolerate that.
     """
@@ -84,10 +75,7 @@ class BasePrepareRunMiddleware(OpenSWEMiddleware):
                 and prepared_state.get("run_prepared_for") == fingerprint
             ):
                 return None
-            async with (
-                aphase(getattr(self, "_thread_id", None), "prepare.total"),
-                shared_thread_reads(),
-            ):
+            async with aphase(getattr(self, "_thread_id", None), "prepare.total"):
                 updates = await self._prepare(prepared_state, runtime)
             return {"run_prepared": True, "run_prepared_for": fingerprint, **updates}
         finally:
@@ -111,23 +99,14 @@ class BasePrepareRunMiddleware(OpenSWEMiddleware):
     async def _prepare(self, state: PrepareRunState, runtime: Runtime) -> dict[str, Any]:
         raise NotImplementedError
 
-    async def aresume_run(self, state: AgentState, runtime: Runtime) -> None:
-        """Rebuild what `_prepare` kept only in memory, in a process that did not run it.
-
-        A run hosted on Managed Deep Agents calls back into any replica, and the
-        checkpointed latch keeps `_prepare` from running again there.
-        """
-        try:
-            await self._rejoin(cast(PrepareRunState, state), runtime)
-        except Exception:
-            logger.warning(
-                "Prepared run rejoin failed",
-                extra={"middleware": self.__class__.__name__},
-                exc_info=True,
-            )
-
-    async def aflush_run(self, runtime: Runtime) -> None:
-        del runtime
-
-    async def _rejoin(self, state: PrepareRunState, runtime: Runtime) -> None:
-        del state, runtime
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        rendered = request.state.get("rendered_system_prompt")
+        if isinstance(rendered, str) and rendered:
+            existing = request.system_message.text if request.system_message is not None else ""
+            content = f"{rendered}\n\n{existing}" if existing else rendered
+            request = request.override(system_message=SystemMessage(content=content))
+        return await handler(request)

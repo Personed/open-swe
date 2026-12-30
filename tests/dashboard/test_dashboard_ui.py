@@ -31,24 +31,8 @@ def _shell_route(app) -> DashboardShellRoute:
     return next(route for route in app.router.routes if isinstance(route, DashboardShellRoute))
 
 
-def test_desktop_ui_selects_the_backend_commit(monkeypatch: pytest.MonkeyPatch) -> None:
-    from openswe.utils import build_info
-
-    monkeypatch.setattr(build_info, "backend_build_info", lambda: {"commit": "a" * 40})
-    response = TestClient(app_module.create_app()).get("/desktop-ui.json", follow_redirects=False)
-    assert response.status_code == 307
-    assert response.headers["location"] == (
-        f"https://github.com/langchain-ai/open-swe/releases/download/desktop-ui-{'a' * 40}/descriptor.json"
-    )
-    assert response.headers["cache-control"] == "no-store"
-    monkeypatch.setattr(build_info, "backend_build_info", lambda: {"commit": "invalid"})
-    assert TestClient(app_module.create_app()).get("/desktop-ui.json").status_code == 503
-
-
-@pytest.mark.parametrize("origin", ["robin://app", "open-swe://app"])
 def test_desktop_api_preflight_without_extra_cors_origins(
     monkeypatch: pytest.MonkeyPatch,
-    origin: str,
 ) -> None:
     monkeypatch.delenv("DASHBOARD_ALLOWED_ORIGINS", raising=False)
     client = TestClient(app_module.create_app())
@@ -56,14 +40,14 @@ def test_desktop_api_preflight_without_extra_cors_origins(
     response = client.options(
         "/dashboard/api/me",
         headers={
-            "Origin": origin,
+            "Origin": "open-swe://app",
             "Access-Control-Request-Method": "GET",
             "Access-Control-Request-Headers": "content-type",
         },
     )
 
     assert response.status_code == 200
-    assert response.headers["access-control-allow-origin"] == origin
+    assert response.headers["access-control-allow-origin"] == "open-swe://app"
     assert response.headers["access-control-allow-credentials"] == "true"
     assert (
         client.options(
@@ -81,40 +65,6 @@ def test_api_routes_keep_precedence_over_the_shell(build_dir: Path) -> None:
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/json")
-
-
-def test_shell_redirects_page_loads_to_dashboard_link_base_url(
-    build_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    mount = "https://beta.smith.example/o/ws-1/robin"
-    monkeypatch.setenv("DASHBOARD_LINK_BASE_URL", f"{mount}/")
-    client = TestClient(app_module.create_app(), base_url="https://robin-staging.example")
-
-    for path, expected in (
-        ("/", mount),
-        ("/my-settings/connections?tab=accounts", f"{mount}/my-settings/connections?tab=accounts"),
-        ("/login?redirect=%2Fagents%2Fabc%3Ftab%3Dplan", f"{mount}/agents/abc?tab=plan"),
-        ("/login", f"{mount}/agents"),
-        ("/login?redirect=https%3A%2F%2Fevil.example%2F", f"{mount}/agents"),
-        ("/login?redirect=%2F%2Fevil.example", f"{mount}/agents"),
-        ("/login?redirect=%2Fdashboard%2Fapi%2Fme", f"{mount}/agents"),
-    ):
-        response = client.get(path, headers=HTML, follow_redirects=False)
-        assert response.status_code == 302, path
-        assert response.headers["location"] == expected
-        assert response.headers["cache-control"] == "no-store"
-
-    assert client.get("/favicon.png").content == b"\x89PNG"
-    assert client.get("/health", headers=HTML).status_code == 200
-    assert (
-        client.get("/my-settings/connections", headers={"Accept": "application/json"}).status_code
-        == 404
-    )
-
-    monkeypatch.setenv("DASHBOARD_LINK_BASE_URL", "https://robin-staging.example")
-    same_origin = client.get("/my-settings/connections", headers=HTML, follow_redirects=False)
-    assert same_origin.status_code == 200
-    assert same_origin.text == SHELL
 
 
 def test_routes_added_after_the_ui_win_once_it_is_moved_last(build_dir: Path) -> None:
@@ -160,53 +110,6 @@ def test_serving_under_a_mount_prefix(build_dir: Path) -> None:
     assert client.get("/open-swe/assets/app-abc123.js").status_code == 200
     assert client.get("/open-swe/threads", headers=HTML).status_code == 404
     assert client.get("/", headers=HTML).status_code == 404
-
-
-@pytest.mark.parametrize("dashboard_url", ["https://dashboard.example/open-swe", ""])
-def test_mcp_consent_keeps_branding_on_root_auth_routes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dashboard_url: str
-) -> None:
-    from fastmcp.server.auth.providers.github import GitHubProvider
-    from key_value.aio.stores.memory import MemoryStore
-
-    from openswe.mcp import server
-
-    monkeypatch.setenv("DASHBOARD_BASE_URL", dashboard_url)
-    monkeypatch.setenv("DASHBOARD_API_BASE_URL", "http://localhost")
-    monkeypatch.setenv("DASHBOARD_STATIC_DIR", str(tmp_path))
-    monkeypatch.delenv("DASHBOARD_DEV_SERVER_URL", raising=False)
-    auth = GitHubProvider(
-        client_id="test-client",
-        client_secret="test-secret",
-        base_url="http://localhost/dashboard/api/auth",
-        client_storage=MemoryStore(),
-    )
-    monkeypatch.setattr(server, "_auth", lambda _api_base_url: auth)
-    monkeypatch.setattr(app_module, "AGENT_MCP", server.build_mount())
-    client = TestClient(app_module.create_app(), base_url="http://localhost")
-    registration = client.post(
-        "/dashboard/api/auth/register",
-        json={"client_name": "Claude Code", "redirect_uris": ["http://localhost:65199/callback"]},
-    )
-    assert registration.status_code == 201
-    response = client.get(
-        "/dashboard/api/auth/authorize",
-        params={
-            "client_id": registration.json()["client_id"],
-            "redirect_uri": "http://localhost:65199/callback",
-            "response_type": "code",
-            "code_challenge": "a" * 43,
-            "code_challenge_method": "S256",
-        },
-    )
-    assert response.status_code == 200
-    assert "Robin" in response.text
-    if dashboard_url:
-        assert f'src="{dashboard_url}/logo-mark.png"' in response.text
-        assert f'href="{dashboard_url}"' in response.text
-    else:
-        assert "/logo-mark.png" not in response.text
-        assert 'class="server-name-link"' not in response.text
 
 
 # --- Vite dev server proxy -------------------------------------------------------------

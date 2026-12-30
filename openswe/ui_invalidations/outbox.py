@@ -30,20 +30,12 @@ _INSERT = text("INSERT INTO ui_invalidation (topic) SELECT unnest(:topics)").bin
     bindparam("topics", type_=ARRAY(Text))
 )
 _NOTIFY = text("SELECT pg_notify(:channel, :payload)")
-LAST_INVALIDATED = text(
-    "SELECT max(created_at) AS changed_at, clock_timestamp() AS now "
-    "FROM ui_invalidation WHERE topic = ANY(:topics)"
-).bindparams(bindparam("topics", type_=ARRAY(Text)))
-"""When any of ``topics`` was last invalidated, and the database's clock as it answered."""
 _INVALIDATED_SINCE = text(
     """
-    SELECT wanted.topic
+    SELECT DISTINCT wanted.topic
     FROM unnest(:topics, :ages) AS wanted (topic, age)
-    WHERE EXISTS (
-        SELECT 1 FROM ui_invalidation
-        WHERE ui_invalidation.topic = wanted.topic
-          AND ui_invalidation.created_at >= statement_timestamp() - make_interval(secs => wanted.age)
-    )
+    JOIN ui_invalidation ON ui_invalidation.topic = wanted.topic
+    WHERE ui_invalidation.created_at >= clock_timestamp() - make_interval(secs => wanted.age)
     """
 ).bindparams(bindparam("topics", type_=ARRAY(Text)), bindparam("ages", type_=ARRAY(Float)))
 _PRUNE = text(
@@ -68,11 +60,13 @@ async def invalidate(conn: AsyncConnection | AsyncSession, *topics: str) -> None
 
 
 async def invalidate_standalone(*topics: str) -> None:
-    """Invalidate ``topics`` after a write Postgres had no part in, such as one to the Agent Server.
+    """Invalidate ``topics`` after a write Postgres had no part in, such as the Store.
 
     Never raises: the write it follows has already happened, and a reader that
     misses this only waits for its next refetch.
     """
+    if not postgres.configured():
+        return
     try:
         async with postgres.transaction() as conn:
             await invalidate(conn, *topics)

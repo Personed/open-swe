@@ -4,36 +4,30 @@ import json
 
 from openswe.expedited_review.eligibility import ChangedFile, ExpeditedDiff
 from openswe.human_review.requests import ChannelChoice, HumanReviewRequest
-from openswe.slack.app_modals import modal_button
 from openswe.slack.blocks import (
-    MESSAGE_MAX_BLOCKS,
     SECTION_TEXT_MAX_CHARS,
     Block,
     ButtonElement,
-    ModalView,
     actions,
     button,
-    code_blocks,
+    code_block,
     context,
-    conversation_input,
     divider,
     escape,
     image,
-    modal,
+    option,
     section,
-    split_lines,
+    static_select,
 )
-from openswe.slack.markdown import MarkdownSummary
 
 BUTTON_TYPE = "expedited_review"
 SEND_BLOCK_ID = "expedited_review_send"
 CHANNEL_SELECT_ACTION = "expedited_review_channel"
 OTHER_CHANNEL = "other"
-CHANNEL_MODAL = "expedited_review_channel"
-PICKER_BLOCK = "channel"
-PICKER_ACTION = "channel"
 
 _MAX_FILE_SECTIONS = 20
+# Slack refuses a section over 3000 characters, and refusing means no card at all.
+_MAX_PATCH_LINES = 60
 _OVERFLOW_NOTE_RESERVE = 64
 
 
@@ -41,33 +35,19 @@ def _button_value(action: str, approval: HumanReviewRequest) -> str:
     return json.dumps({"type": BUTTON_TYPE, "action": action, "fingerprint": str(approval.id)})
 
 
-def _vote_summary(approval: HumanReviewRequest) -> str:
-    names = (escape(vote.user.display_name or vote.github_login) for vote in approval.approvals)
-    return f"Approved by {', '.join(names)}."
+def _vote_summary(approval: HumanReviewRequest, author: str) -> str:
+    """``author`` and the approvers are Slack mentions, so none of this is escaped."""
+    if not approval.approvals:
+        return f"Needs one approval from someone other than {author}."
+    return f"Approved by {', '.join(vote.slack_mention for vote in approval.approvals)}."
 
 
-def _header(
-    approval: HumanReviewRequest,
-    title: str,
-    author: str,
-    heading: str = "Expedited review requested",
-) -> list[Block]:
-    blocks = [section(f"*{heading}*\n{approval.slack_pr_link()} {escape(title)}")]
-    if approval.approval_condition:
-        blocks.extend(
-            section(f"*You're approving:* {escape(chunk)}")
-            for chunk in split_lines(
-                approval.approval_condition, (SECTION_TEXT_MAX_CHARS - 20) // 5
-            )
-        )
-        blocks.extend(
-            context(f"Covered by auto-approve: {escape(chunk)}")
-            for chunk in split_lines(approval.auto_approved, (SECTION_TEXT_MAX_CHARS - 24) // 5)
-        )
-    if approval.tldr and not approval.approval_condition:
-        summary = MarkdownSummary(approval.tldr).plain_text()
-        if summary:
-            blocks.append(section(f">{escape(summary)}"))
+def _header(approval: HumanReviewRequest, title: str, author: str) -> list[Block]:
+    pr = approval.pull_request
+    label = f"{pr.owner}/{pr.repo}#{pr.number}"
+    blocks = [section(f"*Expedited review requested*\n<{pr.url}|{label}> {escape(title)}")]
+    if approval.tldr:
+        blocks.append(section("\n".join(f">{line}" for line in escape(approval.tldr).splitlines())))
     return [*blocks, context(f"Author {author}")]
 
 
@@ -77,24 +57,38 @@ def _diff_sections(
     diff = ExpeditedDiff(files, approval.excluded_hunks)
     shown = diff.shown
     trailer = [
+        *_overflow_note(shown),
         *_diffstat("Tests", "test files", diff.tests),
         *_diffstat("Generated", "generated files", diff.generated),
-        *_diffstat("Lockfiles", "lockfiles", diff.lockfiles),
-        *_condition_summary(diff),
         *_excluded_summary(diff),
-        context(f"<{approval.pull_request.url}/files|Review the full diff and omitted files>"),
     ]
     if diff_image_id:
-        return [image(diff_image_id, f"Diff of {len(shown)} files"), *trailer]
+        names = ", ".join(escape(file.filename) for file in shown[:_MAX_FILE_SECTIONS])
+        return [image(diff_image_id, f"Diff of {names}"), *trailer]
     sections: list[Block] = []
-    for file in shown:
+    for file in shown[:_MAX_FILE_SECTIONS]:
         sections.append(section(f"`{escape(file.filename)}`  +{file.additions} −{file.deletions}"))
-        sections.extend(code_blocks(file.patch or "", language="diff"))
+        sections.append(section(code_block(_clip(file.patch or ""))))
     return [*sections, *trailer]
 
 
+def _clip(patch: str) -> str:
+    lines = patch.splitlines()
+    if len(lines) <= _MAX_PATCH_LINES:
+        return patch
+    return "\n".join(
+        [*lines[:_MAX_PATCH_LINES], f"… {len(lines) - _MAX_PATCH_LINES} more lines on GitHub"]
+    )
+
+
+def _overflow_note(files: list[ChangedFile]) -> list[Block]:
+    if len(files) <= _MAX_FILE_SECTIONS:
+        return []
+    return [context(f"{len(files) - _MAX_FILE_SECTIONS} more files on GitHub.")]
+
+
 def _diffstat(title: str, noun: str, files: list[ChangedFile]) -> list[Block]:
-    """List files whose diffs were omitted from the card, with their line counts."""
+    """Test and generated files are never drawn; the card lists them with line counts instead."""
     if not files:
         return []
     heading = f"*{title} (not shown)*\n"
@@ -108,50 +102,20 @@ def _diffstat(title: str, noun: str, files: list[ChangedFile]) -> list[Block]:
         lines.append(line)
     if len(lines) < len(files):
         lines.append(f"{len(files) - len(lines)} more {noun} on GitHub.")
-    return [{**section(heading + "\n".join(lines)), "expand": False}]
-
-
-def _condition_summary(diff: ExpeditedDiff) -> list[Block]:
-    """The diffstat of what the condition covers, which the card never draws."""
-    if not diff.by_condition:
-        return []
-    stats: dict[str, list[int]] = {}
-    for entry in diff.by_condition:
-        counts = stats.setdefault(entry["path"], [0, 0])
-        counts[0] += entry["additions"]
-        counts[1] += entry["deletions"]
-    added = sum(counts[0] for counts in stats.values())
-    deleted = sum(counts[1] for counts in stats.values())
-    heading = (
-        f"*Fully described by the change above (not shown):* {len(stats)} "
-        f"{'file' if len(stats) == 1 else 'files'} +{added} −{deleted}\n"
-    )
-    budget = SECTION_TEXT_MAX_CHARS - len(heading) - _OVERFLOW_NOTE_RESERVE
-    lines: list[str] = []
-    for path, (plus, minus) in list(stats.items())[:_MAX_FILE_SECTIONS]:
-        line = f"`{escape(path)}`  +{plus} −{minus}"
-        budget -= len(line) + 1
-        if budget < 0:
-            break
-        lines.append(line)
-    if len(lines) < len(stats):
-        lines.append(f"{len(stats) - len(lines)} more files on GitHub.")
-    return [{**section(heading + "\n".join(lines)), "expand": False}]
+    return [context(heading + "\n".join(lines))]
 
 
 def _excluded_summary(diff: ExpeditedDiff) -> list[Block]:
-    """One line per auto-approve rule the agent cited, naming the files it covers."""
-    if not diff.by_guideline:
+    """One line per APPROVALS.md guideline the agent cited, naming the files it covers."""
+    if not diff.excluded:
         return []
     stats: dict[str, dict[str, list[int]]] = {}
-    for entry in diff.by_guideline:
+    for entry in diff.excluded:
         counts = stats.setdefault(entry["guideline"], {}).setdefault(entry["path"], [0, 0, 0])
         counts[0] += 1
         counts[1] += entry["additions"]
         counts[2] += entry["deletions"]
-    heading = (
-        "*Robin judged these auto-approvable under `.open-swe/auto-approve-rules/` (not shown)*\n"
-    )
+    heading = "*Open SWE judged these auto-approvable under `.open-swe/APPROVALS.md` (not shown)*\n"
     budget = SECTION_TEXT_MAX_CHARS - len(heading) - _OVERFLOW_NOTE_RESERVE
     lines: list[str] = []
     for guideline, paths in stats.items():
@@ -169,7 +133,7 @@ def _excluded_summary(diff: ExpeditedDiff) -> list[Block]:
         lines.append(line)
     if len(lines) < len(stats):
         lines.append(f"{len(stats) - len(lines)} more guidelines; see the audit log.")
-    return [{**section(heading + "\n".join(lines)), "expand": False}]
+    return [context(heading + "\n".join(lines))]
 
 
 def _vote_buttons(approval: HumanReviewRequest) -> list[ButtonElement]:
@@ -182,49 +146,40 @@ def _vote_buttons(approval: HumanReviewRequest) -> list[ButtonElement]:
     return [approve, _dismiss_button(approval)]
 
 
-def channel_picker(private_metadata: str | None = None) -> ModalView:
-    """The modal that picks another channel to send the card to."""
-    return modal(
-        callback_id=CHANNEL_MODAL,
-        title="Send expedited review",
-        blocks=[
-            conversation_input(
-                block_id=PICKER_BLOCK, label="Channel", action_id=PICKER_ACTION, include=["public"]
-            )
-        ],
-        submit="Send",
-        close="Cancel",
-        private_metadata=private_metadata,
-    )
-
-
 def _send_controls(approval: HumanReviewRequest, choices: list[ChannelChoice]) -> list[Block]:
-    """Send the card to its first channel or another one; offered once, while it awaits a vote.
-
-    Plain buttons: Trigger Server forwards no select's change.
-    """
+    """Send the card to its own channel or another one; offered once, while it awaits a vote."""
     if not choices or approval.sent_elsewhere:
         return []
-    broadcast = button(
-        f"Broadcast in #{choices[0]['name']}",
-        action_id="open_swe_option_select_broadcast",
-        value=_button_value("broadcast", approval),
+    configured_only = len(choices) == 1 and choices[0]["id"] != approval.slack_channel_id
+    other = button(
+        "Other channel…",
+        action_id="open_swe_option_select_other",
+        value=_button_value("other", approval),
     )
-    if len(choices) == 1 and choices[0]["id"] != approval.slack_channel_id:
-        # The configured channel is the only place it may go.
-        return [actions(broadcast, block_id=SEND_BLOCK_ID)]
-    other = modal_button(
-        "Other channel…", name=CHANNEL_MODAL, id=str(approval.id), view=channel_picker()
+    if len(choices) == 1:
+        broadcast = button(
+            f"Broadcast in #{choices[0]['name']}",
+            action_id="open_swe_option_select_broadcast",
+            value=_button_value("broadcast", approval),
+        )
+        return [actions(broadcast, *([] if configured_only else [other]), block_id=SEND_BLOCK_ID)]
+    options = [option(f"#{choice['name']}", choice["id"]) for choice in choices]
+    picker = static_select(
+        action_id=CHANNEL_SELECT_ACTION,
+        options=[*options, option("Other…", f"{OTHER_CHANNEL}:{approval.id}")],
+        initial=options[0],
     )
-    return [actions(broadcast, other, block_id=SEND_BLOCK_ID)]
-
-
-_SEND_LABEL = "Mark ready & send"
+    send = button(
+        "Send",
+        action_id="open_swe_option_select_send",
+        value=_button_value("send", approval),
+    )
+    return [actions(picker, send, block_id=SEND_BLOCK_ID)]
 
 
 def _ready_button(approval: HumanReviewRequest) -> ButtonElement:
     return button(
-        _SEND_LABEL,
+        "Mark ready for review",
         action_id="open_swe_option_select_ready",
         value=_button_value("ready", approval),
         style="primary",
@@ -238,30 +193,19 @@ def readiness_prompt(
     author: str,
     files: list[ChangedFile],
     diff_image_id: str | None = None,
-    max_blocks: int = MESSAGE_MAX_BLOCKS,
 ) -> tuple[str, list[Block]]:
     """The full author-only draft card."""
     pr = approval.pull_request
-    text = f"Review {pr.url} carefully yourself before clicking {_SEND_LABEL}."
-    instruction = (
-        f"carefully yourself, then click *{_SEND_LABEL}* to post it for review. "
-        "Marking it ready on GitHub alone won't post it."
-    )
-    blocks: list[Block] = [
-        *_header(approval, title, author, heading="Ready to send for review?"),
+    text = f"Review {pr.url} carefully yourself before clicking Mark ready for review."
+    return text, [
+        *_header(approval, title, author),
         divider(),
         *_voting_diff(approval, files, diff_image_id),
-        section(f"Review <{pr.url}|the pull request> {instruction}"),
+        section(
+            f"*Draft.* Review <{pr.url}|the pull request> carefully yourself before clicking *Mark ready for review* to request an approval in the thread."
+        ),
         actions(_ready_button(approval), _dismiss_button(approval)),
     ]
-    if len(blocks) > max_blocks:
-        return text, [
-            section(
-                f"*Too large to display inline.* Review <{pr.url}|the complete pull request> {instruction}"
-            ),
-            actions(_ready_button(approval), _dismiss_button(approval)),
-        ]
-    return text, blocks
 
 
 def _dismiss_button(approval: HumanReviewRequest) -> ButtonElement:
@@ -273,9 +217,7 @@ def _dismiss_button(approval: HumanReviewRequest) -> ButtonElement:
 
 
 def _voting_diff(
-    approval: HumanReviewRequest,
-    files: list[ChangedFile],
-    diff_image_id: str | None,
+    approval: HumanReviewRequest, files: list[ChangedFile], diff_image_id: str | None
 ) -> list[Block]:
     """The diff voters read; an approved card no longer needs it."""
     if approval.approved:
@@ -286,10 +228,11 @@ def _voting_diff(
 def _status(approval: HumanReviewRequest, author: str, choices: list[ChannelChoice]) -> list[Block]:
     if approval.awaiting_ready:
         return [
-            section(f"Waiting for {author} to confirm the review request in their Slack DM."),
+            section(f"*Draft.* Waiting for {author} to mark it ready for review."),
             actions(_dismiss_button(approval)),
         ]
     return [
+        section(_vote_summary(approval, author)),
         actions(*_vote_buttons(approval)),
         *_send_controls(approval, choices),
     ]
@@ -304,8 +247,6 @@ def open_card(
     diff_image_id: str | None = None,
     choices: list[ChannelChoice] | None = None,
     thread_url: str | None = None,
-    author_login: str = "",
-    max_blocks: int = MESSAGE_MAX_BLOCKS,
 ) -> tuple[str, list[Block]]:
     """Text fallback and blocks for an open card; an approved one collapses to one line.
 
@@ -315,31 +256,21 @@ def open_card(
     """
     pr = approval.pull_request
     if approval.approved and not approval.awaiting_ready:
-        heading = f"Expedited review: {_vote_summary(approval)}"
-        author_label = f" — Author {escape(author_login)}" if author_login else ""
-        return f"{heading} — {pr.url}{author_label}", [
-            section(
-                f":white_check_mark: *{heading}*\n{approval.slack_pr_link()} {escape(title)}{author_label}"
-            )
+        label = f"{pr.owner}/{pr.repo}#{pr.number}"
+        heading = f"Expedited review: {_vote_summary(approval, author)}"
+        return f"{heading} — {pr.url}", [
+            section(f":white_check_mark: *{heading}*\n<{pr.url}|{label}> {escape(title)}")
         ]
     header = _header(approval, title, author)
     if thread_url:
         header.append(context(f"Sent from <{thread_url}|this thread>."))
-    head = [*header, divider()]
-    status = _status(approval, author, [] if thread_url is not None else choices or [])
     blocks: list[Block] = [
-        *head,
+        *header,
+        divider(),
         *_voting_diff(approval, files, diff_image_id),
-        *status,
+        *_status(approval, author, [] if thread_url is not None else choices or []),
     ]
     text = f"Expedited review requested for {pr.url}"
-    if len(blocks) > max_blocks:
-        return text, [
-            section(
-                f"*Too large to approve inline.* Review <{pr.url}|the complete pull request> on GitHub instead."
-            ),
-            actions(_dismiss_button(approval)),
-        ]
     return text, blocks
 
 
@@ -351,8 +282,6 @@ def closed_card(
     files: list[ChangedFile],
     outcome: str,
     diff_image_id: str | None = None,
-    author_login: str = "",
-    max_blocks: int = MESSAGE_MAX_BLOCKS,
 ) -> tuple[str, list[Block]]:
     """Text fallback and blocks for a card whose vote is over; ``outcome`` is our own mrkdwn.
 
@@ -360,25 +289,17 @@ def closed_card(
     """
     pr = approval.pull_request
     if approval.state in {"merged", "cancelled"}:
-        icon = ":merged: " if approval.state == "merged" else ""
-        author_label = f" — Author {escape(author_login)}" if author_login else ""
-        return f"{icon}Expedited review: {outcome} — {pr.url}{author_label}", [
-            section(
-                f"{icon}*Expedited review: {outcome}*\n{approval.slack_pr_link()} {escape(title)}{author_label}"
-            )
+        label = f"{pr.owner}/{pr.repo}#{pr.number}"
+        return f"Expedited review: {outcome} — {pr.url}", [
+            section(f"*Expedited review: {outcome}*\n<{pr.url}|{label}> {escape(title)}")
         ]
-    head = [*_header(approval, title, author), divider()]
-    tail = [
-        section(f"*{outcome}*"),
-        *([context(_vote_summary(approval))] if approval.approvals else []),
-    ]
     blocks: list[Block] = [
-        *head,
+        *_header(approval, title, author),
+        divider(),
         *_voting_diff(approval, files, diff_image_id),
-        *tail,
+        section(f"*{outcome}*"),
+        context(_vote_summary(approval, author)),
     ]
-    if len(blocks) > max_blocks:
-        blocks = [section(f"*{outcome}*\n<{pr.url}|{pr.label}>")]
     return f"{outcome} — {pr.url}", blocks
 
 
@@ -387,10 +308,12 @@ def author_status(
 ) -> tuple[str, list[Block]]:
     """The persistent author DM record, without a diff or actions."""
     pr = approval.pull_request
-    icon = ":merged: " if approval.state == "merged" else ""
-    text = f"{icon}Expedited review: {outcome} — {pr.url}"
+    text = f"Expedited review: {outcome} — {pr.url}"
     blocks: list[Block] = [
-        section(f"{icon}*Expedited review: {outcome}*\n<{pr.url}|{pr.label}> {escape(pr.title)}")
+        section(
+            f"*Expedited review: {outcome}*\n"
+            f"<{pr.url}|{pr.owner}/{pr.repo}#{pr.number}> {escape(pr.title)}"
+        )
     ]
     if origin_url:
         blocks.append(context(f"Requested from <{origin_url}|this thread>."))

@@ -2,22 +2,18 @@
 
 import hashlib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from html import escape
-from itertools import takewhile
-from typing import Any, Final, Literal, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 from xml.etree import ElementTree
 
-from langchain_core.messages import BaseMessage, HumanMessage, add_notification_metadata
-from runtime_api.loop import VISIBLE_FROM
-from runtime_api.provenance import Provenance
+from langchain_core.messages import BaseMessage
 
 INJECTED_DYNAMIC_CONTEXT_HASHES_KEY = "injected_dynamic_context_hashes"
 # Written by the deepagents summarization middleware; the prompt it builds is the
 # summary message followed by messages[cutoff_index:].
 SUMMARIZATION_EVENT_KEY = "_summarization_event"
 
-Surface = Literal["slack", "linear", "github", "web", "automation", "eval", "deployment"]
+Surface = Literal["slack", "linear", "github", "web", "desktop", "automation", "eval", "deployment"]
 EntityKind = Literal["person", "channel", "system"]
 MessageKind = Literal["human", "system"]
 
@@ -41,7 +37,6 @@ class PersonIdentity(TypedDict):
     open_swe_account: NotRequired[Literal["linked", "unlinked"]]
     workspace_admin: NotRequired[Literal["yes", "no"]]
     new_prs: NotRequired[Literal["as drafts", "ready for review"]]
-    progress_updates: NotRequired[Literal["balanced", "detailed"]]
     standing_instructions: NotRequired[str]
 
 
@@ -76,26 +71,18 @@ class SystemIdentity(TypedDict):
 Identity = PersonIdentity | ChannelIdentity | SystemIdentity
 
 
-type FieldValue = str | int | float | bool
-type FieldValues = Mapping[str, FieldValue | None]
-# A scalar is an attribute of the envelope; a mapping is a ``Fields`` element inside it,
-# and a list of mappings is one such element apiece, all with the same tag.
-type EnvelopeData = Mapping[str, FieldValue | FieldValues | list[FieldValues]]
-
-
 class InputMessageContext(TypedDict):
     sender_id: str
     surface: Surface
     kind: MessageKind
     channel_id: NotRequired[str]
-    data: NotRequired[EnvelopeData]
+    data: NotRequired[dict[str, object]]
 
 
 class RunMessage(TypedDict):
     role: Literal["user", "system"]
     content: str | list[dict[str, Any]]
     id: NotRequired[str]
-    additional_kwargs: NotRequired[dict[str, object]]
 
 
 class RunInput(TypedDict):
@@ -115,7 +102,6 @@ _ENTITY_FIELDS: dict[EntityKind, tuple[str, ...]] = {
         "open_swe_account",
         "workspace_admin",
         "new_prs",
-        "progress_updates",
         "standing_instructions",
     ),
     "channel": (
@@ -175,15 +161,11 @@ def _content_texts(content: object) -> list[str]:
     ]
 
 
-def _input_message_elements(
-    content: object, *, preserve_carriage_returns: bool = False
-) -> list[ElementTree.Element]:
+def _input_message_elements(content: object) -> list[ElementTree.Element]:
     elements: list[ElementTree.Element] = []
     for text in _content_texts(content):
         if "<input-message" not in text:
             continue
-        if preserve_carriage_returns:
-            text = text.replace("\r", "&#13;")
         try:
             root = ElementTree.fromstring(text)
         except ElementTree.ParseError:
@@ -192,51 +174,25 @@ def _input_message_elements(
     return elements
 
 
+def message_sender_id(content: object, *, kind: MessageKind | None = None) -> str | None:
+    for message in _input_message_elements(content):
+        sender = message.get("sender")
+        if sender and (kind is None or message.get("kind") == kind):
+            return sender
+    return None
+
+
 def _envelope_body(message: ElementTree.Element) -> str:
     """The authored text of an envelope, accepting the stored ``<content>`` shape."""
     return (message.text or "").strip() or (message.findtext("content") or "").strip()
 
 
-def input_message_text(content: object, *, human_only: bool = False) -> str | None:
+def input_message_text(content: object) -> str | None:
     """The authored text carried by a serialized input message, when present."""
     texts = [
-        body
-        for message in _input_message_elements(content)
-        if (not human_only or message.get("kind") == "human") and (body := _envelope_body(message))
+        body for message in _input_message_elements(content) if (body := _envelope_body(message))
     ]
     return "\n\n".join(texts) or None
-
-
-def input_message_kinds(content: object) -> set[str]:
-    """What a serialized input message's envelopes say they are: ``human``, ``system`` or
-    ``context``. A person's message is ``human`` even when it carries no text."""
-    return {kind for message in _input_message_elements(content) if (kind := message.get("kind"))}
-
-
-def _reply_comment(reply: ElementTree.Element) -> str:
-    if len(reply):
-        return (reply.findtext("comment") or "").strip()
-    lines = iter((reply.text or "").split("\n"))
-    for line in lines:
-        if line.startswith("comment: "):
-            return line.removeprefix("comment: ").strip()
-        if line == "comment:":
-            return "\n".join(
-                part[2:] for part in takewhile(lambda part: part.startswith("  "), lines)
-            ).strip()
-    return ""
-
-
-def input_message_reply_comments(content: object) -> list[str]:
-    """Read authored passage replies once across a message's repeated envelopes."""
-    for message in _input_message_elements(content, preserve_carriage_returns=True):
-        if message.get("kind") != "human":
-            continue
-        if comments := [
-            comment for reply in message.findall("reply") if (comment := _reply_comment(reply))
-        ]:
-            return comments
-    return []
 
 
 def input_message_timestamps(content: object) -> set[str]:
@@ -246,11 +202,6 @@ def input_message_timestamps(content: object) -> set[str]:
         for message in _input_message_elements(content)
         if (timestamp := message.get("timestamp"))
     }
-
-
-# Starts the id of every message that carries an event sent to the thread, such as
-# monitor output or a task report.
-EVENT_MESSAGE_PREFIX: Final = "event-match:"
 
 
 def delivered_event_match_ids(messages: Sequence[object]) -> set[str]:
@@ -263,7 +214,7 @@ def delivered_event_match_ids(messages: Sequence[object]) -> set[str]:
     }
 
 
-def _dynamic_context(content: object) -> tuple[tuple[str, str], str] | None:
+def dynamic_context_hash(content: object) -> str | None:
     values = content if isinstance(content, list) else [content]
     for value in values:
         text = value.get("text") if isinstance(value, dict) else value
@@ -279,14 +230,8 @@ def _dynamic_context(content: object) -> tuple[tuple[str, str], str] | None:
         canonical = ElementTree.tostring(root, encoding="unicode")
         context_hash = hashlib.sha256(canonical.encode()).hexdigest()
         if claimed_hash is None or claimed_hash == context_hash:
-            key = (root.get("kind", ""), root.get("id") or context_hash)
-            return key, context_hash
+            return context_hash
     return None
-
-
-def dynamic_context_hash(content: object) -> str | None:
-    context = _dynamic_context(content)
-    return context[1] if context else None
 
 
 def _message_content(message: object) -> object:
@@ -301,13 +246,12 @@ def _message_content(message: object) -> object:
 def dynamic_context_hashes_from_messages(messages: object) -> set[str]:
     if not isinstance(messages, (list, tuple)):
         return set()
-    latest: dict[tuple[str, str], str] = {}
+    hashes: set[str] = set()
     for message in messages:
-        context = _dynamic_context(_message_content(message))
-        if context is not None:
-            key, context_hash = context
-            latest[key] = context_hash
-    return set(latest.values())
+        context_hash = dynamic_context_hash(_message_content(message))
+        if context_hash is not None:
+            hashes.add(context_hash)
+    return hashes
 
 
 def visible_dynamic_context_hashes(state: Mapping[str, Any]) -> set[str]:
@@ -322,78 +266,34 @@ def visible_dynamic_context_hashes(state: Mapping[str, Any]) -> set[str]:
     if not isinstance(messages, (list, tuple)):
         return set()
     event = state.get(SUMMARIZATION_EVENT_KEY)
-    cutoff = event.get("cutoff_index") if isinstance(event, Mapping) else state.get(VISIBLE_FROM)
+    cutoff = event.get("cutoff_index") if isinstance(event, Mapping) else None
     if isinstance(cutoff, int) and cutoff >= 0:
         messages = messages[cutoff:]
     return dynamic_context_hashes_from_messages(messages)
 
 
-@dataclass(frozen=True)
-class Fields:
-    """Structured data as the model reads it: one ``name: value`` line per field.
-
-    Empty fields are left out. A value spanning lines puts nothing after the colon and indents
-    each of its lines by two spaces. Entity introductions and the data an input message carries
-    are an ``element`` of these lines; ``text`` is the same lines inside a message body, which
-    the envelope escapes.
-    """
-
-    values: FieldValues
-
-    def text(self) -> str:
-        return self._lines(escape=False)
-
-    def element(self, tag: str, attributes: Mapping[str, str] | None = None) -> str:
-        opening = " ".join(
-            [
-                _validate_name(tag),
-                *(f'{_validate_name(k)}="{_xml_attr(v)}"' for k, v in (attributes or {}).items()),
-            ]
-        )
-        body = self._lines(escape=True)
-        return f"<{opening}>\n{body}\n</{tag}>" if body else f"<{opening}></{tag}>"
-
-    def _lines(self, *, escape: bool) -> str:
-        lines: list[str] = []
-        for name, value in self.values.items():
-            if value is None or value == "":
-                continue
-            text = _xml_text(value) if escape else str(value)
-            if "\n" in text:
-                indented = "\n".join(f"  {line}" for line in text.split("\n"))
-                lines.append(f"{name}:\n{indented}")
-            else:
-                lines.append(f"{name}: {text}")
-        return "\n".join(lines)
-
-
-def _validate_name(name: str) -> str:
-    if not name.replace("_", "").replace("-", "").isalnum():
-        raise ValueError(f"invalid structured data field: {name}")
-    return name
+def _entity_field_line(field: str, value: object) -> str:
+    text = _xml_text(value)
+    if "\n" not in text:
+        return f"{field}: {text}"
+    indented = "\n".join(f"  {line}" for line in text.split("\n"))
+    return f"{field}:\n{indented}"
 
 
 def _entity_message(identity: Identity, kind: EntityKind) -> RunMessage:
     entity_id = _validate_entity_id(identity["id"])
-    fields = Fields({field: identity.get(field) for field in _ENTITY_FIELDS[kind]})  # type: ignore[misc]
-    return {
-        "role": "user",
-        "content": fields.element("dynamic-context", {"kind": kind, "id": entity_id}),
-        "additional_kwargs": Provenance(kind="context", sender=entity_id).stamp(),
-    }
-
-
-def run_context(context_id: str, guidance: str) -> str:
-    """Guidance for the run that can change between turns, kept out of the system prompt.
-
-    The latest block with each ``context_id`` is the one in force, so it is added
-    again only when it changes or the model no longer sees it.
-    """
-    body = guidance.strip().replace("]]>", "]]]]><![CDATA[>")
-    return (
-        f'<dynamic-context kind="run" id="{_xml_attr(context_id)}">'
-        f"<![CDATA[\n{body}\n]]></dynamic-context>"
-    )
+    lines: list[str] = []
+    for field in _ENTITY_FIELDS[kind]:
+        value = identity.get(field)  # type: ignore[union-attr]
+        if value is None or value == "":
+            continue
+        lines.append(_entity_field_line(field, value))
+    body = "\n".join(lines)
+    canonical = f'<dynamic-context kind="{kind}" id="{_xml_attr(entity_id)}">'
+    if body:
+        canonical += f"\n{body}\n"
+    canonical += "</dynamic-context>"
+    return {"role": "user", "content": canonical}
 
 
 def person_introduction(person: PersonIdentity) -> RunMessage:
@@ -408,6 +308,18 @@ def system_introduction(system: SystemIdentity) -> RunMessage:
     return _entity_message(system, "system")
 
 
+def _data_element(name: str, value: object) -> str:
+    if not name.replace("_", "").replace("-", "").isalnum():
+        raise ValueError(f"invalid structured data field: {name}")
+    if isinstance(value, dict):
+        children = "\n".join(_data_element(str(key), item) for key, item in value.items())
+        return f"<{name}>\n{children}\n</{name}>"
+    if isinstance(value, (list, tuple)):
+        children = "\n".join(_data_element("item", item) for item in value)
+        return f"<{name}>\n{children}\n</{name}>"
+    return f"<{name}>{_xml_text(value)}</{name}>"
+
+
 def _serialize_message(text: str, context: InputMessageContext) -> str:
     sender_id = _validate_entity_id(context["sender_id"])
     attributes = [
@@ -420,14 +332,17 @@ def _serialize_message(text: str, context: InputMessageContext) -> str:
         attributes.insert(1, f'channel="{_xml_attr(_validate_entity_id(channel_id))}"')
     children: list[str] = []
     for name, value in context.get("data", {}).items():
-        if isinstance(value, Mapping):
-            children.append(Fields(value).element(name))
-        elif isinstance(value, list):
-            children.extend(Fields(item).element(name) for item in value)
+        if isinstance(value, (dict, list, tuple)):
+            children.append(_data_element(name, value))
+        elif not name.replace("_", "").replace("-", "").isalnum():
+            raise ValueError(f"invalid structured data field: {name}")
         else:
-            attributes.append(f'{_validate_name(name)}="{_xml_attr(value)}"')
+            attributes.append(f'{name}="{_xml_attr(value)}"')
     body = "\n".join([_xml_text(text), *children])
     return f"<input-message {' '.join(attributes)}>\n{body}\n</input-message>"
+
+
+_ENVELOPE_CLOSE = "</input-message>"
 
 
 def _structured_content(
@@ -441,48 +356,19 @@ def _structured_content(
             blocks.append({**block, "text": _serialize_message(block["text"], context)})
         else:
             blocks.append(block)
-    # The envelope names the sender and holds data elements, so a message without
-    # text still needs one.
-    if not any(block.get("type") == "text" for block in content):
-        blocks.append({"type": "text", "text": _serialize_message("", context)})
     return blocks
 
 
 def human_input(content: str | list[dict[str, Any]], context: InputMessageContext) -> RunMessage:
     if context["kind"] != "human":
         raise ValueError("human_input requires kind='human'")
-    return {
-        "role": "user",
-        "content": _structured_content(content, context),
-        "additional_kwargs": Provenance.received(
-            context["kind"],
-            context["sender_id"],
-            context["surface"],
-            channel=context.get("channel_id"),
-            data=context.get("data"),
-        ).stamp(),
-    }
+    return {"role": "user", "content": _structured_content(content, context)}
 
 
 def system_input(content: str | list[dict[str, Any]], context: InputMessageContext) -> RunMessage:
     if context["kind"] != "system":
         raise ValueError("system_input requires kind='system'")
-    structured = _structured_content(content, context)
-    message = add_notification_metadata(
-        HumanMessage(content=structured if isinstance(structured, str) else [*structured]),
-        source=context["sender_id"],
-    )
-    return {
-        "role": "user",
-        "content": structured,
-        "additional_kwargs": Provenance.received(
-            context["kind"],
-            context["sender_id"],
-            context["surface"],
-            channel=context.get("channel_id"),
-            data=context.get("data"),
-        ).stamp(message.additional_kwargs),
-    }
+    return {"role": "user", "content": _structured_content(content, context)}
 
 
 def build_input_messages(

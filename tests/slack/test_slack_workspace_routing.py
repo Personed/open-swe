@@ -1,35 +1,43 @@
-"""Slack-started threads keep repository and global model defaults."""
+"""Slack-started threads route through the shared workspace resolver.
+
+Resolution order is tag, repository, Slack channel, the triggering user's
+default, then the instance default -- see ``openswe.workspaces.routing``. These
+tests cover the tag spelling change and one end-to-end dispatch through
+channel routing; ``tests/workspaces/test_routing.py`` covers the resolver
+itself.
+"""
 
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 
-from openswe.dashboard.settings import SettingsUpdate, upsert_instance_settings
+from openswe.dashboard.workspace_settings import (
+    WorkspaceSettingsUpdate,
+    upsert_instance_settings,
+    upsert_workspace_overrides,
+)
 from openswe.run_config import Repo
 from openswe.slack import webhook as slack_webhooks
 from openswe.slack.request import SlackRequest
 from openswe.webhooks import common as webhook_common
-from tests.conftest import FakeUserRecords
+from openswe.workspaces.store import WORKSPACES, WorkspaceCreate
+from tests.conftest import FakeStore
 from tests.slack.test_slack_context import _setup_slack_mention_fakes
 
-_needs_settings_rows = pytest.mark.usefixtures("registry_db")
+# Workspaces are rows; workspace settings are still Store records, so the tests that
+# read one keep the store double as well.
+_needs_workspace_rows = pytest.mark.usefixtures("registry_db")
 
 
-async def test_the_personal_repository_default_is_global(user_records: FakeUserRecords) -> None:
-    user_records.seed("profile", "alice", {"default_repo": "acme/global"})
-    assert await webhook_common.get_profile_default_repo("alice") == {
-        "owner": "acme",
-        "name": "global",
-    }
-
-
-@_needs_settings_rows
-async def test_the_vision_fallback_reads_the_global_model(
-    text_only_model: str,
-    monkeypatch: pytest.MonkeyPatch,
+@_needs_workspace_rows
+async def test_the_vision_fallback_reads_the_resolved_workspaces_model(
+    monkeypatch: pytest.MonkeyPatch, fake_store: FakeStore
 ) -> None:
-    """An image falls back when the globally configured model cannot read it."""
+    """An image in a bound channel is checked against that workspace's model.
+
+    The instance default takes images and `oss` overrides it with one that does
+    not, so reading the wrong tier would skip the fallback entirely.
+    """
     captured: dict[str, Any] = {}
     _setup_slack_mention_fakes(monkeypatch, captured)
 
@@ -49,19 +57,24 @@ async def test_the_vision_fallback_reads_the_global_model(
         return None
 
     monkeypatch.setattr(webhook_common, "thread_exists", fake_thread_exists)
-    monkeypatch.setattr(
-        webhook_common.ThreadRecord,
-        "read",
-        AsyncMock(return_value=webhook_common.ThreadRecord(exists=False, metadata={})),
-    )
     monkeypatch.setattr(webhook_common, "fetch_slack_thread_messages", fake_thread_messages)
     monkeypatch.setattr(webhook_common, "fetch_image_block", no_image_block)
 
+    await WORKSPACES.create(
+        WorkspaceCreate(name="OSS", repos=["acme/oss"], slack_channel_ids=["C0SS"]), "alice"
+    )
     await upsert_instance_settings(
-        SettingsUpdate(
-            default_agent_model=text_only_model,
+        WorkspaceSettingsUpdate(
+            default_agent_model="anthropic:claude-opus-5-5",
             default_agent_reasoning_effort="high",
         )
+    )
+    await upsert_workspace_overrides(
+        "oss",
+        WorkspaceSettingsUpdate(
+            default_agent_model="fireworks:accounts/fireworks/models/kimi-k3",
+            default_agent_reasoning_effort="high",
+        ),
     )
 
     request = SlackRequest.model_validate(
@@ -78,17 +91,18 @@ async def test_the_vision_fallback_reads_the_global_model(
     await slack_webhooks._process_slack_mention_impl(request, None)
 
     configurable = captured["run_create"]["kwargs"]["config"]["configurable"]
-    assert "workspace" not in configurable
+    assert configurable["workspace"] == "oss"
     assert (configurable["agent_model_id"], configurable["agent_effort"]) == (
         webhook_common.default_vision_model_pair()
     )
 
 
-@_needs_settings_rows
-@pytest.mark.parametrize("text", ["<@UBOT> /workspace:internal hello", "<@UBOT> hello"])
-async def test_a_named_repository_is_not_changed_by_a_removed_selector(
+@_needs_workspace_rows
+@pytest.mark.parametrize("inherited_workspace", [None, "oss"])
+async def test_a_bound_channel_outranks_a_named_repository(
     monkeypatch: pytest.MonkeyPatch,
-    text: str,
+    fake_store: FakeStore,
+    inherited_workspace: str | None,
 ) -> None:
     captured: dict[str, Any] = {}
     _setup_slack_mention_fakes(monkeypatch, captured)
@@ -97,10 +111,10 @@ async def test_a_named_repository_is_not_changed_by_a_removed_selector(
         return False
 
     monkeypatch.setattr(webhook_common, "thread_exists", fake_thread_exists)
-    monkeypatch.setattr(
-        webhook_common.ThreadRecord,
-        "read",
-        AsyncMock(return_value=webhook_common.ThreadRecord(exists=False, metadata={})),
+
+    await WORKSPACES.create(WorkspaceCreate(name="Internal", repos=["acme/internal"]), "alice")
+    await WORKSPACES.create(
+        WorkspaceCreate(name="OSS", repos=["acme/oss"], slack_channel_ids=["C0SS"]), "alice"
     )
 
     request = SlackRequest.model_validate(
@@ -109,7 +123,7 @@ async def test_a_named_repository_is_not_changed_by_a_removed_selector(
             "thread_ts": "1700000000.000100",
             "event_ts": "1700000000.000200",
             "user_id": "U123",
-            "text": text,
+            "text": "<@UBOT> workspace:internal hello" if inherited_workspace else "<@UBOT> hello",
             "bot_user_id": "UBOT",
         }
     )
@@ -117,8 +131,11 @@ async def test_a_named_repository_is_not_changed_by_a_removed_selector(
     await slack_webhooks._process_slack_mention_impl(
         request,
         webhook_common.SlackRepoResolution(Repo(owner="acme", name="internal"), explicit=True),
+        inherited_workspace=inherited_workspace,
     )
 
+    # The message came from `oss`'s channel, and `oss` can work in a repository
+    # `internal` prefers, so it stays in `oss` with the named repository.
     configurable = captured["run_create"]["kwargs"]["config"]["configurable"]
-    assert "workspace" not in configurable
+    assert configurable["workspace"] == "oss"
     assert configurable["repo"] == {"owner": "acme", "name": "internal"}

@@ -16,26 +16,23 @@ from uuid import uuid7
 
 import jwt
 import pytest
-from cryptography.fernet import Fernet
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from openswe.dashboard import routes
-from openswe.dashboard.oauth import COOKIE_NAME, issue_connect_handoff, issue_session
+from openswe.dashboard.oauth import COOKIE_NAME, issue_session
 from openswe.slack import connect
 from openswe.slack.oauth import SlackIdentity
-from openswe.slack.recovery import SlackRecovery
-from openswe.users import AccountConflict, User
 
 _VERIFIER = "desktop-connect-verifier"
 _CHALLENGE = (
     base64.urlsafe_b64encode(hashlib.sha256(_VERIFIER.encode()).digest()).decode().rstrip("=")
 )
-_APP_ORIGIN = {"origin": "robin://app"}
+_APP_ORIGIN = {"origin": "open-swe://app"}
 
 
 @pytest.fixture
-def links(monkeypatch: pytest.MonkeyPatch, langsmith_users) -> list[dict[str, Any]]:
+def links(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     """Stub the Slack legs and collect the account links they produce."""
     monkeypatch.setenv("DASHBOARD_BASE_URL", "https://dashboard.example")
     monkeypatch.setenv("DASHBOARD_API_BASE_URL", "https://dashboard.example")
@@ -54,14 +51,15 @@ def links(monkeypatch: pytest.MonkeyPatch, langsmith_users) -> list[dict[str, An
         )
 
     collected: list[dict[str, Any]] = []
-    user = langsmith_users.add("alice")
+    user = connect.User()
 
-    async def fake_link(provider: str, external_id: str, **kwargs: Any) -> User:
+    async def fake_link(provider: str, external_id: str, **kwargs: Any) -> connect.User:
         collected.append({"provider": provider, "external_id": external_id, **kwargs})
         return user
 
     monkeypatch.setattr(user, "link", fake_link)
-    monkeypatch.setattr(User, "for_session", AsyncMock(return_value=user))
+    monkeypatch.setattr(connect.User, "get", AsyncMock(return_value=user))
+    monkeypatch.setattr(connect.User, "for_login", AsyncMock(return_value=user))
     monkeypatch.setattr(connect, "slack_oauth_configured", lambda: True)
     monkeypatch.setattr(
         connect,
@@ -124,27 +122,11 @@ def test_desktop_slack_connect_links_under_the_session_the_app_holds(
         assert wrong_verifier.status_code == 400
 
         wrong_provider = client.post(
-            "/dashboard/api/github/desktop/exchange",
+            "/dashboard/api/langsmith/desktop/exchange",
             json={"code": handoff, "verifier": _VERIFIER},
             headers=_APP_ORIGIN,
         )
         assert wrong_provider.status_code == 400
-
-        # The same proof minted for Robin mounted in LangSmith links to whoever started
-        # that flow, so the app's session must not take it.
-        page_code = issue_connect_handoff(
-            provider="slack",
-            purpose="langsmith",
-            challenge=_CHALLENGE,
-            claims=jwt.decode(handoff, "test-secret", algorithms=["HS256"]),
-        )
-        wrong_purpose = client.post(
-            "/dashboard/api/slack/desktop/exchange",
-            json={"code": page_code, "verifier": _VERIFIER},
-            headers=_APP_ORIGIN,
-        )
-        assert wrong_purpose.status_code == 400
-        assert links == []
 
         exchange = client.post(
             "/dashboard/api/slack/desktop/exchange",
@@ -171,41 +153,7 @@ def test_desktop_slack_connect_links_under_the_session_the_app_holds(
         "email",
         "team_id",
         "provider",
-        "purpose",
         "challenge",
         "iat",
         "exp",
     }
-
-
-async def test_conflicting_slack_exchange_returns_private_session_bound_recovery(
-    links, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("TOKEN_ENCRYPTION_KEY", Fernet.generate_key().decode())
-    with _client() as client:
-        client.cookies.set(
-            COOKIE_NAME,
-            issue_session(login="alice", email=None, avatar_url=None, user_id=str(uuid7())),
-        )
-        handoff = _start_desktop_slack_flow(client)
-        user = User.for_session.return_value
-        monkeypatch.setattr(user, "link", AsyncMock(side_effect=AccountConflict("already linked")))
-        result = client.post(
-            "/dashboard/api/slack/desktop/exchange",
-            json={"code": handoff, "verifier": _VERIFIER},
-            headers=_APP_ORIGIN,
-        )
-        assert result.status_code == 409
-        detail = result.json()["detail"]
-        assert detail["code"] == "slack_account_conflict"
-        token = detail["recovery_token"]
-        assert (await SlackRecovery.read(token, user.id)).slack_user_id == "U123"
-        with pytest.raises(HTTPException):
-            await SlackRecovery.read(token, uuid7())
-        with pytest.raises(HTTPException):
-            await SlackRecovery.read("tampered" + token, user.id)
-        assert links == []
-        monkeypatch.setattr("openswe.slack.recovery.time.time", lambda: 1)
-        expired = await SlackRecovery(user.id, "U123").issue()
-        with pytest.raises(HTTPException):
-            await SlackRecovery.read(expired, user.id)

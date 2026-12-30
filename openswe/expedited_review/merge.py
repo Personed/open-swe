@@ -11,7 +11,6 @@ import logging
 import httpx2
 
 from openswe.expedited_review.eligibility import (
-    FILE_PAGES,
     ChangedFile,
     Ineligible,
     assess_eligibility,
@@ -21,7 +20,7 @@ from openswe.expedited_review.readiness import Readiness
 from openswe.expedited_review.reviews import submit_approval
 from openswe.github.http import GitHubAppUnavailable, GitHubClient, or_none
 from openswe.github.pull_request_status import PullRequestClient
-from openswe.human_review.lifecycle import ReviewCard
+from openswe.human_review.lifecycle import mark_merged, retire
 from openswe.human_review.merging import MergeResult, merge_pull_request
 from openswe.human_review.requests import HumanReviewRequest
 
@@ -57,9 +56,6 @@ async def _keep_approval(
         "Kept expedited approval across a diff change",
         extra={"approval_id": str(approval.id)},
     )
-    await approval.log_event(
-        "expedited.approval_kept", reason=reason.strip(), diff_fingerprint=fingerprint
-    )
     return await HumanReviewRequest.get(approval.id)
 
 
@@ -69,44 +65,38 @@ async def merge_approved(
     pr = approval.pull_request
     try:
         async with GitHubClient.as_app(pr.owner, pr.repo) as github:
-            result = await _merge_approved(
+            return await _merge_approved(
                 approval,
                 github.repo(pr.owner, pr.repo).pull_request(pr.number),
                 keep_approval_reason,
             )
     except GitHubAppUnavailable:
-        result = MergeResult("error", "Robin cannot reach this repository's GitHub App.")
-    await approval.log_event(
-        "expedited.merge_attempted",
-        status=result.status,
-        message=result.message,
-        keep_approval_reason=keep_approval_reason,
-    )
-    return result
+        return MergeResult("error", "Open SWE cannot reach this repository's GitHub App.")
 
 
 async def _merge_approved(
     approval: HumanReviewRequest, pull: PullRequestClient, keep_approval_reason: str
 ) -> MergeResult:
     pr = approval.pull_request
-    readiness = await Readiness.assess(pull, fresh=True)
+    readiness = await Readiness.assess(pull)
     if readiness is None:
         return MergeResult("error", "GitHub was unavailable while checking the pull request.")
     snapshot = readiness.snapshot
     if snapshot.merged:
-        await ReviewCard(approval).mark_merged()
+        await mark_merged(approval)
         return MergeResult("merged", f"{pr.url} is already merged.")
     if snapshot.state != "open":
-        await ReviewCard(approval).retire("cancelled", "the pull request was closed")
+        await retire(approval, "cancelled", "the pull request was closed")
         return MergeResult("closed", "The pull request is closed; the expedited review ended.")
 
-    files = await ChangedFile.of_pull(pull, max_pages=FILE_PAGES)
+    files = await ChangedFile.of_pull(pull)
     if files is None:
         return MergeResult("error", "Could not read the pull request's changed files.")
     if not fingerprint_matches(files, approval.diff_fingerprint):
         verdict = assess_eligibility(files, approval.excluded_hunks)
         if isinstance(verdict, Ineligible):
-            await ReviewCard(approval).retire(
+            await retire(
+                approval,
                 "superseded",
                 "A later commit grew the diff past expedited review; votes were discarded.",
             )
@@ -119,7 +109,7 @@ async def _merge_approved(
             return MergeResult(
                 "diff_changed",
                 "A commit since the card was posted changed the non-test diff, either what the "
-                "approver saw or what you excluded under the auto-approve rules. Nothing was discarded. "
+                "approver saw or what you excluded under APPROVALS.md. Nothing was discarded. "
                 "A changed excluded hunk is drawn on the card again. If the change does not "
                 "need the approver to look again, call `merge_expedited_pr` again with "
                 "`keep_approval_reason`; "
@@ -180,5 +170,5 @@ async def _merge_approved(
             row, snapshot.head_sha, snapshot.allowed_merge_methods, pull
         )
     if result.status == "merged":
-        await ReviewCard(approval).mark_merged()
+        await mark_merged(approval)
     return result

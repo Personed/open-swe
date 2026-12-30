@@ -1,25 +1,16 @@
 """Helpers for collaborative commit and PR attribution."""
 
-import hashlib
 import logging
-from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import asdict, dataclass
-from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Self
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
 
 import httpx2
-from runtime_api import sandbox_setup
 
 from openswe.analytics.identity import DisplayNameSource
-from openswe.config import ENV
 from openswe.input_messages import PersonIdentity
-from openswe.users.preferences import ProgressUpdates
 from openswe.utils import ttl_cache
-
-if TYPE_CHECKING:
-    from _typeshed import DataclassInstance
 from openswe.utils.http import DEFAULT_HTTP_TIMEOUT
-from openswe.utils.http_pool import pooled_transport
 
 logger = logging.getLogger(__name__)
 
@@ -28,19 +19,16 @@ _GITHUB_API_HEADERS = {
     "X-GitHub-Api-Version": "2022-11-28",
 }
 _PUBLIC_PROFILE_CACHE_TTL_SECONDS = 3600.0
-# A thread's runs land on any worker, so a per-process cache misses most of them.
-_PUBLIC_PROFILE_SHARED_CACHE_TTL = timedelta(hours=24)
-_INSTALLATION_TOKEN_PREFIX = "ghs_"
-# A revoked token stops resolving within this window.
-_TOKEN_IDENTITY_CACHE_TTL = timedelta(hours=1)
 _GITHUB_LOGIN_MAX_CHARS = 39
 _GITHUB_LOGIN_ALLOWED = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
 
-OPEN_SWE_BOT_NAME = sandbox_setup.GIT_NAME
-OPEN_SWE_BOT_EMAIL = sandbox_setup.GIT_EMAIL
+OPEN_SWE_BOT_NAME = "open-swe[bot]"
+# Use the open-swe user noreply address: the bot's numeric noreply
+# (215916821+open-swe[bot]@...) doesn't resolve to a GitHub account Vercel
+# accepts, which broke preview deploys on commits carrying this co-author.
+OPEN_SWE_BOT_EMAIL = "open-swe@users.noreply.github.com"
 
-PR_ATTRIBUTION_TEXT = "Made by [Robin]"
-PR_ATTRIBUTION_TEXTS = (PR_ATTRIBUTION_TEXT, "Made by [Open SWE]")
+PR_ATTRIBUTION_TEXT = "Made by [Open SWE]"
 PR_ATTRIBUTION_DEFAULT_URL = "https://github.com/langchain-ai/open-swe"
 PR_ATTRIBUTION_FOOTER = f"{PR_ATTRIBUTION_TEXT}({PR_ATTRIBUTION_DEFAULT_URL})"
 
@@ -50,18 +38,10 @@ def build_pr_attribution_footer(
     *,
     model_id: str | None = None,
     reasoning_effort: str | None = None,
-    automated: bool = False,
-    automation_url: str | None = None,
 ) -> str:
-    """Build the Robin PR footer with deployment and model details."""
+    """Build the Open SWE PR footer with the run's model details."""
     url = thread_url.strip() if isinstance(thread_url, str) and thread_url.strip() else ""
     footer = PR_ATTRIBUTION_FOOTER
-    environment = ENV.OPENSWE_ENV.optional()
-    if environment in {"staging", "preview"}:
-        footer += f" ({environment})"
-    if automated:
-        origin = f"[an automation]({automation_url})" if automation_url else "an automation"
-        footer += f" · opened by {origin}"
     if url:
         footer += f" · [view thread]({url})"
     model = _normalize_text(model_id).replace("`", "")
@@ -85,18 +65,6 @@ class CollaboratorIdentity:
     github_user_id: int | None = None
     display_name_source: DisplayNameSource | None = None
     analytics_display_name: str = ""
-
-    @classmethod
-    def of_sender(cls, login: str, display_name: str = "") -> Self:
-        """A ``user:<id>`` run login belongs to someone without GitHub: not a name or login."""
-        if login.startswith("user:"):
-            return cls(display_name=display_name, commit_name="", commit_email="")
-        return cls(
-            display_name=display_name or login,
-            commit_name=login,
-            commit_email="",
-            github_login=login,
-        )
 
     @property
     def login_noreply_email(self) -> str:
@@ -123,7 +91,6 @@ class ThreadParticipant:
     person_id: str
     workspace_admin: bool = False
     draft_prs: bool = True
-    progress_updates: ProgressUpdates = "quiet"
     instructions: str = ""
     email: str = ""
     timezone: str = ""
@@ -148,8 +115,6 @@ class ThreadParticipant:
         person["open_swe_account"] = "linked" if self.linked else "unlinked"
         person["workspace_admin"] = "yes" if self.workspace_admin else "no"
         person["new_prs"] = "as drafts" if self.draft_prs else "ready for review"
-        if self.progress_updates != "quiet":
-            person["progress_updates"] = self.progress_updates
         if self.instructions.strip():
             person["standing_instructions"] = self.instructions.strip()
         return person
@@ -170,58 +135,12 @@ def _github_noreply_email(login: str, user_id: Any = None) -> str:
     return f"{normalized_login}@users.noreply.github.com"
 
 
-async def _cached_across_workers[D: DataclassInstance](
-    key: str, ttl: timedelta, kind: type[D], load: Callable[[], Awaitable[D | None]]
-) -> D | None:
-    """``load()`` cached in the platform cache every worker shares.
-
-    Only hits are stored, and nothing is served past ``ttl``.
-    """
-    from langgraph_api.cache import cache_get, cache_set
-
-    try:
-        cached = await cache_get(key)
-    except Exception:
-        logger.warning(
-            "Shared cache read failed", extra={"cached_kind": kind.__name__}, exc_info=True
-        )
-        cached = None
-    if isinstance(cached, dict):
-        try:
-            return kind(**cached)
-        except TypeError:
-            logger.warning(
-                "Ignoring a value cached in an older shape",
-                extra={"cached_kind": kind.__name__},
-                exc_info=True,
-            )
-    value = await load()
-    if value is not None:
-        try:
-            await cache_set(key, asdict(value), ttl)
-        except Exception:
-            logger.warning(
-                "Shared cache write failed", extra={"cached_kind": kind.__name__}, exc_info=True
-            )
-    return value
-
-
 async def _identity_from_github_token(github_token: str | None) -> CollaboratorIdentity | None:
-    # An installation token (GitHub's `ghs_` prefix) acts for no user, so `/user`
-    # always answers 403; asking cost every bot-authenticated run a round trip.
-    if not github_token or github_token.startswith(_INSTALLATION_TOKEN_PREFIX):
+    if not github_token:
         return None
-    return await _cached_across_workers(
-        "openswe:github-token-identity:v1:" + hashlib.sha256(github_token.encode()).hexdigest(),
-        _TOKEN_IDENTITY_CACHE_TTL,
-        CollaboratorIdentity,
-        lambda: _fetch_identity_from_github_token(github_token),
-    )
 
-
-async def _fetch_identity_from_github_token(github_token: str) -> CollaboratorIdentity | None:
     try:
-        async with httpx2.AsyncClient(transport=pooled_transport(), timeout=5.0) as client:
+        async with httpx2.AsyncClient(timeout=5.0) as client:
             response = await client.get(
                 "https://api.github.com/user",
                 headers={
@@ -242,10 +161,7 @@ async def _fetch_identity_from_github_token(github_token: str) -> CollaboratorId
         )
         if not display_name or not commit_email:
             return None
-        if commit_email == OPEN_SWE_BOT_EMAIL and display_name in {
-            OPEN_SWE_BOT_NAME,
-            "open-swe[bot]",
-        }:
+        if commit_email == OPEN_SWE_BOT_EMAIL and display_name == OPEN_SWE_BOT_NAME:
             return None
         return CollaboratorIdentity(
             display_name=display_name,
@@ -292,9 +208,7 @@ async def _fetch_public_github_profile(login: str) -> GitHubPublicProfile | None
     if not token:
         return None
     try:
-        async with httpx2.AsyncClient(
-            transport=pooled_transport(), timeout=DEFAULT_HTTP_TIMEOUT
-        ) as client:
+        async with httpx2.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT) as client:
             response = await client.get(
                 f"https://api.github.com/users/{login}",
                 headers={
@@ -332,12 +246,7 @@ async def resolve_public_github_profile(login: str) -> GitHubPublicProfile | Non
         return None
 
     async def _load() -> GitHubPublicProfile | None:
-        return await _cached_across_workers(
-            f"openswe:github-public-profile:v1:{normalized.lower()}",
-            _PUBLIC_PROFILE_SHARED_CACHE_TTL,
-            GitHubPublicProfile,
-            lambda: _fetch_public_github_profile(normalized),
-        )
+        return await _fetch_public_github_profile(normalized)
 
     try:
         return await ttl_cache.cached(
@@ -426,8 +335,6 @@ def add_pr_collaboration_note(
     *,
     model_id: str | None = None,
     reasoning_effort: str | None = None,
-    automated: bool = False,
-    automation_url: str | None = None,
 ) -> str:
     """Make the Open SWE attribution footer the PR body's last line.
 
@@ -436,11 +343,7 @@ def add_pr_collaboration_note(
     line — is replaced rather than kept alongside.
     """
     note = build_pr_attribution_footer(
-        thread_url,
-        model_id=model_id,
-        reasoning_effort=reasoning_effort,
-        automated=automated,
-        automation_url=automation_url,
+        thread_url, model_id=model_id, reasoning_effort=reasoning_effort
     )
     kept: list[str] = []
     legacy_names = (
@@ -448,7 +351,7 @@ def add_pr_collaboration_note(
     )
     for line in pr_body.rstrip().splitlines():
         stripped = line.strip()
-        if stripped.startswith(PR_ATTRIBUTION_TEXTS):
+        if stripped.startswith(PR_ATTRIBUTION_TEXT):
             continue
         if any(
             stripped == f"_Opened collaboratively by {name} and open-swe._" for name in legacy_names

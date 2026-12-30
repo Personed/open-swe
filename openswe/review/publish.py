@@ -1,7 +1,7 @@
 """GitHub Reviews API + GraphQL resolveReviewThread for the reviewer agent.
 
 The reviewer agent calls ``publish_review`` at the end of a run. That tool
-batches eligible findings (status=open) into a
+batches eligible findings (severity ≥ threshold, status=open) into a
 single GitHub PR Review:
 
 - Review body: a host-formatted findings summary and optional advisory assessment.
@@ -20,18 +20,16 @@ the GraphQL ``resolveReviewThread`` mutation (REST doesn't expose this).
 import json
 import logging
 import re
-from collections.abc import Collection, Sequence
 from html import escape
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 import httpx2
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from openswe.github.checks import CheckConclusion, complete_review_check_run
 from openswe.github.http import (
     GITHUB_API_BASE,
     GITHUB_GRAPHQL,
-    GitHubClient,
     github_client,
     github_request,
 )
@@ -39,19 +37,11 @@ from openswe.github.thread_token import GitHubAuthError
 from openswe.review.findings import (
     DiffSide,
     Finding,
-    comment_ids_for_finding,
-    filter_findings_for_publish,
     get_thread_metadata,
-    is_surfaced,
     normalize_finding_title,
-    review_id_for_finding,
     set_reviewer_thread_metadata,
 )
-from openswe.run_config import ReviewDestination
 from openswe.utils.dashboard_links import dashboard_thread_url
-
-if TYPE_CHECKING:
-    from openswe.review_apps.apps import ReviewAppResult
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +109,9 @@ def render_inline_comment_body(finding: Finding) -> str:
 
         *(Refers to lines X-Y)*
 
+        ---
+        *Your feedback helps Open SWE learn. React with 👍 or 👎 to tell us if this review comment was useful.*
+
         ```suggestion
         <replacement>
         ```
@@ -145,6 +138,13 @@ def render_inline_comment_body(finding: Finding) -> str:
         body_parts.extend(["", detail])
     if line_ref:
         body_parts.extend(["", line_ref])
+    body_parts.extend(
+        [
+            "",
+            "---",
+            "*Your feedback helps Open SWE learn. React with 👍 or 👎 to tell us if this review comment was useful.*",
+        ]
+    )
     body = "\n".join(body_parts)
 
     suggestion = finding.get("suggestion")
@@ -273,207 +273,13 @@ def render_out_of_diff_section(findings: list[Finding]) -> str:
     )
 
 
-APPROVAL_CONDITION_MAX_CHARS = 200
-AUTO_APPROVED_MAX_CHARS = 500
-
-ReviewDecision = Literal["would_approve", "would_approve_conditionally", "needs_human_review"]
-
-
 class ReviewAssessment(BaseModel):
     """Advisory judgment for the exact commit the reviewer inspected."""
 
     head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     risk_score: int = Field(ge=1, le=5, strict=True)
-    decision: ReviewDecision
+    decision: Literal["would_approve", "needs_human_review"]
     explanation: str = Field(min_length=1, max_length=1500)
-    approval_condition: str | None = Field(
-        default=None, min_length=1, max_length=APPROVAL_CONDITION_MAX_CHARS
-    )
-    auto_approved: str | None = Field(
-        default=None, min_length=1, max_length=AUTO_APPROVED_MAX_CHARS
-    )
-
-    @model_validator(mode="after")
-    def _condition_only_when_conditional(self) -> ReviewAssessment:
-        conditional = self.decision == "would_approve_conditionally"
-        if conditional != bool(self.approval_condition) or conditional != bool(self.auto_approved):
-            raise ValueError(
-                "Give an `approval_condition` and `auto_approved` exactly when the decision is "
-                "would_approve_conditionally"
-            )
-        return self
-
-    @property
-    def verdict(self) -> str:
-        if self.decision == "would_approve":
-            return "Would approve"
-        if self.decision == "would_approve_conditionally":
-            return "Would approve once a person approves the change below"
-        return "Needs human review"
-
-    def settled(self, findings: list[Finding]) -> ReviewAssessment:
-        """This assessment as published: unresolved findings always need a human."""
-        if self.decision == "needs_human_review" or not any(
-            finding.get("status", "open") == "open" for finding in findings
-        ):
-            return self
-        return self.model_copy(
-            update={
-                "decision": "needs_human_review",
-                "approval_condition": None,
-                "auto_approved": None,
-                "explanation": f"Unresolved findings remain. {self.explanation}",
-            }
-        )
-
-
-class PublishSelection:
-    """Which of a reviewer's findings one publish would post, by the rules every publish shares.
-
-    ``destination`` says how an earlier publish marked what it posted. A re-review
-    posts what its head introduced plus any ``carried_over`` unpublished findings
-    whose file is verified unchanged at ``head_sha``.
-    """
-
-    def __init__(
-        self,
-        findings: list[Finding],
-        *,
-        destination: ReviewDestination,
-        re_review: bool,
-        head_sha: str,
-        earlier: Collection[str] = (),
-        carried_over: Collection[str] = (),
-    ) -> None:
-        """``earlier`` names findings this publish leaves alone, such as the code review's
-        when a run for a deployed preview publishes only what its apps' work turned up."""
-        self.unpublished = [
-            finding
-            for finding in findings
-            if not self._published(finding, destination)
-            and finding.get("id") not in earlier
-            and (
-                not re_review
-                or finding.get("first_seen_sha") == head_sha
-                or (
-                    finding.get("status", "open") == "open"
-                    and bool(finding.get("in_diff", True))
-                    and (
-                        finding.get("last_confirmed_sha") == head_sha
-                        or finding.get("id") in carried_over
-                    )
-                )
-            )
-        ]
-
-    @staticmethod
-    def _published(finding: Finding, destination: ReviewDestination) -> bool:
-        match destination:
-            case "github":
-                return (
-                    bool(comment_ids_for_finding(finding))
-                    or review_id_for_finding(finding) is not None
-                    or is_surfaced(finding)
-                )
-            case "shadow":
-                # A shadow's findings never reach GitHub; its publish marks the ones it would post.
-                return is_surfaced(finding)
-            case "eval":
-                return bool(comment_ids_for_finding(finding)) or (
-                    review_id_for_finding(finding) is not None
-                )
-
-    @classmethod
-    def carried_over_candidates(
-        cls,
-        findings: list[Finding],
-        *,
-        head_sha: str,
-        earlier: Collection[str] = (),
-    ) -> list[Finding]:
-        """Open, in-diff, unpublished findings from earlier heads eligible for file-hash verification."""
-        if not head_sha:
-            return []
-        return [
-            finding
-            for finding in findings
-            if not cls._published(finding, "github")
-            and finding.get("id") not in earlier
-            and finding.get("status", "open") == "open"
-            and bool(finding.get("in_diff", True))
-            and finding.get("side", "RIGHT") == "RIGHT"
-            and bool(finding.get("first_seen_sha"))
-            and finding.get("first_seen_sha") != head_sha
-            and finding.get("last_confirmed_sha") != head_sha
-            and bool(finding.get("file"))
-        ]
-
-    @classmethod
-    async def carried_over_ids(
-        cls,
-        findings: list[Finding],
-        *,
-        head_sha: str,
-        owner: str,
-        repo: str,
-        token: str,
-        earlier: Collection[str] = (),
-    ) -> frozenset[str]:
-        """Ids of carried-over findings whose file blob OID is unchanged at ``head_sha``."""
-        candidates = cls.carried_over_candidates(findings, head_sha=head_sha, earlier=earlier)
-        if not candidates:
-            return frozenset()
-        specs = [
-            spec
-            for finding in candidates
-            for spec in (
-                (finding["first_seen_sha"], finding["file"]),
-                (head_sha, finding["file"]),
-            )
-        ]
-        try:
-            async with GitHubClient.connect(token=token) as github:
-                oids = await github.repo(owner, repo).blob_oids(specs)
-        except httpx2.HTTPError, ValueError:
-            logger.warning(
-                "Could not verify carried-over finding file hashes; skipping carry-over",
-                extra={"repository": f"{owner}/{repo}", "head_sha": head_sha},
-                exc_info=True,
-            )
-            return frozenset()
-        return frozenset(
-            finding["id"]
-            for finding in candidates
-            if (old_oid := oids.get((finding["first_seen_sha"], finding["file"]))) is not None
-            and oids.get((head_sha, finding["file"])) == old_oid
-        )
-
-    @property
-    def open(self) -> list[Finding]:
-        return [f for f in self.unpublished if f.get("status", "open") == "open"]
-
-    @property
-    def in_diff(self) -> list[Finding]:
-        # Out-of-diff findings are disabled: they never surface on the PR.
-        return [f for f in self.unpublished if f.get("in_diff", True)]
-
-    @property
-    def rankable(self) -> list[Finding]:
-        """The findings the reviewer ranks before this publish."""
-        return [f for f in self.open if f.get("in_diff", True)]
-
-    @property
-    def eligible(self) -> list[Finding]:
-        return filter_findings_for_publish(self.in_diff)
-
-    @property
-    def postable(self) -> list[tuple[Finding, dict[str, Any]]]:
-        """The eligible findings that render as inline comments, with their payloads."""
-        return [
-            (finding, payload)
-            for finding in self.eligible
-            if (payload := render_inline_comment_payload(finding)) is not None
-        ]
 
 
 def render_review_body(
@@ -483,70 +289,50 @@ def render_review_body(
     trace_url: str | None = None,
     ui_url: str | None = None,
     out_of_diff_findings: list[Finding] | None = None,
+    additional_findings_count: int = 0,
     assessment: ReviewAssessment | None = None,
     approved: bool = False,
     dry_run: bool = False,
-    approval_errors: Sequence[str] = (),
-    config_errors: Sequence[str] = (),
-    skills_unavailable: bool = False,
-    app_results: Sequence[ReviewAppResult] = (),
-    apps_only: bool = False,
-    team_review_marker: str | None = None,
 ) -> str:
-    """Compose the top-level review body."""
+    """Compose the top-level review body.
+
+    When ``surfaced_count`` is 0 but ``additional_findings_count`` is > 0,
+    the headline says "No issues found" and a second line directs the reader
+    to the web app for the remaining sub-threshold findings.
+    """
     out_of_diff_findings = out_of_diff_findings or []
+    has_additional = additional_findings_count > 0
     if surfaced_count == 0 and not out_of_diff_findings:
         headline = (
-            "## ✅ Robin Review: No issues found\n\n"
-            "Robin reviewed this PR and found no potential bugs to report."
+            "## ✅ Open SWE Review: No issues found\n\n"
+            "Open SWE reviewed this PR and found no potential bugs to report."
         )
     elif surfaced_count == 0:
-        headline = "**Robin Review** found no issues in the changed lines."
+        headline = "**Open SWE Review** found no issues in the changed lines."
     else:
         issue_word = "issue" if surfaced_count == 1 else "issues"
-        headline = f"**Robin Review** found {surfaced_count} potential {issue_word}."
+        headline = f"**Open SWE Review** found {surfaced_count} potential {issue_word}."
 
-    if apps_only and surfaced_count == 0 and not out_of_diff_findings:
-        headline = "**Robin app review completed.**"
     parts = [headline]
-    if team_review_marker:
-        parts.append(f"<!-- robin-primary-findings:{surfaced_count} -->")
-    if skills_unavailable:
-        parts.append(
-            "> [!WARNING]\n"
-            "> **Robin could not load all of this repository’s trusted skills.** "
-            "The review continued, but may have missed repository-specific issues."
-        )
-    if config_errors:
-        parts.append(
-            "**Changes requested: invalid Robin configuration.** "
-            "This pull request changes Robin configuration that cannot be applied:\n\n"
-            + "\n".join(f"- {escape(error)}" for error in config_errors)
-        )
-    if approval_errors:
-        parts.append(
-            "**Auto approval did not run:** the auto-approve rules on the default branch "
-            "could not be applied:\n\n"
-            + "\n".join(f"- {escape(error)}" for error in approval_errors)
-        )
+    if has_additional:
+        noun = "finding" if additional_findings_count == 1 else "findings"
+        parts.append(f"{additional_findings_count} additional {noun} can be viewed in the web app.")
     if out_of_diff_findings:
         parts.append(render_out_of_diff_section(out_of_diff_findings))
     if assessment is not None:
-        decision = assessment.verdict
+        decision = (
+            "Would approve" if assessment.decision == "would_approve" else "Needs human review"
+        )
         if approved:
             decision = "Approved"
         suffix = "automatic approval" if approved else "dry run" if dry_run else "advisory"
         parts.append(f"**Risk: {assessment.risk_score}/5 · {decision}** ({suffix})")
-        if assessment.approval_condition:
-            parts.append(f"**Needs a person to approve:** {escape(assessment.approval_condition)}")
-        if assessment.auto_approved:
-            parts.append(f"**Covered by auto-approve:** {escape(assessment.auto_approved)}")
         parts.append(
             "<details>\n<summary>Why?</summary>\n\n"
             f"{escape(assessment.explanation)}\n\n"
             f"Reviewed commit: `{assessment.head_sha}`. Risk ranges from 1 (low) to 5 (high). "
             + (
-                "Approved automatically under the repository's `.open-swe/auto-approve-rules/`. No merge is performed."
+                "Approved automatically under the repository's `.open-swe/APPROVALS.md`. No merge is performed."
                 if approved
                 else "Dry run: this assessment does not approve or merge the PR."
                 if dry_run
@@ -554,21 +340,20 @@ def render_review_body(
             )
             + "\n\n</details>"
         )
-    if app_results:
-        parts.append(
-            "App review results (repository access required):\n\n"
-            + "\n\n".join(result.render() for result in app_results)
+        feedback_link = (
+            f", or [rate the latest assessment in Open SWE]({ui_url}#assessment-feedback)"
+            if ui_url
+            else ""
         )
+        parts.append(f"React 👍 or 👎{feedback_link}.")
     links = []
     if ui_url:
-        links.append(f"[Open in Robin]({ui_url})")
+        links.append(f"[Open in Web]({ui_url})")
     if trace_url:
-        links.append(f"[View Robin trace]({trace_url})")
+        links.append(f"[View Open SWE trace]({trace_url})")
     if links:
         parts.append(" • ".join(links))
     parts.append(review_summary_marker(pr_number))
-    if team_review_marker:
-        parts.append(team_review_marker)
     return "\n\n".join(parts)
 
 
@@ -586,49 +371,18 @@ def render_status_comment(
     """Compose the transient "review in progress" comment.
 
     Posted when a review starts so the PR shows activity and a clickable
-    "Open in Robin" link while the run is live; deleted once ``publish_review``
+    "Open in Web" link while the run is live; deleted once ``publish_review``
     posts the review (which carries the same link).
     """
-    parts = ["## 🔍 Robin Review: in progress\n\nRobin is reviewing this PR…"]
+    parts = ["## 🔍 Open SWE Review: in progress\n\nOpen SWE is reviewing this PR…"]
     links = []
     ui_url = dashboard_thread_url(thread_id) if thread_id else None
     if ui_url:
-        links.append(f"[Open in Robin]({ui_url})")
+        links.append(f"[Open in Web]({ui_url})")
     if trace_url:
-        links.append(f"[View Robin trace]({trace_url})")
+        links.append(f"[View Open SWE trace]({trace_url})")
     if links:
         parts.append(" • ".join(links))
-    parts.append(status_comment_marker(pr_number))
-    return "\n\n".join(parts)
-
-
-FAILED_REVIEW_FOLLOW_UP = "Push a commit or re-request a review from Robin to run it again."
-
-
-def render_failed_status_comment(
-    *,
-    pr_number: int,
-    thread_id: str,
-    reason: str,
-    follow_up: str = FAILED_REVIEW_FOLLOW_UP,
-    reviewed: bool = False,
-) -> str:
-    """Compose the status comment left by a review run that died before publishing.
-
-    ``reviewed`` says the run finished reviewing and only GitHub's refusal of the review
-    kept it off the PR. It takes the place of the "in progress" comment, so the next
-    review deletes it when it starts or publishes.
-    """
-    headline = (
-        "## ⚠️ Robin Review: couldn't publish\n\n"
-        f"Robin reviewed this PR, but GitHub refused the review: {reason}. {follow_up}"
-        if reviewed
-        else "## ⚠️ Robin Review: couldn't run\n\n"
-        f"Robin stopped before it could review this PR: {reason}. {follow_up}"
-    )
-    parts = [headline]
-    if ui_url := dashboard_thread_url(thread_id):
-        parts.append(f"[Open in Robin]({ui_url})")
     parts.append(status_comment_marker(pr_number))
     return "\n\n".join(parts)
 
@@ -692,26 +446,11 @@ async def post_review_started_comment(
     fresh comment and stores its id so ``clear_review_started_comment`` can
     delete it once the review lands.
     """
-    body = render_status_comment(pr_number=pr_number, thread_id=thread_id, trace_url=trace_url)
-    return await replace_status_comment(
-        thread_id=thread_id, owner=owner, repo=repo, pr_number=pr_number, body=body, token=token
-    )
-
-
-async def replace_status_comment(
-    *,
-    thread_id: str,
-    owner: str,
-    repo: str,
-    pr_number: int,
-    body: str,
-    token: str,
-) -> int | None:
-    """Post ``body`` as the PR's status comment in place of the one the thread tracks."""
     metadata = await get_thread_metadata(thread_id)
     existing_id = metadata.get("status_comment_id")
     if isinstance(existing_id, int):
         await delete_status_comment(owner=owner, repo=repo, comment_id=existing_id, token=token)
+    body = render_status_comment(pr_number=pr_number, thread_id=thread_id, trace_url=trace_url)
     new_id = await post_status_comment(
         owner=owner, repo=repo, pr_number=pr_number, body=body, token=token
     )
@@ -735,19 +474,6 @@ async def clear_review_started_comment(
     await set_reviewer_thread_metadata(thread_id, extra={"status_comment_id": None})
 
 
-class ReviewCheckResult(BaseModel):
-    conclusion: CheckConclusion
-    title: str = "Review completed"
-    summary: str = ""
-
-
-class TrackedReviewCheck(BaseModel):
-    """The ``Robin Review`` check a reviewer thread's metadata tracks."""
-
-    review_check_run_id: int | None = None
-    review_check_pending_result: ReviewCheckResult | None = None
-
-
 async def settle_review_check_run(
     *,
     thread_id: str,
@@ -758,7 +484,7 @@ async def settle_review_check_run(
     title: str,
     summary: str,
 ) -> None:
-    """Complete the tracked ``Robin Review`` check run, if one is open.
+    """Complete the tracked ``Open SWE Review`` check run, if one is open.
 
     The dispatching webhook stores ``review_check_run_id`` in reviewer thread
     metadata when it creates the check. No-op when none is tracked. The id is
@@ -854,8 +580,8 @@ async def open_swe_review_exists(
             params["page"] += 1
 
 
-async def approval_allowed_for_diff(
-    *, owner: str, repo: str, pr_number: int, base_sha: str, head_sha: str, token: str
+async def approval_allowed_for_head(
+    *, owner: str, repo: str, pr_number: int, head_sha: str, token: str
 ) -> bool:
     async with github_client(token=token) as client:
         response = await github_request(
@@ -865,12 +591,9 @@ async def approval_allowed_for_diff(
         pr = response.json()
     if not isinstance(pr, dict):
         return False
-    base, head = pr.get("base"), pr.get("head")
+    head = pr.get("head")
     return (
-        bool(base_sha)
-        and isinstance(base, dict)
-        and base.get("sha") == base_sha
-        and pr.get("state") == "open"
+        pr.get("state") == "open"
         and pr.get("draft") is False
         and isinstance(head, dict)
         and head.get("sha") == head_sha
@@ -886,7 +609,7 @@ async def post_pull_request_review(
     body: str,
     inline_comments: list[dict[str, Any]],
     token: str,
-    event: Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"] = "COMMENT",
+    event: Literal["COMMENT", "APPROVE"] = "COMMENT",
 ) -> dict[str, Any] | None:
     """POST one GitHub PR Review with inline comments. Returns the API response or None."""
     url = f"{_GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews"
@@ -942,15 +665,11 @@ async def post_pull_request_review(
                     error_kind = "unresolved_anchor"
                 for error in error_messages:
                     message = error.get("message") if isinstance(error, dict) else error
-                    if isinstance(message, str) and "your own pull request" in message:
-                        error_kind = "self_review"
-                        break
-                    # GitHub allows each user one unsubmitted review per pull request.
                     if (
                         isinstance(message, str)
-                        and "one pending review per pull request" in message
+                        and "Can not approve your own pull request" in message
                     ):
-                        error_kind = "pending_review"
+                        error_kind = "self_approval"
                         break
             return {
                 "_error": f"HTTP {e.response.status_code}: {body}",
@@ -1020,7 +739,7 @@ async def fetch_pr_review_threads(
     repo: str,
     pr_number: int,
     token: str,
-    max_threads: int | None = None,
+    max_threads: int = 100,
     max_comments_per_thread: int = 20,
 ) -> list[dict[str, Any]]:
     """Fetch all inline review threads on a PR (across reviewers, with replies).
@@ -1070,9 +789,8 @@ async def fetch_pr_review_threads(
     """
     out: list[dict[str, Any]] = []
     cursor: str | None = None
-    seen: set[str] = set()
     async with github_client(token=token) as client:
-        while max_threads is None or len(out) < max_threads:
+        while len(out) < max_threads:
             try:
                 response = await github_request(
                     client,
@@ -1097,12 +815,9 @@ async def fetch_pr_review_threads(
                     repo,
                     pr_number,
                 )
-                return []
+                return out
             data = response.json()
-            if not isinstance(data, dict) or data.get("errors"):
-                logger.warning("Incomplete GitHub review-thread response")
-                return []
-            data_root = data.get("data")
+            data_root = data.get("data") if isinstance(data, dict) else None
             repository = data_root.get("repository") if isinstance(data_root, dict) else None
             if not isinstance(repository, dict):
                 logger.warning(
@@ -1112,19 +827,14 @@ async def fetch_pr_review_threads(
                     repo,
                     pr_number,
                 )
-                return []
+                return out
             pull_request = repository.get("pullRequest")
             threads = pull_request.get("reviewThreads") if isinstance(pull_request, dict) else None
             if not isinstance(threads, dict):
-                return []
-            nodes = threads.get("nodes")
-            if not isinstance(nodes, list):
-                logger.warning("GitHub review threads missing nodes")
-                return []
-            for thread in nodes:
-                if not isinstance(thread, dict) or not isinstance(thread.get("isResolved"), bool):
-                    logger.warning("Invalid GitHub review-thread resolution state")
-                    return []
+                return out
+            for thread in threads.get("nodes", []) or []:
+                if not isinstance(thread, dict):
+                    continue
                 comments_block = thread.get("comments") or {}
                 comments_nodes = comments_block.get("nodes") or []
                 comments: list[dict[str, Any]] = []
@@ -1163,21 +873,13 @@ async def fetch_pr_review_threads(
                         "comments": comments,
                     }
                 )
-            page_info = threads.get("pageInfo")
-            if not isinstance(page_info, dict) or not isinstance(
-                page_info.get("hasNextPage"), bool
-            ):
-                logger.warning("GitHub review threads missing pagination")
-                return []
-            if not page_info["hasNextPage"]:
-                return out
+                if len(out) >= max_threads:
+                    break
+            page_info = threads.get("pageInfo") or {}
+            if not page_info.get("hasNextPage"):
+                break
             cursor = page_info.get("endCursor")
-            if not isinstance(cursor, str) or not cursor or cursor in seen:
-                logger.warning("GitHub review-thread pagination did not advance")
-                return []
-            seen.add(cursor)
-    logger.warning("GitHub review-thread snapshot exceeded its limit")
-    return []
+    return out
 
 
 async def fetch_review_thread_id_for_comment(

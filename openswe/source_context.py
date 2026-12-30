@@ -55,20 +55,6 @@ class SlackThreadRef(BaseModel):
             return self.channel_id, self.thread_ts
         return None
 
-    @property
-    def is_dm(self) -> bool:
-        """Whether this thread belongs to a direct message with the bot."""
-        from openswe.slack.dm import is_dm_channel
-
-        return self.channel_id.startswith("D") or is_dm_channel(self.channel_context)
-
-    @property
-    def is_concierge(self) -> bool:
-        """Whether this is the single conversation for a bot DM."""
-        from openswe.slack.dm import is_concierge_thread
-
-        return is_concierge_thread(self.channel_context, self.thread_ts)
-
     def is_at(self, channel_id: str, thread_ts: str) -> bool:
         return self.channel_id == channel_id and self.thread_ts == thread_ts
 
@@ -130,12 +116,6 @@ class SourceContext(BaseModel):
     @property
     def slack_location(self) -> tuple[str, str] | None:
         return self.slack_thread.location if self.slack_thread else None
-
-    def is_shared_slack(self, source: object) -> bool:
-        """Whether the Slack binding is outside a DM, including an incomplete binding."""
-        if self.slack_thread is not None:
-            return not self.slack_thread.is_dm
-        return source == "slack"
 
     @property
     def is_empty(self) -> bool:
