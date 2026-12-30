@@ -11,8 +11,38 @@ COPY desktop/patches ./desktop/patches
 COPY ui ./ui
 
 RUN pnpm install --frozen-lockfile --filter open-swe-dashboard...
-RUN DASHBOARD_BASE_PATH=/ NODE_OPTIONS="--max-old-space-size=3072" pnpm --filter open-swe-dashboard run build \
-    && test -f /tmp/dashboard-src/ui/.output/public/_shell.html
+RUN NODE_ENV=production DASHBOARD_BASE_PATH=/ SKIP_SHELL_PRERENDER=1 NODE_OPTIONS="--max-old-space-size=3072" pnpm --filter open-swe-dashboard run build \
+    && node -e ' \
+      const { spawn } = require("node:child_process"); \
+      const fs = require("node:fs"); \
+      const env = { ...process.env, NODE_ENV: "production", PORT: "3099", HOST: "127.0.0.1", TSS_PRERENDERING: "true", DASHBOARD_API_URL: "http://127.0.0.1:8000" }; \
+      const srv = spawn(process.execPath, ["ui/.output/server/index.mjs"], { env, stdio: "inherit" }); \
+      (async () => { \
+        try { \
+          for (let i = 0; i < 60; i++) { \
+            try { \
+              const r = await fetch("http://127.0.0.1:3099/", { headers: { "X-TSS_SHELL": "true" }, redirect: "manual" }); \
+              if (r.status === 200) { \
+                const html = await r.text(); \
+                if (html && html.includes("<html")) { \
+                  fs.writeFileSync("ui/.output/public/_shell.html", html); \
+                  console.log("Generated _shell.html (" + html.length + " bytes)"); \
+                  return; \
+                } \
+                throw new Error("Unexpected response body: " + html.slice(0, 200)); \
+              } \
+              throw new Error("HTTP " + r.status + " " + r.headers.get("location")); \
+            } catch (e) { \
+              if (i === 59) throw e; \
+            } \
+            await new Promise((res) => setTimeout(res, 500)); \
+          } \
+        } finally { \
+          srv.kill("SIGTERM"); \
+        } \
+      })().then(() => process.exit(0)).catch((e) => { console.error(e); process.exit(1); }); \
+    ' \
+    && test -s /tmp/dashboard-src/ui/.output/public/_shell.html
 
 # Stage 2: Runtime (LangGraph dev server + FastAPI + bundled UI)
 FROM python:3.14-slim-bookworm AS runtime

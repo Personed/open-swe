@@ -355,7 +355,9 @@ const config = defineConfig({
       inlineDynamicImports: true,
     }),
     tailwindcss(),
-    tanstackStart({ pages: [SHELL_PAGE] }),
+    tanstackStart({
+      pages: process.env.SKIP_SHELL_PRERENDER === "1" ? [] : [SHELL_PAGE],
+    }),
     buildInfoStamp(),
     // React Compiler via oxc-transform-react, the Rust port. Upstream still
     // marks it experimental; the fallback is `@rolldown/plugin-babel` with
